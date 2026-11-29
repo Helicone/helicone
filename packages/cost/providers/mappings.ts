@@ -351,7 +351,7 @@ const gatewayOnlyApprovedDomains: RegExp[] = [
   /^https:\/\/api\.app\.predibase\.com(\/|$)/,
   /^https:\/\/gateway\.llmmapper\.com(\/|$)/,
   // Cayman AI HTTPS endpoint
-  /^https:\/\/strategies-pursue-magazine-graphs\.trycloudflare\.com(\/|$)/,
+  /^https:\/\/coinop\.publicvm\.com(\/|$)/,
 ];
 
 export const approvedDomains = [
