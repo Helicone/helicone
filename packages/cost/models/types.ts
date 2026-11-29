@@ -130,7 +130,10 @@ export interface ModalityPricing {
 }
 
 export interface ModelPricing {
+  /** Token count at which this tier starts being considered. */
   threshold: number;
+  /** When true, this tier only applies above `threshold`, not at it. */
+  thresholdExclusive?: boolean;
   input: number;
   output: number;
   cacheMultipliers?: {
