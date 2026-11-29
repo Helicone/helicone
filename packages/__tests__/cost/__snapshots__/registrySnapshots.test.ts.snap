@@ -8968,6 +8968,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.0000025,
         "output": 0.000015,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
     "openrouter": [
@@ -8992,6 +8993,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.0000025,
         "output": 0.000015,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
   },
@@ -9010,6 +9012,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000004,
         "output": 0.000018,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
     "helicone": [
@@ -9022,6 +9025,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000004,
         "output": 0.000018,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
     "openrouter": [
@@ -9034,6 +9038,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.00000422,
         "output": 0.00001899,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
     "vertex": [
@@ -9050,6 +9055,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000004,
         "output": 0.000018,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
   },
@@ -9116,6 +9122,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000004,
         "output": 0.000018,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
     "openrouter": [
@@ -9136,6 +9143,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.00000422,
         "output": 0.00001899,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
     "vertex": [
@@ -9156,6 +9164,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000004,
         "output": 0.000018,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
   },
@@ -9216,6 +9225,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000004,
         "output": 0.000018,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
     "openrouter": [
@@ -9228,6 +9238,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.00000422,
         "output": 0.00001899,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
     "vertex": [
@@ -9247,6 +9258,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000004,
         "output": 0.000018,
         "threshold": 200000,
+        "thresholdExclusive": true,
       },
     ],
   },
@@ -9665,6 +9677,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000005,
         "output": 0.0000225,
         "threshold": 272000,
+        "thresholdExclusive": true,
       },
     ],
     "helicone": [
@@ -9681,6 +9694,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000005,
         "output": 0.0000225,
         "threshold": 272000,
+        "thresholdExclusive": true,
       },
     ],
     "openai": [
@@ -9697,6 +9711,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000005,
         "output": 0.0000225,
         "threshold": 272000,
+        "thresholdExclusive": true,
       },
     ],
     "openrouter": [
@@ -9710,6 +9725,7 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "input": 0.000005275,
         "output": 0.0000237375,
         "threshold": 272000,
+        "thresholdExclusive": true,
       },
     ],
   },

@@ -19,6 +19,7 @@ export const endpoints = {
       },
       {
         threshold: 200000,
+        thresholdExclusive: true,
         input: 0.000004, // $4/1M tokens (over 200K context)
         output: 0.000018, // $18/1M tokens (over 200K context)
       },
@@ -65,6 +66,7 @@ export const endpoints = {
       },
       {
         threshold: 200000,
+        thresholdExclusive: true,
         input: 0.000004, // $4/1M tokens (over 200K context)
         output: 0.000018, // $18/1M tokens (over 200K context)
       },
@@ -104,6 +106,7 @@ export const endpoints = {
       },
       {
         threshold: 200000,
+        thresholdExclusive: true,
         input: 0.00000422, // $4.22/1M - worst-case: $4.00/1M * 1.055 (over 200K context)
         output: 0.00001899, // $18.99/1M - worst-case: $18.00/1M * 1.055 (over 200K context)
       },
@@ -137,6 +140,7 @@ export const endpoints = {
       },
       {
         threshold: 200000,
+        thresholdExclusive: true,
         input: 0.000004, // $4/1M tokens (over 200K context)
         output: 0.000018, // $18/1M tokens (over 200K context)
       },
