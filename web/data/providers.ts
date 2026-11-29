@@ -285,10 +285,7 @@ export const providers: Provider[] = [
     relevanceScore: 1,
     publiclyVisible: false,
   },
-];
-
-// Mock recently used providers - in a real app, this would come from user data
-export const recentlyUsedProviderIds = ["openai", "anthropic", "google"  {
+  {
     id: "cayman-ai",
     name: "Cayman AI",
     logoUrl: "/assets/providers/cayman-ai.svg",
@@ -300,3 +297,6 @@ export const recentlyUsedProviderIds = ["openai", "anthropic", "google"  {
     publiclyVisible: true,
   },
 ];
+
+// Mock recently used providers - in a real app, this would come from user data
+export const recentlyUsedProviderIds = ["openai", "anthropic", "google"];
