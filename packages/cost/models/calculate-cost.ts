@@ -168,13 +168,16 @@ function getThresholdValueFunction(provider: ModelProviderName): (usage: ModelUs
         }
       }
     case "openai":
-      // gpt-5.4's 272k tier is keyed on the input token count. Without this,
-      // the threshold is always compared against 0 and the tier never applies.
+      // gpt-5.4's 272k tier is keyed on the whole prompt, including cached
+      // tokens. Without this case the threshold is compared against 0 and the
+      // tier never applies; keying it on `usage.input` alone would also leave
+      // cached tokens on the base rate past the boundary.
       return (usage: ModelUsage, field: CostBreakdownField) => {
         switch (field) {
           case "inputCost":
           case "outputCost":
-            return usage.input;
+          case "cachedInputCost":
+            return usage.input + (usage.cacheDetails?.cachedInput ?? 0);
           default:
             return 0;
         }
