@@ -51,6 +51,7 @@ const FIRST_PARTY_ORIGINS: Record<string, OriginRule[]> = {
   groq: ["https://api.groq.com"],
   deepseek: ["https://api.deepseek.com"],
   perplexity: ["https://api.perplexity.ai"],
+  coreweave: ["https://api.inference.wandb.ai"],
   deepinfra: ["https://api.deepinfra.com"],
   openrouter: ["https://openrouter.ai", "https://api.openrouter.ai"],
   novita: ["https://api.novita.ai"],

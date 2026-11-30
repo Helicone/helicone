@@ -118,6 +118,7 @@ export const providersNames = [
   "GROQ",
   "COHERE",
   "MISTRAL",
+  "COREWEAVE",
   "DEEPINFRA",
   "QSTASH",
   "FIRECRAWL",
@@ -266,6 +267,10 @@ export const providers: {
     pattern: mistral,
     provider: "MISTRAL",
     costs: mistralCosts,
+  },
+  {
+    pattern: /^https:\/\/api\.inference\.wandb\.ai(\/|$)/,
+    provider: "COREWEAVE",
   },
   {
     pattern: deepinfra,

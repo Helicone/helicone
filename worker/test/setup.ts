@@ -228,6 +228,15 @@ vi.mock("@supabase/supabase-js", () => ({
             config: null,
             byok_enabled: isByokEnabled,
           },
+          coreweave: {
+            org_id: "test-org-id",
+            provider_name: "coreweave",
+            decrypted_provider_key: "test-coreweave-api-key",
+            decrypted_provider_secret_key: null,
+            auth_type: "api_key",
+            config: null,
+            byok_enabled: isByokEnabled,
+          },
           canopywave: {
             org_id: "test-org-id",
             provider_name: "canopywave",

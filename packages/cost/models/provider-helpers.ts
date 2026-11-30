@@ -44,6 +44,8 @@ export function heliconeProviderToModelProviderName(
       return "deepseek";
     case "OPENROUTER":
       return "openrouter";
+    case "COREWEAVE":
+      return "coreweave";
     case "DEEPINFRA":
       return "deepinfra";
     case "MISTRAL":
@@ -140,6 +142,9 @@ export const dbProviderToProvider = (
   }
   if (provider === "novita" || provider === "Novita") {
     return "novita";
+  }
+  if (provider === "coreweave" || provider === "CoreWeave") {
+    return "coreweave";
   }
   if (provider === "deepinfra" || provider === "DeepInfra") {
     return "deepinfra";
