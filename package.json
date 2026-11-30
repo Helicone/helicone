@@ -25,6 +25,7 @@
     "@peculiar/x509": "1.13.0"
   },
   "devDependencies": {
+    "@gglint/cli": "^0.6.0",
     "husky": "^9.1.7",
     "ts-jest": "^29.4.1"
   }
