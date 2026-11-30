@@ -1,3 +1,4 @@
+import { coreweaveChatParameters } from "../../../providers/coreweave";
 import { ModelProviderName } from "../../../providers";
 import type { ModelProviderConfig } from "../../../types";
 import { LlamaModelName } from "./models";
@@ -695,6 +696,17 @@ export const endpoints = {
     endpointConfigs: {
       "*": {},
     },
+  },
+  "llama-3.1-8b-instruct:coreweave": {
+    providerModelId: "meta-llama/Llama-3.1-8B-Instruct",
+    provider: "coreweave",
+    author: "meta-llama",
+    pricing: [{ threshold: 0, input: 0.00000022, output: 0.00000022 }],
+    contextLength: 131_072,
+    maxCompletionTokens: 131_072,
+    supportedParameters: coreweaveChatParameters,
+    ptbEnabled: false,
+    endpointConfigs: { "*": {} },
   },
 } satisfies Partial<
   Record<`${LlamaModelName}:${ModelProviderName}`, ModelProviderConfig>

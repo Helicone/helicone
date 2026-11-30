@@ -1,3 +1,4 @@
+import { coreweaveChatParameters } from "../../../providers/coreweave";
 import { ModelProviderName } from "../../../providers";
 import type { ModelProviderConfig } from "../../../types";
 import { GPTOSSModelName } from "./models";
@@ -279,6 +280,17 @@ export const endpoints = {
     endpointConfigs: {
       "*": {},
     },
+  },
+  "gpt-oss-20b:coreweave": {
+    providerModelId: "openai/gpt-oss-20b",
+    provider: "coreweave",
+    author: "openai",
+    pricing: [{ threshold: 0, input: 0.00000003, output: 0.00000013 }],
+    contextLength: 131_072,
+    maxCompletionTokens: 131_072,
+    supportedParameters: coreweaveChatParameters,
+    ptbEnabled: false,
+    endpointConfigs: { "*": {} },
   },
 } satisfies Partial<
   Record<`${GPTOSSModelName}:${ModelProviderName}`, ModelProviderConfig>
