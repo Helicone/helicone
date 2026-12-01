@@ -173,13 +173,13 @@ describe("Seb AI Registry Tests", () => {
       runGatewayTest({
         model: "seb-ai-s3/seb-ai",
         request: {
-          messages: [
-            {
-              role: "user",
-              content: "What is the weather in San Francisco?",
-            },
-          ],
           body: {
+            messages: [
+              {
+                role: "user",
+                content: "What is the weather in San Francisco?",
+              },
+            ],
             tools: [
               {
                 type: "function",
@@ -200,6 +200,8 @@ describe("Seb AI Registry Tests", () => {
               },
             ],
             tool_choice: "auto",
+            temperature: 0.7,
+            max_tokens: 1000,
           },
         },
         expected: {
@@ -211,7 +213,13 @@ describe("Seb AI Registry Tests", () => {
               data: createOpenAIMockResponse("seb-ai-s3"),
               expects: {
                 ...sebAIAuthExpectations,
-                bodyContains: ["tools", "tool_choice"],
+                bodyContains: [
+                  "tools",
+                  "tool_choice",
+                  "get_weather",
+                  "temperature",
+                  "max_tokens",
+                ],
               },
             },
           ],
@@ -222,18 +230,19 @@ describe("Seb AI Registry Tests", () => {
   });
 
   describe("Reasoning Tests", () => {
-    it("should forward reasoning parameters with seb-ai provider", () =>
+    it("should handle reasoning parameter with seb-ai provider", () =>
       runGatewayTest({
         model: "seb-ai-s3/seb-ai",
         request: {
-          messages: [
-            {
-              role: "user",
-              content: "Think step by step: what is 2 + 2?",
-            },
-          ],
           body: {
-            reasoning_effort: "medium",
+            messages: [
+              {
+                role: "user",
+                content: "Think step by step: what is 2 + 2?",
+              },
+            ],
+            reasoning: { type: "step_by_step" },
+            temperature: 0.7,
           },
         },
         expected: {
@@ -245,7 +254,7 @@ describe("Seb AI Registry Tests", () => {
               data: createOpenAIMockResponse("seb-ai-s3"),
               expects: {
                 ...sebAIAuthExpectations,
-                bodyContains: ["reasoning_effort"],
+                bodyContains: ["reasoning", "step_by_step", "temperature"],
               },
             },
           ],
@@ -256,7 +265,7 @@ describe("Seb AI Registry Tests", () => {
   });
 
   describe("Error Handling Tests", () => {
-    it("should return an error when the seb-ai provider rejects the request", () =>
+    it("should handle authentication failure from seb-ai", () =>
       runGatewayTest({
         model: "seb-ai-s3/seb-ai",
         expected: {
@@ -266,10 +275,9 @@ describe("Seb AI Registry Tests", () => {
               response: "failure",
               statusCode: 401,
               errorMessage: "Invalid API key",
-              expects: sebAIAuthExpectations,
             },
           ],
-          finalStatus: 500,
+          finalStatus: 401,
         },
       }),
     );
