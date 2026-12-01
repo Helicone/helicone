@@ -69,6 +69,7 @@ const modelProviderConfigs = {
   ...mistralEndpointConfig,
   ...zaiEndpointConfig,
   ...baiduEndpointConfig,
+  ...perplexityEndpointConfig,
   ...sebaiEndpointConfig,
 } satisfies Record<string, ModelProviderConfig>;
 
