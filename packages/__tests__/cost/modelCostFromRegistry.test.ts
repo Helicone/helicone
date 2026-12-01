@@ -435,5 +435,77 @@ describe("modelCostBreakdownFromRegistry", () => {
         expect(breakdown.cachedInputCost).toBe(30000 * 0.000002 * 0.1);
       }
     });
+
+    it("should use base tier pricing for Claude Sonnet 4.5 on Bedrock under 200K tokens", () => {
+      const modelUsage: ModelUsage = {
+        input: 150000, // 150K tokens - under threshold
+        output: 20000,
+        cacheDetails: {
+          cachedInput: 10000,
+        },
+      };
+
+      const breakdown = modelCostBreakdownFromRegistry({
+        modelUsage,
+        providerModelId: "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        provider: "bedrock" as ModelProviderName,
+      });
+
+      expect(breakdown).not.toBeNull();
+      if (breakdown) {
+        // Base tier: $3/M input, $15/M output
+        expect(breakdown.inputCost).toBe(150000 * 0.000003);
+        expect(breakdown.outputCost).toBe(20000 * 0.000015);
+        expect(breakdown.totalCost).toBe(
+          breakdown.inputCost + breakdown.outputCost + breakdown.cachedInputCost
+        );
+      }
+    });
+
+    it("should use higher tier pricing for Claude Sonnet 4.5 on Bedrock over 200K tokens", () => {
+      const modelUsage: ModelUsage = {
+        input: 250000, // 250K tokens - over 200K threshold
+        output: 50000,
+        cacheDetails: {
+          cachedInput: 10000,
+        },
+      };
+
+      const breakdown = modelCostBreakdownFromRegistry({
+        modelUsage,
+        providerModelId: "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        provider: "bedrock" as ModelProviderName,
+      });
+
+      expect(breakdown).not.toBeNull();
+      if (breakdown) {
+        // Higher tier: $6/M input, $22.50/M output
+        expect(breakdown.inputCost).toBe(250000 * 0.000006);
+        expect(breakdown.outputCost).toBe(50000 * 0.0000225);
+        expect(breakdown.totalCost).toBe(
+          breakdown.inputCost + breakdown.outputCost + breakdown.cachedInputCost
+        );
+      }
+    });
+
+    it("should use higher tier pricing for Claude Sonnet 4.5 through Helicone over 200K tokens", () => {
+      const modelUsage: ModelUsage = {
+        input: 250000, // 250K tokens - over 200K threshold
+        output: 50000,
+      };
+
+      const breakdown = modelCostBreakdownFromRegistry({
+        modelUsage,
+        providerModelId: "pa/claude-sonnet-4-5-20250929",
+        provider: "helicone" as ModelProviderName,
+      });
+
+      expect(breakdown).not.toBeNull();
+      if (breakdown) {
+        // Higher tier: $6/M input, $22.50/M output
+        expect(breakdown.inputCost).toBe(250000 * 0.000006);
+        expect(breakdown.outputCost).toBe(50000 * 0.0000225);
+      }
+    });
   });
 });
