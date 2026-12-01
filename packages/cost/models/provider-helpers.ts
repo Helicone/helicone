@@ -62,6 +62,8 @@ export function heliconeProviderToModelProviderName(
       return "fireworks";
     case "CANOPYWAVE":
       return "canopywave";
+    case "SEB-AI":
+      return "seb-ai";
     // new registry does not have
     case "LOCAL":
     case "HELICONE":
@@ -137,6 +139,9 @@ export const dbProviderToProvider = (
   }
   if (provider === "canopywave" || provider === "Canopy Wave") {
     return "canopywave";
+  }
+  if (provider === "seb-ai" || provider === "Seb AI") {
+    return "seb-ai";
   }
   if (provider === "novita" || provider === "Novita") {
     return "novita";
