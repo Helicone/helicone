@@ -33,6 +33,7 @@ import { deepseekModels, deepseekEndpointConfig } from "./authors/deepseek";
 import { mistralModels, mistralEndpointConfig } from "./authors/mistral";
 import { zaiModels, zaiEndpointConfig } from "./authors/zai";
 import { baiduModels, baiduEndpointConfig } from "./authors/baidu";
+import { sebaiModels, sebaiEndpointConfig } from "./authors/seb-ai";
 import {
   perplexityModels,
   perplexityEndpointConfig,
@@ -52,6 +53,7 @@ const allModels = {
   ...zaiModels,
   ...baiduModels,
   ...perplexityModels,
+  ...sebaiModels,
 } satisfies Record<string, ModelConfig>;
 
 // Combine all endpoint configs
@@ -67,7 +69,7 @@ const modelProviderConfigs = {
   ...mistralEndpointConfig,
   ...zaiEndpointConfig,
   ...baiduEndpointConfig,
-  ...perplexityEndpointConfig,
+  ...sebaiEndpointConfig,
 } satisfies Record<string, ModelProviderConfig>;
 
 // Combine all archived endpoints
