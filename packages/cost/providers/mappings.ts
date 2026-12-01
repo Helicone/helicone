@@ -95,7 +95,7 @@ const chutes = /^https:\/\/(llm\.)?chutes\.com(\/|$)/;
 // https://api.cerebras.ai
 const cerebras = /^https:\/\/api\.cerebras\.ai(\/|$)/;
 
-// https://inference.canywave.io
+// https://inference.canopywave.io
 const canopywave = /^https:\/\/inference\.canopywave\.io(\/|$)/;
 // https://sebaioffical.lovable.app/api/sebaiapi
 const sebai = /^https:\/\/sebaioffical\.lovable\.app\/api\/sebaiapi(\/|$)/;
