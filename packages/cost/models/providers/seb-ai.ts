@@ -1,7 +1,7 @@
 import { BaseProvider } from "./base";
 import type {
   AuthContext,
-  ComplexAuth,
+  AuthResult,
   Endpoint,
   RequestParams,
 } from "../types";
@@ -16,9 +16,11 @@ export class SebAIProvider extends BaseProvider {
   // Seb AI authenticates with an `X-API-Key` header instead of the
   // standard `Authorization: Bearer <key>` header, so the default
   // Bearer auth provided by BaseProvider is overridden here.
-  authenticate(authContext: AuthContext, endpoint?: Endpoint): ComplexAuth {
+  authenticate(authContext: AuthContext, endpoint: Endpoint): AuthResult {
     return {
-      "X-API-Key": `${authContext.providerKeys?.["seb-ai"]}`,
+      headers: {
+        "X-API-Key": authContext.apiKey || "",
+      },
     };
   }
 
