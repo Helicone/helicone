@@ -82,6 +82,8 @@ mkdir -p certs
 openssl req -x509 -newkey rsa:4096 -sha256 -days 365 \
   -nodes -keyout certs/server.key -out certs/server.crt \
   -subj "/CN=valkey" -addext "subjectAltName=DNS:valkey,DNS:localhost,IP:127.0.0.1"
+# The Valkey image runs valkey-server as uid 999, which must be able to read the key.
+sudo chown 999 certs/server.key
 ```
 
 ## Migrating from Redis

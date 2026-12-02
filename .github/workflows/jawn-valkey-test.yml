@@ -41,8 +41,9 @@ jobs:
             -out /tmp/valkey-tls/server.crt \
             -subj "/CN=localhost" \
             -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
-          chmod 600 /tmp/valkey-tls/server.key
-          chmod 644 /tmp/valkey-tls/server.crt
+          # valkey-server runs as uid 999 in the image, so it cannot read a
+          # runner-owned 600 key. This key is throwaway, so 644 is fine.
+          chmod 644 /tmp/valkey-tls/server.key /tmp/valkey-tls/server.crt
 
       # Start Valkey 7.2 with TLS enabled (minimum supported version)
       - name: Start Valkey with TLS
