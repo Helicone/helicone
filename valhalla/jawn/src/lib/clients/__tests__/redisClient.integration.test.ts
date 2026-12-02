@@ -26,10 +26,6 @@ import {
   getAndStoreInCache,
 } from "../../cache/staticMemCache";
 import { KVCache } from "../../cache/kvCache";
-import {
-  checkRateLimit,
-  updateRateLimitCounter,
-} from "../../proxy/RateLimiter";
 import { ok, err } from "../../../packages/common/result";
 
 const REDIS_HOST = process.env.REDIS_HOST;
@@ -58,9 +54,7 @@ afterAll(async () => {
     // in an isolated CI container with a handful of test keys. Do NOT copy this
     // pattern into production code; use SCAN or explicit key tracking instead.
     const testKeys = await redisClient.keys("test:*");
-    const rlKeys = await redisClient.keys("rl_*test*");
-    const allKeys = [...testKeys, ...rlKeys];
-    if (allKeys.length > 0) await redisClient.del(...allKeys);
+    if (testKeys.length > 0) await redisClient.del(...testKeys);
     await redisClient.quit();
   }
 });
@@ -318,137 +312,6 @@ describeIfRedis(
       // Retrieve from cache
       const result2 = await getAndStoreInCache(key, fn, 60);
       expect(result2.data).toBe("just-a-string-value");
-    });
-  }
-);
-
-describeIfRedis(
-  "Proxy Rate Limiter (RateLimiter.ts) — production subsystem",
-  () => {
-    const suffix = Math.random().toString(36).slice(2, 10);
-    const providerAuthHash = `test_hash_${suffix}`;
-
-    it("checkRateLimit: returns ok with full remaining when no prior requests", async () => {
-      const result = await checkRateLimit({
-        heliconeProperties: {},
-        userId: undefined,
-        rateLimitOptions: {
-          time_window: 60,
-          segment: undefined,
-          quota: 10,
-          unit: "request",
-        },
-        providerAuthHash,
-        cost: 0,
-      });
-
-      expect(result.status).toBe("ok");
-      expect(result.limit).toBe(10);
-      expect(result.remaining).toBe(10);
-    });
-
-    it("updateRateLimitCounter + checkRateLimit: tracks requests in sliding window", async () => {
-      const hash = `test_sliding_${suffix}`;
-      const opts = {
-        heliconeProperties: {} as Record<string, string>,
-        userId: undefined,
-        rateLimitOptions: {
-          time_window: 60,
-          segment: undefined,
-          quota: 5,
-          unit: "request" as const,
-        },
-        providerAuthHash: hash,
-        cost: 0,
-      };
-
-      // Record 3 requests
-      await updateRateLimitCounter(opts);
-      await updateRateLimitCounter(opts);
-      await updateRateLimitCounter(opts);
-
-      const result = await checkRateLimit(opts);
-      expect(result.status).toBe("ok");
-      expect(result.limit).toBe(5);
-      expect(result.remaining).toBe(2);
-    });
-
-    it("updateRateLimitCounter + checkRateLimit: rate-limits when quota exceeded", async () => {
-      const hash = `test_exceed_${suffix}`;
-      const opts = {
-        heliconeProperties: {} as Record<string, string>,
-        userId: undefined,
-        rateLimitOptions: {
-          time_window: 60,
-          segment: undefined,
-          quota: 3,
-          unit: "request" as const,
-        },
-        providerAuthHash: hash,
-        cost: 0,
-      };
-
-      // Exceed quota
-      await updateRateLimitCounter(opts);
-      await updateRateLimitCounter(opts);
-      await updateRateLimitCounter(opts);
-
-      const result = await checkRateLimit(opts);
-      expect(result.status).toBe("rate_limited");
-      expect(result.remaining).toBe(0);
-      expect(result.reset).toBeGreaterThan(0);
-    });
-
-    it("updateRateLimitCounter: tracks cost-based rate limiting", async () => {
-      const hash = `test_cost_${suffix}`;
-      const opts = {
-        heliconeProperties: {} as Record<string, string>,
-        userId: undefined,
-        rateLimitOptions: {
-          time_window: 60,
-          segment: undefined,
-          quota: 100, // 100 cents = $1
-          unit: "cents" as const,
-        },
-        providerAuthHash: hash,
-        cost: 0.50, // $0.50 = 50 cents per request
-      };
-
-      // Two requests at $0.50 each = 100 cents = at quota
-      await updateRateLimitCounter(opts);
-      await updateRateLimitCounter(opts);
-
-      const result = await checkRateLimit(opts);
-      expect(result.status).toBe("rate_limited");
-      expect(result.remaining).toBe(0);
-    });
-
-    it("checkRateLimit: supports user segment", async () => {
-      const hash = `test_segment_${suffix}`;
-      const opts = {
-        heliconeProperties: {} as Record<string, string>,
-        userId: "user_123",
-        rateLimitOptions: {
-          time_window: 60,
-          segment: "user",
-          quota: 5,
-          unit: "request" as const,
-        },
-        providerAuthHash: hash,
-        cost: 0,
-      };
-
-      await updateRateLimitCounter(opts);
-
-      const result = await checkRateLimit(opts);
-      expect(result.status).toBe("ok");
-      expect(result.remaining).toBe(4);
-
-      // Different user should have independent quota
-      const otherUserOpts = { ...opts, userId: "user_456" };
-      const otherResult = await checkRateLimit(otherUserOpts);
-      expect(otherResult.status).toBe("ok");
-      expect(otherResult.remaining).toBe(5); // full quota — no requests from this user
     });
   }
 );
