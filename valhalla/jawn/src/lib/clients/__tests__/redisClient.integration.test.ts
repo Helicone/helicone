@@ -11,7 +11,7 @@
 
 import { randomBytes } from "crypto";
 
-// Must be set before importing staticMemCache which reads it via SecretManager.
+// Key for staticMemCache's encrypt/decrypt, read through SecretManager.
 process.env.REQUEST_CACHE_KEY = randomBytes(32).toString("hex");
 
 // --- Imports: uses the real production redisClient singleton (no mock) ---
@@ -27,6 +27,7 @@ import {
 } from "../../cache/staticMemCache";
 import { KVCache } from "../../cache/kvCache";
 import { ok, err } from "../../../packages/common/result";
+import { hashAuth } from "../../../utils/hash";
 import { consumeFixedWindow } from "../../../utils/fixedWindowRateLimit";
 import { checkOrgRateLimit } from "../../../managers/evaluator/orgRateLimit";
 import {
@@ -198,25 +199,23 @@ describeIfRedis("KVCache (kvCache.ts) — production subsystem", () => {
     expect(result).toBeNull();
   });
 
-  it("serves from memory on second get (no extra Redis call)", async () => {
+  it("reads Redis once on a cold get, then serves from memory", async () => {
     const key = `test:kv:${suffix}:memhit`;
     await kvCache.set(key, "memory-first");
 
-    // Spy on the production singleton's get method
+    // set() also fills this instance's memory, so read with a cold instance.
+    const coldCache = new KVCache(2000);
     const getSpy = jest.spyOn(getClient(), "get");
 
-    // First get populates memory from Redis if needed
-    const r1 = await kvCache.get(key);
-    expect(r1).toBe("memory-first");
+    try {
+      expect(await coldCache.get(key)).toBe("memory-first");
+      expect(getSpy).toHaveBeenCalledTimes(1);
 
-    const callsAfterFirst = getSpy.mock.calls.length;
-
-    // Second get should come from memory — no additional Redis call
-    const r2 = await kvCache.get(key);
-    expect(r2).toBe("memory-first");
-    expect(getSpy.mock.calls.length).toBe(callsAfterFirst);
-
-    getSpy.mockRestore();
+      expect(await coldCache.get(key)).toBe("memory-first");
+      expect(getSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      getSpy.mockRestore();
+    }
   });
 
   it("handles complex nested objects", async () => {
@@ -245,16 +244,54 @@ describeIfRedis("KVCache (kvCache.ts) — production subsystem", () => {
 describeIfRedis(
   "storeInCache / getFromCache / getAndStoreInCache — production encrypted cache subsystem",
   () => {
+    // storeInCache also fills a process-wide memory cache that getFromCache
+    // reads first, and it swallows Redis errors. So these tests check Valkey
+    // directly, and seed Valkey directly to force the Redis read path.
     const suffix = Math.random().toString(36).slice(2, 10);
+    const usedHashes: string[] = [];
 
-    it("storeInCache + getFromCache: encrypts, stores, and retrieves a value", async () => {
+    async function valkeyKey(key: string): Promise<string> {
+      const hashed = await hashAuth(key);
+      usedHashes.push(hashed);
+      return hashed;
+    }
+
+    async function readFromValkey(key: string): Promise<string | null> {
+      const raw = await getClient().get(await valkeyKey(key));
+      return raw === null ? null : decrypt(JSON.parse(raw));
+    }
+
+    async function seedValkey(key: string, value: string): Promise<void> {
+      const encrypted = JSON.stringify(await encrypt(value));
+      await getClient().set(await valkeyKey(key), encrypted, "EX", 60);
+    }
+
+    afterAll(async () => {
+      if (usedHashes.length > 0) await getClient().del(...usedHashes);
+    });
+
+    it("storeInCache writes the encrypted value to Valkey with a TTL", async () => {
       const key = `test:store:${suffix}:basic`;
       const value = "provider-key-abc123";
 
       await storeInCache(key, value, 60);
-      const retrieved = await getFromCache(key);
 
-      expect(retrieved).toBe(value);
+      const hashed = await valkeyKey(key);
+      const raw = await getClient().get(hashed);
+      expect(raw).not.toBeNull();
+      expect(raw).not.toContain(value);
+      expect(await readFromValkey(key)).toBe(value);
+      const ttl = await getClient().ttl(hashed);
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(60);
+    });
+
+    it("getFromCache reads from Valkey on a memory miss", async () => {
+      const key = `test:store:${suffix}:cold`;
+      const jsonValue = JSON.stringify({ apiKey: "sk-test", orgId: "org_x" });
+      await seedValkey(key, jsonValue);
+
+      expect(await getFromCache(key)).toBe(jsonValue);
     });
 
     it("getFromCache returns null for a key that was never stored", async () => {
@@ -262,21 +299,7 @@ describeIfRedis(
       expect(result).toBeNull();
     });
 
-    it("storeInCache stores JSON and getFromCache returns the JSON string", async () => {
-      const key = `test:store:${suffix}:json`;
-      const jsonValue = JSON.stringify({ apiKey: "sk-test", orgId: "org_x" });
-
-      await storeInCache(key, jsonValue, 60);
-      const retrieved = await getFromCache(key);
-
-      expect(retrieved).toBe(jsonValue);
-      expect(JSON.parse(retrieved!)).toEqual({
-        apiKey: "sk-test",
-        orgId: "org_x",
-      });
-    });
-
-    it("getAndStoreInCache: caches the result of a function on first call", async () => {
+    it("getAndStoreInCache: stores the first result in Valkey and reuses it", async () => {
       const key = `test:gas:${suffix}:first`;
       let callCount = 0;
 
@@ -289,12 +312,24 @@ describeIfRedis(
       expect(result1.error).toBeNull();
       expect(result1.data).toEqual({ name: "computed", n: 1 });
       expect(callCount).toBe(1);
+      expect(JSON.parse((await readFromValkey(key))!)).toEqual({
+        name: "computed",
+        n: 1,
+      });
 
-      // Second call should return cached, fn not called again
       const result2 = await getAndStoreInCache(key, fn, 60);
-      expect(result2.error).toBeNull();
       expect(result2.data).toEqual({ name: "computed", n: 1 });
-      expect(callCount).toBe(1); // still 1 — served from cache
+      expect(callCount).toBe(1);
+    });
+
+    it("getAndStoreInCache: serves a Valkey-only value without calling fn", async () => {
+      const key = `test:gas:${suffix}:cold`;
+      await seedValkey(key, JSON.stringify({ name: "from-valkey" }));
+      const fn = jest.fn(async () => ok({ name: "computed" }));
+
+      const result = await getAndStoreInCache(key, fn, 60);
+      expect(result.data).toEqual({ name: "from-valkey" });
+      expect(fn).not.toHaveBeenCalled();
     });
 
     it("getAndStoreInCache: does not cache errors", async () => {
@@ -308,24 +343,25 @@ describeIfRedis(
 
       const result1 = await getAndStoreInCache<string, string>(key, fn, 60);
       expect(result1.error).toBe("something went wrong");
-      expect(callCount).toBe(1);
+      expect(await readFromValkey(key)).toBeNull();
 
-      // Call again — fn should be invoked again since errors aren't cached
       const result2 = await getAndStoreInCache<string, string>(key, fn, 60);
       expect(result2.error).toBe("something went wrong");
       expect(callCount).toBe(2);
     });
 
-    it("getAndStoreInCache: handles string values with _helicone_cached_string wrapper", async () => {
+    it("getAndStoreInCache: round-trips string values through Valkey", async () => {
       const key = `test:gas:${suffix}:str`;
-      const fn = async () => ok("just-a-string-value");
+      await getAndStoreInCache(key, async () => ok("just-a-string-value"), 60);
+      const stored = await readFromValkey(key);
 
-      const result1 = await getAndStoreInCache(key, fn, 60);
-      expect(result1.data).toBe("just-a-string-value");
-
-      // Retrieve from cache
-      const result2 = await getAndStoreInCache(key, fn, 60);
-      expect(result2.data).toBe("just-a-string-value");
+      // A cold reader (value only in Valkey) must unwrap the string the same way.
+      const coldKey = `test:gas:${suffix}:str-cold`;
+      await seedValkey(coldKey, stored!);
+      const fn = jest.fn(async () => ok("computed"));
+      const result = await getAndStoreInCache(coldKey, fn, 60);
+      expect(result.data).toBe("just-a-string-value");
+      expect(fn).not.toHaveBeenCalled();
     });
   }
 );

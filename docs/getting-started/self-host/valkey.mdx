@@ -20,8 +20,9 @@ REDIS_HOST=your-valkey-host.example.com
 Jawn always connects with TLS enabled. Your Valkey instance must accept TLS connections. Most managed Valkey/Redis services (AWS ElastiCache, GCP Memorystore, etc.) enable TLS by default. For self-hosted deployments, configure Valkey with `--tls-port` and provide server certificates.
 
 <Note>
-  For local development without TLS, you can run Jawn without setting `REDIS_HOST` — it will
-  fall back to in-process memory caching (see Graceful Degradation below).
+  For local development without TLS, you can run Jawn without setting `REDIS_HOST`. Most
+  subsystems then fall back to in-process memory, but API rate limiting is turned off (see
+  Running Without Valkey below).
 </Note>
 
 ## What's Verified
@@ -35,7 +36,7 @@ The following table shows Valkey compatibility status for each Redis subsystem i
 | Fixed-Window Rate Limiter | `src/utils/fixedWindowRateLimit.ts` | `INCR`, `PEXPIRE` | Verified in CI (subsystem imported) |
 | Org Rate Limiter | `src/managers/evaluator/orgRateLimit.ts` | `MULTI`, `INCR`, `EXPIRE`, `EXEC` | Verified in CI (subsystem imported) |
 | PI Device-Link Sessions | `src/lib/stores/piSessionStore.ts` | `SET PX`, `GET`, `DEL` | Verified in CI (subsystem imported) |
-| HTTP API Rate Limiter | `src/middleware/ratelimitter.ts` | `SCRIPT LOAD`, `EVALSHA`, `INCR`, `PTTL`, `PEXPIRE` | Commands verified in CI |
+| HTTP API Rate Limiter | `src/middleware/ratelimitter.ts` | `SCRIPT LOAD`, `EVALSHA`, `INCR`, `PTTL`, `PEXPIRE`, `DECR`, `DEL` | Commands verified in CI |
 | Usage Limit Cache | `src/managers/UsageLimitManager.ts` | `GET`, `SET EX` | Commands verified in CI |
 
 ## Docker Compose Example
@@ -46,11 +47,11 @@ services:
     image: valkey/valkey:7.2-alpine
     command: >
       valkey-server
-        --tls-port 6379
-        --port 0
-        --tls-cert-file /tls/server.crt
-        --tls-key-file /tls/server.key
-        --tls-auth-clients no
+      --tls-port 6379
+      --port 0
+      --tls-cert-file /tls/server.crt
+      --tls-key-file /tls/server.key
+      --tls-auth-clients no
     volumes:
       - ./certs:/tls:ro
     ports:
@@ -92,9 +93,19 @@ sudo chown 999 certs/server.key
 2. Restart Jawn
 3. Existing cached data in Redis will naturally expire (all values have TTLs)
 
-## Graceful Degradation
+## Running Without Valkey
 
-When `REDIS_HOST` is not set, Jawn operates without a cache backend using in-process memory caching only. This is useful for development or minimal deployments.
+When `REDIS_HOST` is not set, Jawn still starts, but each subsystem behaves differently:
+
+| Subsystem | Without `REDIS_HOST` |
+|-----------|----------------------|
+| KV Cache, Encrypted Key Cache | In-process memory only |
+| Fixed-Window Rate Limiter, Org Rate Limiter | Per-process memory counters, not shared across Jawn instances |
+| PI Device-Link Sessions | In-process memory, single Jawn instance only |
+| HTTP API Rate Limiter | Disabled: API requests are not rate limited |
+| Usage Limit Cache | Disabled: usage limits are recomputed on every check |
+
+This is fine for local development. Production deployments should set `REDIS_HOST`.
 
 ## Requirements
 
