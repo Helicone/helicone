@@ -27,6 +27,20 @@ import {
 } from "../../cache/staticMemCache";
 import { KVCache } from "../../cache/kvCache";
 import { ok, err } from "../../../packages/common/result";
+import { consumeFixedWindow } from "../../../utils/fixedWindowRateLimit";
+import { checkOrgRateLimit } from "../../../managers/evaluator/orgRateLimit";
+import {
+  PI_SESSION_TTL_MS,
+  createPendingPiSession,
+  hashPiSessionId,
+  linkPiSession,
+  redeemPiSession,
+} from "../../stores/piSessionStore";
+
+// piSessionStore also writes to Postgres; only its Redis calls are under test.
+jest.mock("../../shared/db/dbExecute", () => ({ dbExecute: jest.fn() }));
+import { dbExecute } from "../../shared/db/dbExecute";
+const mockDbExecute = dbExecute as jest.MockedFunction<typeof dbExecute>;
 
 const REDIS_HOST = process.env.REDIS_HOST;
 
@@ -312,6 +326,146 @@ describeIfRedis(
       // Retrieve from cache
       const result2 = await getAndStoreInCache(key, fn, 60);
       expect(result2.data).toBe("just-a-string-value");
+    });
+  }
+);
+
+describeIfRedis(
+  "Fixed-window rate limiter (fixedWindowRateLimit.ts) — production subsystem",
+  () => {
+    const suffix = Math.random().toString(36).slice(2, 10);
+    const usedKeys: string[] = [];
+    const key = (name: string) => {
+      const k = `test:fw:${suffix}:${name}`;
+      usedKeys.push(`rl:fixed:${k}`);
+      return k;
+    };
+
+    afterAll(async () => {
+      if (usedKeys.length > 0) await getClient().del(...usedKeys);
+    });
+
+    it("counts in Valkey and rejects past the limit", async () => {
+      const k = key("limit");
+      expect(await consumeFixedWindow(k, 2, 60_000)).toBe(true);
+      expect(await consumeFixedWindow(k, 2, 60_000)).toBe(true);
+      expect(await consumeFixedWindow(k, 2, 60_000)).toBe(false);
+
+      // The count lives in Valkey, not the per-process memory fallback.
+      expect(await getClient().get(`rl:fixed:${k}`)).toBe("3");
+      const pttl = await getClient().pttl(`rl:fixed:${k}`);
+      expect(pttl).toBeGreaterThan(0);
+      expect(pttl).toBeLessThanOrEqual(60_000);
+    });
+
+    it("allows again once the window expires", async () => {
+      const k = key("reset");
+      expect(await consumeFixedWindow(k, 1, 300)).toBe(true);
+      expect(await consumeFixedWindow(k, 1, 300)).toBe(false);
+
+      await new Promise((r) => setTimeout(r, 600));
+      expect(await consumeFixedWindow(k, 1, 300)).toBe(true);
+    });
+  }
+);
+
+describeIfRedis(
+  "Org rate limiter (orgRateLimit.ts) — MULTI/EXEC production subsystem",
+  () => {
+    const bucket = `test-${Math.random().toString(36).slice(2, 10)}`;
+    const pattern = `jawn:org-rl:${bucket}:*`;
+
+    afterAll(async () => {
+      const keys = await getClient().keys(pattern);
+      if (keys.length > 0) await getClient().del(...keys);
+    });
+
+    it("shares the count across instances and blocks past the limit, per org", async () => {
+      // A long window keeps the test clear of a window rollover.
+      const windowSeconds = 3600;
+      const params = { bucket, limit: 3, windowSeconds };
+      const windowIndex = Math.floor(Date.now() / (windowSeconds * 1000));
+      const orgAKey = `jawn:org-rl:${bucket}:org-a:${windowIndex}`;
+
+      // Hits from another Jawn instance. A misread EXEC reply would fall
+      // back to this process's memory and start again at 1.
+      await getClient().set(orgAKey, "2");
+
+      const r1 = await checkOrgRateLimit({ ...params, orgId: "org-a" });
+      const r2 = await checkOrgRateLimit({ ...params, orgId: "org-a" });
+      expect(r1).toEqual({ allowed: true, count: 3, limit: 3 });
+      expect(r2).toEqual({ allowed: false, count: 4, limit: 3 });
+
+      const other = await checkOrgRateLimit({ ...params, orgId: "org-b" });
+      expect(other).toEqual({ allowed: true, count: 1, limit: 3 });
+
+      const ttl = await getClient().ttl(orgAKey);
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(windowSeconds + 1);
+    });
+  }
+);
+
+describeIfRedis(
+  "PI device-link sessions (piSessionStore.ts) — production subsystem",
+  () => {
+    const usedHashes: string[] = [];
+
+    beforeEach(() => {
+      mockDbExecute.mockReset();
+    });
+
+    afterAll(async () => {
+      const keys = usedHashes.flatMap((h) => [`pi:pending:${h}`, `pi:user:${h}`]);
+      if (keys.length > 0) await getClient().del(...keys);
+    });
+
+    async function newSession() {
+      const sessionId = await createPendingPiSession();
+      const hash = hashPiSessionId(sessionId);
+      usedHashes.push(hash);
+      return { sessionId, hash };
+    }
+
+    it("createPendingPiSession stores the pending marker with a PX TTL", async () => {
+      const { hash } = await newSession();
+
+      expect(await getClient().get(`pi:pending:${hash}`)).toBe("1");
+      const pttl = await getClient().pttl(`pi:pending:${hash}`);
+      expect(pttl).toBeGreaterThan(0);
+      expect(pttl).toBeLessThanOrEqual(PI_SESSION_TTL_MS);
+    });
+
+    it("linkPiSession claims the pending id only once", async () => {
+      mockDbExecute.mockResolvedValue({ data: [], error: null });
+      const { sessionId, hash } = await newSession();
+      const params = { sessionId, organizationId: "org-1", userId: "user-1" };
+
+      expect((await linkPiSession(params)).error).toBeNull();
+      expect(await getClient().get(`pi:pending:${hash}`)).toBeNull();
+      expect(await getClient().get(`pi:user:${hash}`)).toBe("user-1");
+
+      const second = await linkPiSession(params);
+      expect(second.error).toBe("Session not found or expired");
+      expect(mockDbExecute).toHaveBeenCalledTimes(1);
+    });
+
+    it("redeemPiSession returns the linked user once", async () => {
+      mockDbExecute.mockResolvedValue({ data: [], error: null });
+      const { sessionId, hash } = await newSession();
+      await linkPiSession({ sessionId, organizationId: "org-1", userId: "user-1" });
+
+      mockDbExecute.mockResolvedValue({
+        data: [{ organization_id: "org-1" }],
+        error: null,
+      });
+      const redeemed = await redeemPiSession(sessionId);
+      expect(redeemed.error).toBeNull();
+      expect(redeemed.data).toEqual({ organizationId: "org-1", userId: "user-1" });
+      expect(await getClient().get(`pi:user:${hash}`)).toBeNull();
+
+      // Even if the DB row were still there, the Valkey key is gone.
+      expect((await redeemPiSession(sessionId)).error).toBe("Session not found");
     });
   }
 );

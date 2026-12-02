@@ -7,7 +7,7 @@ description: "Use Valkey as the Redis-compatible backend for Helicone's Jawn API
 
 ## Overview
 
-Valkey is an officially supported, Redis-compatible backend for Helicone's Jawn API server. The `ioredis` client connects to Valkey with zero code changes. All four Redis subsystems' commands are verified compatible on both backends — the two core subsystems (KV Cache, Encrypted Key Cache) are imported and exercised directly in CI, while the remaining two (HTTP API Rate Limiter, Usage Limit Cache) have their command patterns verified. CI tests against Valkey 7.2 (the minimum supported version).
+Valkey is an officially supported, Redis-compatible backend for Helicone's Jawn API server. The `ioredis` client connects to Valkey with zero code changes. All seven Redis subsystems' commands are verified compatible on both backends — five subsystems (KV Cache, Encrypted Key Cache, Fixed-Window Rate Limiter, Org Rate Limiter, PI Device-Link Sessions) are imported and exercised directly in CI, while the remaining two (HTTP API Rate Limiter, Usage Limit Cache) have their command patterns verified. CI tests against Valkey 7.2 (the minimum supported version).
 
 ## Configuration
 
@@ -32,6 +32,9 @@ The following table shows Valkey compatibility status for each Redis subsystem i
 |-----------|------|----------|--------|
 | KV Cache | `src/lib/cache/kvCache.ts` | `GET`, `SET PX` | Verified in CI (subsystem imported) |
 | Encrypted Key Cache | `src/lib/cache/staticMemCache.ts` | `GET`, `SET EX` | Verified in CI (subsystem imported) |
+| Fixed-Window Rate Limiter | `src/utils/fixedWindowRateLimit.ts` | `INCR`, `PEXPIRE` | Verified in CI (subsystem imported) |
+| Org Rate Limiter | `src/managers/evaluator/orgRateLimit.ts` | `MULTI`, `INCR`, `EXPIRE`, `EXEC` | Verified in CI (subsystem imported) |
+| PI Device-Link Sessions | `src/lib/stores/piSessionStore.ts` | `SET PX`, `GET`, `DEL` | Verified in CI (subsystem imported) |
 | HTTP API Rate Limiter | `src/middleware/ratelimitter.ts` | `SCRIPT LOAD`, `EVALSHA`, `INCR`, `PTTL`, `PEXPIRE` | Commands verified in CI |
 | Usage Limit Cache | `src/managers/UsageLimitManager.ts` | `GET`, `SET EX` | Commands verified in CI |
 
