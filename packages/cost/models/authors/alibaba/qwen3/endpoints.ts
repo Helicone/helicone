@@ -81,8 +81,8 @@ export const endpoints = {
     pricing: [
       {
         threshold: 0,
-        input: 0.00000009,
-        output: 0.0000006,
+        input: 0.00000006,
+        output: 0.00000095,
       },
     ],
     contextLength: 262_144,

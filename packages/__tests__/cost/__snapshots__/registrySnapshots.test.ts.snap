@@ -7818,8 +7818,8 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
     ],
     "saladcloud": [
       {
-        "input": 9e-8,
-        "output": 6e-7,
+        "input": 6e-8,
+        "output": 9.5e-7,
         "threshold": 0,
       },
     ],
