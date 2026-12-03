@@ -285,6 +285,17 @@ export const providers: Provider[] = [
     relevanceScore: 1,
     publiclyVisible: false,
   },
+  {
+    id: "uncensoredlabs",
+    name: "UncensoredLabs",
+    logoUrl: "/assets/providers/uncensoredlabs.svg",
+    description: "Configure your UncensoredLabs API key for OpenAI-compatible inference",
+    docsUrl: "https://uncensoredlabs.dev/docs",
+    apiKeyLabel: "UncensoredLabs API Key",
+    apiKeyPlaceholder: "ul_...",
+    relevanceScore: 2,
+    publiclyVisible: true,
+  },
 ];
 
 // Mock recently used providers - in a real app, this would come from user data

@@ -350,6 +350,8 @@ const gatewayOnlyApprovedDomains: RegExp[] = [
   /^https:\/\/api\.hyperbolic\.xyz(\/|$)/,
   /^https:\/\/api\.app\.predibase\.com(\/|$)/,
   /^https:\/\/gateway\.llmmapper\.com(\/|$)/,
+  // UncensoredLabs HTTPS endpoint
+  /^https:\/\/uncensoredlabs\.dev(\/|$)/,
 ];
 
 export const approvedDomains = [
