@@ -151,6 +151,10 @@ function getThresholdValueFunction(provider: ModelProviderName): (usage: ModelUs
         }
       }
     case "xai":
+    case "openai":
+    case "azure":
+    case "openrouter":
+    case "helicone":
       return (usage: ModelUsage, field: CostBreakdownField) => {
         switch (field) {
           case "inputCost":
