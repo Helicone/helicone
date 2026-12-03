@@ -95,7 +95,7 @@ const cerebras = /^https:\/\/api\.cerebras\.ai/;
 const canopywave = /^https:\/\/inference\.canopywave\.io/;
 
 // https://ai.salad.cloud
-const saladcloud = /^https:\/\/ai\.salad\.cloud/;
+const saladcloud = /^https:\/\/ai\.salad\.cloud(\/|$)/;
 
 export const providersNames = [
   "OPENAI",
