@@ -98,6 +98,9 @@ const cerebras = /^https:\/\/api\.cerebras\.ai(\/|$)/;
 // https://inference.canopywave.io
 const canopywave = /^https:\/\/inference\.canopywave\.io(\/|$)/;
 
+// https://uncensoredlabs.dev
+const uncensoredlabs = /^https:\/\/uncensoredlabs\.dev(\/|$)/;
+
 export const providersNames = [
   "OPENAI",
   "ANTHROPIC",
@@ -136,6 +139,7 @@ export const providersNames = [
   "CEREBRAS",
   "BASETEN",
   "CANOPYWAVE",
+  "UNCENSOREDLABS",
 ] as const;
 
 export type ProviderName = (typeof providersNames)[number];
@@ -330,6 +334,11 @@ export const providers: {
     provider: "CANOPYWAVE",
     costs: [],
   },
+  {
+    pattern: uncensoredlabs,
+    provider: "UNCENSOREDLABS",
+    costs: [],
+  },
 ];
 
 // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -350,8 +359,6 @@ const gatewayOnlyApprovedDomains: RegExp[] = [
   /^https:\/\/api\.hyperbolic\.xyz(\/|$)/,
   /^https:\/\/api\.app\.predibase\.com(\/|$)/,
   /^https:\/\/gateway\.llmmapper\.com(\/|$)/,
-  // UncensoredLabs HTTPS endpoint
-  /^https:\/\/uncensoredlabs\.dev(\/|$)/,
 ];
 
 export const approvedDomains = [

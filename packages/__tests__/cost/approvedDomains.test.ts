@@ -1,6 +1,8 @@
 import {
   approvedDomains,
   isApprovedApiBase,
+  providers,
+  providersNames,
 } from "../../cost/providers/mappings";
 
 describe("isApprovedApiBase", () => {
@@ -33,6 +35,11 @@ describe("isApprovedApiBase", () => {
     expect(
       isApprovedApiBase("https://generativelanguage.googleapis.com/v1beta"),
     ).toBe(true);
+    expect(isApprovedApiBase("https://uncensoredlabs.dev")).toBe(true);
+    expect(isApprovedApiBase("https://uncensoredlabs.dev/")).toBe(true);
+    expect(
+      isApprovedApiBase("https://uncensoredlabs.dev/v1/chat/completions"),
+    ).toBe(true);
     expect(isApprovedApiBase("http://127.0.0.1:8080/v1")).toBe(true);
   });
 
@@ -60,6 +67,12 @@ describe("isApprovedApiBase", () => {
         "https://bedrock-runtime.us-east-1.amazonaws.com.evil.com/",
       ),
     ).toBe(false);
+    expect(isApprovedApiBase("https://uncensoredlabs.dev.evil.com/")).toBe(
+      false,
+    );
+    expect(isApprovedApiBase("https://uncensoredlabs.dev@attacker.com/")).toBe(
+      false,
+    );
   });
 
   it("accepts gateway-only hosts the worker forwards to", () => {
@@ -93,6 +106,7 @@ describe("isApprovedApiBase", () => {
       false,
     );
     expect(isApprovedApiBase("http://api.openai.com/v1")).toBe(false);
+    expect(isApprovedApiBase("http://uncensoredlabs.dev/v1")).toBe(false);
     expect(isApprovedApiBase("http://127.0.0.1:8080/v1")).toBe(true);
   });
 
@@ -113,5 +127,20 @@ describe("isApprovedApiBase", () => {
           src.endsWith("(\\/.*)?$"),
       ).toBe(true);
     }
+  });
+
+  it("registers UNCENSOREDLABS in providersNames and providers pattern list", () => {
+    expect(providersNames).toContain("UNCENSOREDLABS");
+    const entry = providers.find((p) => p.provider === "UNCENSOREDLABS");
+    expect(entry).toBeDefined();
+    expect(entry?.pattern.test("https://uncensoredlabs.dev")).toBe(true);
+    expect(entry?.pattern.test("https://uncensoredlabs.dev/")).toBe(true);
+    expect(
+      entry?.pattern.test("https://uncensoredlabs.dev/v1/chat/completions"),
+    ).toBe(true);
+    expect(entry?.pattern.test("https://uncensoredlabs.dev.evil.com")).toBe(
+      false,
+    );
+    expect(entry?.pattern.test("http://uncensoredlabs.dev")).toBe(false);
   });
 });
