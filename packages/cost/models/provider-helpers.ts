@@ -62,6 +62,9 @@ export function heliconeProviderToModelProviderName(
       return "fireworks";
     case "CANOPYWAVE":
       return "canopywave";
+    case "UNCENSOREDLABS":
+    case "uncensoredlabs":
+      return "uncensoredlabs";
     // new registry does not have
     case "LOCAL":
     case "HELICONE":
@@ -158,6 +161,9 @@ export const dbProviderToProvider = (
   }
   if (provider === "nebius" || provider === "Nebius") {
     return "nebius";
+  }
+  if (provider === "uncensoredlabs" || provider === "UncensoredLabs") {
+    return "uncensoredlabs";
   }
   return null;
 };
