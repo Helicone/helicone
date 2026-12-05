@@ -62,6 +62,8 @@ export function heliconeProviderToModelProviderName(
       return "fireworks";
     case "CANOPYWAVE":
       return "canopywave";
+    case "INFERENCE_NET":
+      return "inference-net";
     // new registry does not have
     case "LOCAL":
     case "HELICONE":
@@ -137,6 +139,13 @@ export const dbProviderToProvider = (
   }
   if (provider === "canopywave" || provider === "Canopy Wave") {
     return "canopywave";
+  }
+  if (
+    provider === "inference-net" ||
+    provider === "inference_net" ||
+    provider === "Inference.net"
+  ) {
+    return "inference-net";
   }
   if (provider === "novita" || provider === "Novita") {
     return "novita";

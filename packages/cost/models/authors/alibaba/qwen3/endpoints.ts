@@ -367,6 +367,36 @@ export const endpoints = {
       "*": {},
     },
   },
+  "qwen3-30b-a3b:inference-net": {
+    providerModelId: "qwen3-30b-a3b",
+    provider: "inference-net",
+    author: "qwen",
+    pricing: [
+      {
+        threshold: 0,
+        input: 0.00000012, // $0.12 per 1M tokens
+        output: 0.0000005, // $0.50 per 1M tokens
+      },
+    ],
+    contextLength: 40_960,
+    maxCompletionTokens: 16_384,
+    supportedParameters: [
+      "tools",
+      "tool_choice",
+      "max_tokens",
+      "temperature",
+      "top_p",
+      "stop",
+      "frequency_penalty",
+      "presence_penalty",
+      "seed",
+      "response_format",
+    ],
+    ptbEnabled: false,
+    endpointConfigs: {
+      "*": {},
+    },
+  },
 } satisfies Partial<
   Record<`${Qwen3ModelName}:${ModelProviderName}`, ModelProviderConfig>
 >;

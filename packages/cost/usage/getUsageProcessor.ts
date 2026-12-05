@@ -21,6 +21,7 @@ export function getUsageProcessor(
     case "chutes":
     case "deepinfra":
     case "helicone":
+    case "inference-net":
     case "mistral":
     case "nebius":
     case "novita":

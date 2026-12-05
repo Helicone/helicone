@@ -696,6 +696,36 @@ export const endpoints = {
       "*": {},
     },
   },
+  "llama-3.3-70b-instruct:inference-net": {
+    providerModelId: "llama-3.3-70b-instruct",
+    provider: "inference-net",
+    author: "meta-llama",
+    pricing: [
+      {
+        threshold: 0,
+        input: 0.00000013, // $0.13 per 1M tokens
+        output: 0.0000004, // $0.40 per 1M tokens
+      },
+    ],
+    contextLength: 131_072,
+    maxCompletionTokens: 16_384,
+    supportedParameters: [
+      "max_tokens",
+      "temperature",
+      "top_p",
+      "stop",
+      "frequency_penalty",
+      "presence_penalty",
+      "seed",
+      "tool_choice",
+      "tools",
+      "response_format",
+    ],
+    ptbEnabled: false,
+    endpointConfigs: {
+      "*": {},
+    },
+  },
 } satisfies Partial<
   Record<`${LlamaModelName}:${ModelProviderName}`, ModelProviderConfig>
 >;
