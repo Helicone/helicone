@@ -381,8 +381,6 @@ export const endpoints = {
     contextLength: 40_960,
     maxCompletionTokens: 16_384,
     supportedParameters: [
-      "tools",
-      "tool_choice",
       "max_tokens",
       "temperature",
       "top_p",

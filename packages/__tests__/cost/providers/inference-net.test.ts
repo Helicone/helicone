@@ -1,5 +1,6 @@
 import { describe, it, expect } from "@jest/globals";
 import { costOf } from "../../../cost";
+import { ResponsesAPIEnabledProviders } from "../../../cost/models/providers";
 import { InferenceNetProvider } from "../../../cost/models/providers/inference-net";
 import { registry } from "../../../cost/models/registry";
 import { isFirstPartyTargetForProvider } from "../../../cost/providers/firstPartyOrigins";
@@ -95,6 +96,8 @@ describe("Inference.net provider", () => {
     expect(config.data?.providerModelId).toBe("deepseek-v3.2");
     expect(config.data?.ptbEnabled).toBe(false);
     expect(config.data?.maxCompletionTokens).toBe(65_536);
+    expect(config.data?.supportedParameters).not.toContain("tools");
+    expect(config.data?.supportedParameters).not.toContain("tool_choice");
     expect(config.data?.pricing[0]?.input).toBe(0.0000007);
     expect(config.data?.pricing[0]?.output).toBe(0.000002);
 
@@ -104,6 +107,7 @@ describe("Inference.net provider", () => {
     );
     expect(llamaConfig.error).toBeNull();
     expect(llamaConfig.data?.maxCompletionTokens).toBe(128_000);
+    expect(llamaConfig.data?.supportedParameters).not.toContain("tools");
 
     const kimiConfig = registry.getModelProviderConfig(
       "kimi-k2.5",
@@ -111,5 +115,8 @@ describe("Inference.net provider", () => {
     );
     expect(kimiConfig.error).toBeNull();
     expect(kimiConfig.data?.maxCompletionTokens).toBe(262_144);
+    expect(kimiConfig.data?.supportedParameters).not.toContain("tools");
+
+    expect(ResponsesAPIEnabledProviders).toContain("inference-net");
   });
 });

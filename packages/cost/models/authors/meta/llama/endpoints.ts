@@ -717,8 +717,6 @@ export const endpoints = {
       "frequency_penalty",
       "presence_penalty",
       "seed",
-      "tool_choice",
-      "tools",
       "response_format",
     ],
     ptbEnabled: false,

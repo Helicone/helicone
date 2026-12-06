@@ -81,6 +81,7 @@ export const ResponsesAPIEnabledProviders: ModelProviderName[] = [
   // "google-ai-studio",
   "cerebras",
   "groq",
+  "inference-net",
   "mistral",
   "nebius",
   "novita",
