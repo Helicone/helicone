@@ -110,6 +110,27 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
         "*",
       ],
     },
+    "qwen3-30b-a3b:inference-net": {
+      "context": 40960,
+      "crossRegion": false,
+      "maxTokens": 16384,
+      "modelId": "qwen3-30b-a3b",
+      "parameters": [
+        "frequency_penalty",
+        "max_tokens",
+        "presence_penalty",
+        "response_format",
+        "seed",
+        "stop",
+        "temperature",
+        "top_p",
+      ],
+      "provider": "inference-net",
+      "ptbEnabled": false,
+      "regions": [
+        "*",
+      ],
+    },
     "qwen3-32b:groq": {
       "context": 131072,
       "crossRegion": false,
@@ -2018,6 +2039,27 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
         "*",
       ],
     },
+    "deepseek-v3.2:inference-net": {
+      "context": 163840,
+      "crossRegion": false,
+      "maxTokens": 65536,
+      "modelId": "deepseek-v3.2",
+      "parameters": [
+        "frequency_penalty",
+        "max_tokens",
+        "presence_penalty",
+        "response_format",
+        "seed",
+        "stop",
+        "temperature",
+        "top_p",
+      ],
+      "provider": "inference-net",
+      "ptbEnabled": false,
+      "regions": [
+        "*",
+      ],
+    },
     "deepseek-v3.2:novita": {
       "context": 128000,
       "crossRegion": false,
@@ -3196,6 +3238,27 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
         "*",
       ],
     },
+    "llama-3.3-70b-instruct:inference-net": {
+      "context": 131072,
+      "crossRegion": false,
+      "maxTokens": 128000,
+      "modelId": "llama-3.3-70b-instruct",
+      "parameters": [
+        "frequency_penalty",
+        "max_tokens",
+        "presence_penalty",
+        "response_format",
+        "seed",
+        "stop",
+        "temperature",
+        "top_p",
+      ],
+      "provider": "inference-net",
+      "ptbEnabled": false,
+      "regions": [
+        "*",
+      ],
+    },
     "llama-3.3-70b-instruct:nebius": {
       "context": 128000,
       "crossRegion": false,
@@ -3991,6 +4054,27 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
       ],
       "provider": "fireworks",
       "ptbEnabled": true,
+      "regions": [
+        "*",
+      ],
+    },
+    "kimi-k2.5:inference-net": {
+      "context": 262144,
+      "crossRegion": false,
+      "maxTokens": 262144,
+      "modelId": "kimi-k2.5",
+      "parameters": [
+        "frequency_penalty",
+        "max_tokens",
+        "presence_penalty",
+        "response_format",
+        "seed",
+        "stop",
+        "temperature",
+        "top_p",
+      ],
+      "provider": "inference-net",
+      "ptbEnabled": false,
       "regions": [
         "*",
       ],
@@ -7307,6 +7391,7 @@ exports[`Registry Snapshots model coverage snapshot 1`] = `
     "deepinfra",
     "deepinfra",
     "groq",
+    "inference-net",
     "nebius",
     "novita",
     "novita",
@@ -7429,6 +7514,7 @@ exports[`Registry Snapshots model coverage snapshot 1`] = `
     "deepinfra",
     "deepinfra",
     "deepseek",
+    "inference-net",
     "novita",
     "novita",
     "openrouter",
@@ -7510,6 +7596,7 @@ exports[`Registry Snapshots model coverage snapshot 1`] = `
     "groq",
     "groq",
     "groq",
+    "inference-net",
     "nebius",
     "nebius",
     "novita",
@@ -7547,6 +7634,7 @@ exports[`Registry Snapshots model coverage snapshot 1`] = `
   ],
   "moonshotai/kimi-k2.5": [
     "fireworks",
+    "inference-net",
     "novita",
     "openrouter",
   ],
@@ -7765,6 +7853,13 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
       {
         "input": 2.9e-7,
         "output": 5.9e-7,
+        "threshold": 0,
+      },
+    ],
+    "inference-net": [
+      {
+        "input": 1.2e-7,
+        "output": 5e-7,
         "threshold": 0,
       },
     ],
@@ -8783,6 +8878,16 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "threshold": 0,
       },
     ],
+    "inference-net": [
+      {
+        "cacheMultipliers": {
+          "cachedInput": 0.5,
+        },
+        "input": 7e-7,
+        "output": 0.000002,
+        "threshold": 0,
+      },
+    ],
     "novita": [
       {
         "input": 2.7e-7,
@@ -9299,6 +9404,13 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         "threshold": 0,
       },
     ],
+    "inference-net": [
+      {
+        "input": 1.3e-7,
+        "output": 4e-7,
+        "threshold": 0,
+      },
+    ],
     "nebius": [
       {
         "input": 3e-8,
@@ -9410,6 +9522,16 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         },
         "input": 0.0000012,
         "output": 0.0000012,
+        "threshold": 0,
+      },
+    ],
+    "inference-net": [
+      {
+        "cacheMultipliers": {
+          "cachedInput": 0.1625,
+        },
+        "input": 8e-7,
+        "output": 0.00000395,
         "threshold": 0,
       },
     ],
@@ -10162,6 +10284,7 @@ exports[`Registry Snapshots verify registry state 1`] = `
       "providers": [
         "baseten",
         "canopywave",
+        "inference-net",
         "novita",
       ],
     },
@@ -10622,6 +10745,7 @@ exports[`Registry Snapshots verify registry state 1`] = `
       "model": "kimi-k2.5",
       "providers": [
         "fireworks",
+        "inference-net",
         "novita",
         "openrouter",
       ],
@@ -10650,6 +10774,7 @@ exports[`Registry Snapshots verify registry state 1`] = `
     {
       "model": "llama-3.3-70b-instruct",
       "providers": [
+        "inference-net",
         "nebius",
         "novita",
         "openrouter",
@@ -10779,6 +10904,7 @@ exports[`Registry Snapshots verify registry state 1`] = `
       "model": "qwen3-30b-a3b",
       "providers": [
         "deepinfra",
+        "inference-net",
       ],
     },
     {
@@ -10896,6 +11022,10 @@ exports[`Registry Snapshots verify registry state 1`] = `
     {
       "modelCount": 55,
       "provider": "helicone",
+    },
+    {
+      "modelCount": 4,
+      "provider": "inference-net",
     },
     {
       "modelCount": 1,
@@ -11049,9 +11179,9 @@ exports[`Registry Snapshots verify registry state 1`] = `
     "claude-3.5-haiku:anthropic:*",
   ],
   "totalArchivedConfigs": 0,
-  "totalEndpoints": 329,
-  "totalModelProviderConfigs": 329,
+  "totalEndpoints": 333,
+  "totalModelProviderConfigs": 333,
   "totalModelsWithPtb": 108,
-  "totalProviders": 21,
+  "totalProviders": 22,
 }
 `;

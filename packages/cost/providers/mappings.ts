@@ -10,6 +10,7 @@ import { costs as cohereCosts } from "./cohere";
 import { costs as deepseekCosts } from "./deepseek";
 import { costs as fireworksAICosts } from "./fireworks";
 import { costs as groqCosts } from "./groq";
+import { costs as inferenceNetCosts } from "./inference-net";
 import { costs as mistralCosts } from "./mistral";
 import { costs as nebiusCosts } from "./nebius";
 import { costs as novitaCosts } from "./novita";
@@ -98,6 +99,9 @@ const cerebras = /^https:\/\/api\.cerebras\.ai(\/|$)/;
 // https://inference.canopywave.io
 const canopywave = /^https:\/\/inference\.canopywave\.io(\/|$)/;
 
+// https://api.inference.net and https://us.api.inference.net
+const inferenceNet = /^https:\/\/(us\.)?api\.inference\.net(\/|$)/;
+
 export const providersNames = [
   "OPENAI",
   "ANTHROPIC",
@@ -136,6 +140,7 @@ export const providersNames = [
   "CEREBRAS",
   "BASETEN",
   "CANOPYWAVE",
+  "INFERENCE_NET",
 ] as const;
 
 export type ProviderName = (typeof providersNames)[number];
@@ -329,6 +334,11 @@ export const providers: {
     pattern: canopywave,
     provider: "CANOPYWAVE",
     costs: [],
+  },
+  {
+    pattern: inferenceNet,
+    provider: "INFERENCE_NET",
+    costs: inferenceNetCosts,
   },
 ];
 

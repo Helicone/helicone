@@ -11,6 +11,7 @@ import { FireworksProvider } from "./fireworks";
 import { GoogleProvider } from "./google";
 import { GroqProvider } from "./groq";
 import { HeliconeProvider } from "./helicone";
+import { InferenceNetProvider } from "./inference-net";
 import { MistralProvider } from "./mistral";
 import { NebiusProvider } from "./nebius";
 import { NovitaProvider } from "./novita";
@@ -35,6 +36,7 @@ export const providers = {
   "google-ai-studio": new GoogleProvider(),
   groq: new GroqProvider(),
   helicone: new HeliconeProvider(),
+  "inference-net": new InferenceNetProvider(),
   mistral: new MistralProvider(),
   nebius: new NebiusProvider(),
   novita: new NovitaProvider(),
@@ -79,6 +81,7 @@ export const ResponsesAPIEnabledProviders: ModelProviderName[] = [
   // "google-ai-studio",
   "cerebras",
   "groq",
+  "inference-net",
   "mistral",
   "nebius",
   "novita",
