@@ -2044,7 +2044,7 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
     "deepseek-v3.2:inference-net": {
       "context": 163840,
       "crossRegion": false,
-      "maxTokens": 16384,
+      "maxTokens": 65536,
       "modelId": "deepseek-v3.2",
       "parameters": [
         "frequency_penalty",
@@ -3245,7 +3245,7 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
     "llama-3.3-70b-instruct:inference-net": {
       "context": 131072,
       "crossRegion": false,
-      "maxTokens": 16384,
+      "maxTokens": 128000,
       "modelId": "llama-3.3-70b-instruct",
       "parameters": [
         "frequency_penalty",
@@ -4067,7 +4067,7 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
     "kimi-k2.5:inference-net": {
       "context": 262144,
       "crossRegion": false,
-      "maxTokens": 65536,
+      "maxTokens": 262144,
       "modelId": "kimi-k2.5",
       "parameters": [
         "frequency_penalty",

@@ -71,7 +71,22 @@ describe("Inference.net provider", () => {
     expect(config.error).toBeNull();
     expect(config.data?.providerModelId).toBe("deepseek-v3.2");
     expect(config.data?.ptbEnabled).toBe(false);
+    expect(config.data?.maxCompletionTokens).toBe(65_536);
     expect(config.data?.pricing[0]?.input).toBe(0.0000007);
     expect(config.data?.pricing[0]?.output).toBe(0.000002);
+
+    const llamaConfig = registry.getModelProviderConfig(
+      "llama-3.3-70b-instruct",
+      "inference-net"
+    );
+    expect(llamaConfig.error).toBeNull();
+    expect(llamaConfig.data?.maxCompletionTokens).toBe(128_000);
+
+    const kimiConfig = registry.getModelProviderConfig(
+      "kimi-k2.5",
+      "inference-net"
+    );
+    expect(kimiConfig.error).toBeNull();
+    expect(kimiConfig.data?.maxCompletionTokens).toBe(262_144);
   });
 });

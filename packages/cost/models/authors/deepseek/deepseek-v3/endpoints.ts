@@ -298,7 +298,7 @@ export const endpoints = {
       },
     ],
     contextLength: 163_840,
-    maxCompletionTokens: 16_384,
+    maxCompletionTokens: 65_536,
     supportedParameters: [
       "tools",
       "tool_choice",

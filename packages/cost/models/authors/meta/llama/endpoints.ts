@@ -708,7 +708,7 @@ export const endpoints = {
       },
     ],
     contextLength: 131_072,
-    maxCompletionTokens: 16_384,
+    maxCompletionTokens: 128_000,
     supportedParameters: [
       "max_tokens",
       "temperature",
