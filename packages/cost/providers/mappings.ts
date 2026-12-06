@@ -99,8 +99,8 @@ const cerebras = /^https:\/\/api\.cerebras\.ai(\/|$)/;
 // https://inference.canopywave.io
 const canopywave = /^https:\/\/inference\.canopywave\.io(\/|$)/;
 
-// https://api.inference.net
-const inferenceNet = /^https:\/\/api\.inference\.net(\/|$)/;
+// https://api.inference.net and https://us.api.inference.net
+const inferenceNet = /^https:\/\/(us\.)?api\.inference\.net(\/|$)/;
 
 export const providersNames = [
   "OPENAI",

@@ -16,8 +16,10 @@ describe("Inference.net provider", () => {
     );
   });
 
-  it("approves api.inference.net as an API base and first-party vault origin", () => {
+  it("approves api.inference.net and us.api.inference.net as API bases and first-party vault origins", () => {
     expect(isApprovedApiBase("https://api.inference.net/v1")).toBe(true);
+    expect(isApprovedApiBase("https://us.api.inference.net/v1")).toBe(true);
+    expect(isApprovedApiBase("https://evil.api.inference.net/v1")).toBe(false);
     expect(
       isFirstPartyTargetForProvider(
         "inference-net",
@@ -27,11 +29,32 @@ describe("Inference.net provider", () => {
     ).toBe(true);
     expect(
       isFirstPartyTargetForProvider(
+        "inference-net",
+        null,
+        "https://us.api.inference.net/v1/chat/completions"
+      )
+    ).toBe(true);
+    expect(
+      isFirstPartyTargetForProvider(
         "INFERENCE_NET",
         null,
         "https://api.inference.net/v1/chat/completions"
       )
     ).toBe(true);
+    expect(
+      isFirstPartyTargetForProvider(
+        "INFERENCE_NET",
+        null,
+        "https://us.api.inference.net/v1/chat/completions"
+      )
+    ).toBe(true);
+    expect(
+      isFirstPartyTargetForProvider(
+        "inference-net",
+        null,
+        "https://evil.api.inference.net/v1"
+      )
+    ).toBe(false);
     expect(
       isFirstPartyTargetForProvider(
         "inference-net",
