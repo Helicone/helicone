@@ -1,0 +1,20 @@
+# Preview build of the web dashboard for the Experiential combined preview.
+# dockerfile_web copies a fixed list of workspaces and misses the ones added since,
+# so this copies the whole tree. NEXT_PUBLIC_* values are build arguments.
+FROM node:20-bookworm-slim AS builder
+ARG NEXT_PUBLIC_HELICONE_JAWN_SERVICE
+ARG NEXT_PUBLIC_BETTER_AUTH=true
+ENV NEXT_PUBLIC_HELICONE_JAWN_SERVICE=${NEXT_PUBLIC_HELICONE_JAWN_SERVICE} \
+    NEXT_PUBLIC_BETTER_AUTH=${NEXT_PUBLIC_BETTER_AUTH} \
+    NODE_OPTIONS="--dns-result-order=ipv4first --max-old-space-size=6144"
+WORKDIR /app
+COPY . .
+RUN yarn install --frozen-lockfile --network-timeout 300000 --ignore-scripts
+RUN cd web && yarn build
+FROM node:20-bookworm-slim
+WORKDIR /app
+COPY --from=builder /app/package.json /app/yarn.lock ./
+COPY --from=builder /app/packages/ ./packages/
+COPY --from=builder /app/web/ ./web/
+COPY --from=builder /app/node_modules/ ./node_modules/
+CMD ["yarn", "--cwd", "web", "start"]

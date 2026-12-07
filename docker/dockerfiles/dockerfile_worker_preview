@@ -1,0 +1,11 @@
+# Preview build of the proxy worker (wrangler dev --local, i.e. workerd) for the
+# Experiential combined preview. dockerfile_worker pins node 18.11 on Debian bullseye,
+# whose security packages now 404, so this builds from the whole repository instead.
+FROM node:20-bookworm
+WORKDIR /app
+ENV NODE_OPTIONS="--dns-result-order=ipv4first"
+COPY . .
+RUN yarn install --frozen-lockfile --network-timeout 300000 --ignore-scripts
+WORKDIR /app/worker
+RUN find /app/worker -name ".env.*" -delete && rm -rf ./.wrangler
+CMD env > .dev.vars && echo "n" | npx wrangler dev --local --enable-containers=false --var WORKER_TYPE:${WORKER_TYPE} --ip 0.0.0.0 --port ${WORKER_PORT}
