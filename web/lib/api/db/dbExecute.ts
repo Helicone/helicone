@@ -4,6 +4,11 @@ import { createClient as clickhouseCreateClient } from "@clickhouse/client";
 import dateFormat from "dateformat";
 import { logger } from "@/lib/telemetry/logger";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
+import {
+  clickhouseOrgSettings,
+  compatDatabase,
+  isExperientialClickhouse,
+} from "./experientialClickhouse";
 
 export function paramsToValues(params: (number | string | boolean | Date)[]) {
   return params
@@ -63,10 +68,16 @@ export async function dbQueryClickhouse<T>(
       }
     };
 
+    // Experiential's ClickHouse: the compatibility database, and every query
+    // names its organization (lib/api/db/experientialClickhouse.ts).
+    const experiential = isExperientialClickhouse();
+    const scope = experiential ? clickhouseOrgSettings() : {};
+
     const client = clickhouseCreateClient({
       host: getClickhouseHost(),
       username: SecretManager.getSecret("CLICKHOUSE_USER") ?? "default",
       password: SecretManager.getSecret("CLICKHOUSE_PASSWORD") ?? "",
+      ...(experiential ? { database: compatDatabase() } : {}),
     });
 
     const queryResult = await client.query({
@@ -79,7 +90,8 @@ export async function dbQueryClickhouse<T>(
       // See https://clickhouse.com/docs/en/interfaces/http/#response-buffering
       clickhouse_settings: {
         wait_end_of_query: 1,
-      },
+        ...scope,
+      } as Record<string, string | number>,
     });
     return { data: await queryResult.json<T[]>(), error: null };
   } catch (err) {

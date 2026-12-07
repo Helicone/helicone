@@ -1,5 +1,9 @@
 import { err, ok, Result, resultMap } from "../../packages/common/result";
 import { clickhouseDb, RequestResponseRMT } from "../db/ClickhouseWrapper";
+import {
+  isExperientialClickhouse,
+  RequestAnnotation,
+} from "../db/experientialClickhouse";
 import { dbExecute } from "../shared/db/dbExecute";
 import { BaseStore } from "./baseStore";
 
@@ -95,6 +99,33 @@ export class ScoreStore extends BaseStore {
     const filteredRequestResponseLogs = Object.values(
       uniqueRequestResponseLogs
     );
+
+    if (isExperientialClickhouse()) {
+      // Experiential's ClickHouse: one annotation row per integer score of a
+      // request found above, which request_response_rmt shows in its scores.
+      const found = new Set(
+        filteredRequestResponseLogs.map((row) => `${row.request_id}`)
+      );
+      const annotations: RequestAnnotation[] = newVersions.flatMap((version) =>
+        found.has(version.requestId)
+          ? version.mappedScores
+              .filter((score) => Number.isInteger(score.score_attribute_value))
+              .map((score) => ({
+                request_id: version.requestId,
+                kind: "score" as const,
+                key: score.score_attribute_key,
+                value: String(score.score_attribute_value),
+              }))
+          : []
+      );
+      if (annotations.length > 0) {
+        const written = await clickhouseDb.insertRequestAnnotations(annotations);
+        if (written.error) {
+          return err(written.error);
+        }
+      }
+      return ok(filteredRequestResponseLogs);
+    }
 
     // Create a map of newVersions by request_id and organization_id for correct matching
     const newVersionsMap = new Map(

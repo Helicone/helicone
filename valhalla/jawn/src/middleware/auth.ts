@@ -4,6 +4,10 @@ import { RequestWrapper } from "../lib/requestWrapper";
 import { AuthParams } from "../packages/common/auth/types";
 import { getHeliconeAuthClient } from "../packages/common/auth/server/AuthClientFactory";
 import { clickhouseDb } from "../lib/db/ClickhouseWrapper";
+import {
+  isExperientialClickhouse,
+  runWithClickhouseOrg,
+} from "../lib/db/experientialClickhouse";
 import { err, Result } from "../packages/common/result";
 
 // Replace PostHog with ClickHouse logging
@@ -308,6 +312,12 @@ export const authMiddleware = async (
         return;
       }
       await authCheckThrow(authParams.data);
+    }
+    if (isExperientialClickhouse()) {
+      // Every ClickHouse query this request makes is scoped to the
+      // organization it authenticated as (lib/db/experientialClickhouse.ts).
+      runWithClickhouseOrg(authParams.data.organizationId, next);
+      return;
     }
     next();
   } catch (error) {

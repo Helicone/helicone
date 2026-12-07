@@ -25,6 +25,7 @@ import * as publicSwaggerDoc from "./tsoa-build/public/swagger.json";
 import { initLogs } from "./utils/injectLogs";
 import { initSentry } from "./utils/injectSentry";
 import { startConsumers, startSQSConsumers } from "./workers/consumerInterface";
+import { isExperientialClickhouse } from "./lib/db/experientialClickhouse";
 import { IS_ON_PREM } from "./constants/IS_ON_PREM";
 import { toExpressRequest } from "./utils/expressHelpers";
 import { webSocketControlPlaneServer } from "./controlPlane/controlPlane";
@@ -119,6 +120,16 @@ app.use(
 app.use(bodyParser.raw({ verify: rawBodySaver, type: "*/*", limit: "10mb" }));
 
 const SQS_ENABLED = SecretManager.getSecret("SQS_ENABLED") === "true";
+
+// On Experiential's ClickHouse (lib/db/experientialClickhouse.ts) jawn is the
+// REST API only: Experiential's ingest writes every request, so a log
+// consumer here would have nothing it may write. Refuse to boot rather than
+// start consumers that fail on every message.
+if (SQS_ENABLED && isExperientialClickhouse()) {
+  throw new Error(
+    "SQS_ENABLED=true cannot run with CLICKHOUSE_BACKEND=experiential: logging is Experiential's ingest"
+  );
+}
 
 if (SQS_ENABLED) {
   console.log("Starting SQS consumers");

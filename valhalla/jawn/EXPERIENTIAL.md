@@ -1,0 +1,86 @@
+# jawn on Experiential's infrastructure
+
+jawn (this REST API) can run on Experiential's cluster and read Experiential's
+ClickHouse and body storage instead of Helicone's ClickHouse, SQS and S3. The
+dashboard (`web/`) and the SDKs call it exactly as before. Two switches choose the
+backends; both default to Helicone's, so unsetting them is the rollback.
+
+| Switch | Default | Experiential |
+|---|---|---|
+| `CLICKHOUSE_BACKEND` | `helicone` | `experiential`: queries go to Experiential's Helicone compatibility database, each scoped to the caller's organization |
+| `HELICONE_BODY_STORE` | `s3` | `experiential`: request and response bodies come from Experiential's body route through signed links |
+
+## What changes in experiential mode
+
+- **ClickHouse.** The client connects to `CLICKHOUSE_COMPAT_DATABASE` (default
+  `helicone_compat`), where views named and shaped like Helicone's tables
+  (`request_response_rmt`, `cache_metrics`, `organization_properties`,
+  `hidden_property_keys`, `tags`, `organization_ptb_spend_mv`, `rate_limit_log`)
+  are built from Experiential's request store. Every query carries the organization
+  it serves (`SQL_helicone_organization_id`, and `quota_key`): the auth middleware
+  opens a scope for the authenticated organization
+  (`src/lib/db/experientialClickhouse.ts`), and Experiential's row policies return
+  only that organization's rows. A query outside any scope fails before it is sent.
+  Time and memory caps are the ClickHouse login's profile, not the query's.
+- **Writes.** jawn never writes request rows there (Experiential's ingest does). A
+  property or score added to a request becomes one row in `request_annotations`;
+  hiding or restoring a property key is one event row (no `ALTER ... DELETE`); session
+  tags insert into `tags` as before. The legacy `properties_v3` and
+  `property_with_response_v1` writes are skipped.
+- **Bodies.** Where jawn handed out a pre-signed S3 URL for a request body, it signs
+  a link to Experiential's `GET /api/helicone/bodies` (HMAC-SHA256 with a shared
+  key, at most a day long, `src/lib/shared/db/experientialBodyLinks.ts`). The route
+  answers the same `{"request", "response"}` document with any-origin CORS. A dataset
+  copy of a request body reads it through that link. Request assets (images) are not
+  available. Prompt bodies, dataset rows and HQL exports use the S3 bucket named by
+  `S3_BUCKET_NAME`, `S3_PROMPT_BUCKET_NAME` and `HQL_STORE_BUCKET`: point them at an
+  Experiential bucket.
+- **Consumers.** jawn is the REST API only. It refuses to start with
+  `SQS_ENABLED=true` in experiential mode.
+- **Not served** (no organization scope, so they fail): public provider status,
+  public model comparison, the admin cross-organization reports, the admin HQL, and
+  the reseller customer views of other organizations.
+
+## The dashboard's own ClickHouse reads (web/)
+
+Some dashboard pages query ClickHouse from `web/` server code, not through jawn: the
+Cache page, rate limits, error codes, feedback, property metrics, active users. The
+same switch applies there (`web/lib/api/db/experientialClickhouse.ts`): with
+`CLICKHOUSE_BACKEND=experiential` on the web deployment, `withAuth` scopes the request
+to the signed-in organization and `dbQueryClickhouse` reads the compatibility database
+with that organization named. Set on the web deployment: `CLICKHOUSE_BACKEND`,
+`CLICKHOUSE_HOST`, `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` (the dashboard login, as
+jawn's) and optionally `CLICKHOUSE_COMPAT_DATABASE`. Web's cross-organization admin and
+public stats routes (`/api/stats`, `/api/public-stats`) have no organization and fail in
+this mode. The legacy `/api/properties/*` routes read `properties_v3`, which no page
+calls and the compatibility layer does not provide. `web/lib/api/db/__tests__/
+experientialCompat.test.ts` compares every page query on both sides (same seed as below,
+`npx tsx --test`).
+
+## Environment contract
+
+| Variable | Value on Experiential's cluster |
+|---|---|
+| `CLICKHOUSE_BACKEND` | `experiential` |
+| `CLICKHOUSE_HOST` | Experiential's ClickHouse read endpoint (HTTPS) |
+| `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` | the deployment's dashboard login (Experiential `HELICONE_JAWN_CLICKHOUSE_*`) |
+| `CLICKHOUSE_HQL_USER`, `CLICKHOUSE_HQL_PASSWORD` | the deployment's HQL login (Experiential `HELICONE_HQL_CLICKHOUSE_*`) |
+| `CLICKHOUSE_COMPAT_DATABASE` | `helicone_compat` (unset) |
+| `HELICONE_BODY_STORE` | `experiential` |
+| `EXPERIENTIAL_BODY_LINK_BASE_URL` | the Experiential API origin, for example `https://api.experientiallabs.ai` |
+| `EXPERIENTIAL_BODY_LINK_KEY` | the same 32+ byte secret as Experiential's `EXPLABS_HELICONE_BODY_LINK_KEY` |
+| `S3_BUCKET_NAME`, `S3_PROMPT_BUCKET_NAME`, `HQL_STORE_BUCKET`, `S3_REGION` | an Experiential bucket; credentials from the pod's role (leave `S3_ACCESS_KEY` empty) |
+| `SQS_ENABLED` | `false` |
+| `PORT` | `8585`; health check `GET /healthcheck` |
+| everything else | as Helicone's task definition (Supabase, Redis, Stripe, manual access key, ...) |
+
+The image is `valhalla/dockerfile_experiential` (API only, non-root).
+
+## Tests
+
+`src/lib/db/__tests__/experientialCompat.test.ts` runs jawn's own request list,
+metrics, sessions, users and HQL code against Helicone's table and against the
+compatibility layer on the same rows and requires equal answers. It needs a local
+ClickHouse seeded by Experiential's `scripts/clickhouse/helicone_compat_seed.py up
+<url> <descriptor.json>` and `EXPERIENTIAL_COMPAT_SEED=<descriptor.json>`; without it
+the suite skips.

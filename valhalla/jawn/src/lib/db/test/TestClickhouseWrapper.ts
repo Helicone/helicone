@@ -5,6 +5,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { ClickhouseDB, RequestResponseRMT } from "../ClickhouseWrapper";
 import { Result } from "../../../packages/common/result";
+import { RequestAnnotation } from "../experientialClickhouse";
 
 interface ClickhouseEnv {
   CLICKHOUSE_HOST: string;
@@ -35,6 +36,14 @@ export class TestClickhouseClientWrapper {
       username: env.CLICKHOUSE_HQL_USER,
       password: env.CLICKHOUSE_HQL_PASSWORD,
     });
+  }
+
+  // The test server is Helicone's own schema: annotations exist only on
+  // Experiential's ClickHouse (ClickhouseClientWrapper, experiential mode).
+  async insertRequestAnnotations(
+    _rows: RequestAnnotation[]
+  ): Promise<Result<string, string>> {
+    return { data: null, error: "Request annotations need CLICKHOUSE_BACKEND=experiential" };
   }
 
   async dbInsertClickhouse<T extends keyof ClickhouseDB["Tables"]>(
