@@ -1,3 +1,4 @@
+import { experientialLogEnv } from "../experiential/ExperientialLogSink";
 import { createClient } from "@supabase/supabase-js";
 import { Provider } from "../..";
 import { DBWrapper } from "../db/DBWrapper";
@@ -98,6 +99,7 @@ export async function logAsync(
         )
       ),
       producer: new HeliconeProducer(env),
+      experiential: experientialLogEnv(env),
     },
     env.S3_ENABLED ?? "true",
     heliconeHeaders

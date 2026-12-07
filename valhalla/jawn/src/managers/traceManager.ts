@@ -1,3 +1,7 @@
+import {
+  experientialLogsEnabled,
+  sendExperientialLog,
+} from "../lib/experiential/experientialLogs";
 import type { Log, KafkaMessageContents } from "../lib/handlers/HandlerContext";
 import { HeliconeQueueProducer } from "../lib/clients/HeliconeQueueProducer";
 import { S3Client } from "../lib/shared/db/s3Client";
@@ -246,7 +250,10 @@ export class TraceManager {
         system_fingerprint: null,
       };
 
-      await this.storeRawLogsS3(span, requestBody, responseBody, authParams);
+      const experiential = experientialLogsEnabled();
+      if (!experiential) {
+        await this.storeRawLogsS3(span, requestBody, responseBody, authParams);
+      }
 
       const log = this.constructLog(
         span,
@@ -270,6 +277,14 @@ export class TraceManager {
         log: log,
       };
 
+      if (experiential) {
+        // Experiential's log ingest replaces the S3 upload and the queue message.
+        await sendExperientialLog(kafkaMessage, authParams.organizationId, {
+          request: JSON.stringify(requestBody),
+          response: JSON.stringify(responseBody),
+        });
+        continue;
+      }
       await this.sendLogToKafka(kafkaMessage);
     }
   }

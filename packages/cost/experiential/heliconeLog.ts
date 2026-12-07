@@ -1,0 +1,202 @@
+/**
+ * The Experiential log ingest's wire contract and its POST, shared by the
+ * Cloudflare worker (every proxied request and the async-log routes) and jawn
+ * (its /v1/trace routes). The platform side is explabs/helicone/log_ingest.py
+ * (HeliconeLog) behind POST /api/helicone/ingest/v1/logs, authenticated by a
+ * dedicated server secret. No caller secret is ever part of a log.
+ */
+
+export const INGEST_PATH = "/api/helicone/ingest/v1/logs";
+export const RETRY_DELAYS_MS = [250, 1000, 3000];
+const GZIP_ABOVE_BYTES = 64 * 1024;
+// The platform keeps at most 5 MiB of bodies per log (log_ingest.LOG_BODY_BUDGET_BYTES).
+export const LOG_BODY_BUDGET_BYTES = 5 * 1024 * 1024;
+
+export type StorageNote =
+  | "experiential"
+  | "not_stored_exceeded_free"
+  | "omitted"
+  | "too_large"
+  | "not_stored_private"
+  | "none";
+
+export interface HeliconeLogBodies {
+  request?: string;
+  response?: string;
+  response_normalized?: string;
+  request_native?: string;
+}
+
+/** The wire contract (platform explabs/helicone/log_ingest.py HeliconeLog). */
+export interface HeliconeLog {
+  v: 1;
+  region: "us" | "eu";
+  helicone_org_id: string;
+  request_id: string;
+  helicone_api_key_id?: string;
+  helicone_proxy_key_id?: string;
+  sampled_out?: boolean;
+  request_created_at: string;
+  response_created_at?: string;
+  status: number;
+  model: string;
+  provider: string;
+  target_url?: string;
+  path?: string;
+  user_id?: string;
+  properties: Record<string, string>;
+  is_stream?: boolean;
+  country_code?: string;
+  threat?: boolean;
+  request_referrer?: string;
+  delay_ms?: number;
+  time_to_first_token_ms?: number;
+  cached_latency_ms?: number;
+  response_id?: string;
+  cache_enabled?: boolean;
+  cache_reference_id?: string;
+  prompt_id?: string;
+  prompt_version?: string;
+  prompt_inputs?: Record<string, unknown>;
+  prompt_environment?: string;
+  passthrough_billing?: boolean;
+  body_mapping?: string;
+  gateway_provider?: string;
+  gateway_model?: string;
+  provider_model_id?: string;
+  webhook_enabled?: boolean;
+  free_limit_exceeded?: boolean;
+  omit_request?: boolean;
+  omit_response?: boolean;
+  usage?: {
+    prompt_tokens: number;
+    completion_tokens: number;
+    prompt_cache_read_tokens: number;
+    prompt_cache_write_tokens: number;
+    prompt_audio_tokens: number;
+    completion_audio_tokens: number;
+    reasoning_tokens: number;
+  };
+  cost_nano_usd?: number;
+  request_body_size?: number;
+  response_body_size?: number;
+  // jawn's size_bytes: UTF-8 bytes of JSON.stringify({b1, b2}) over the processed
+  // request and assembled response (Helicone's bytes_sum Stripe meter).
+  size_bytes?: number;
+  bodies?: HeliconeLogBodies;
+  storage_note?: StorageNote;
+}
+
+export type PostOutcome = "delivered" | "retryable" | "permanent";
+
+export interface IngestTarget {
+  EXPERIENTIAL_INGEST_URL?: string;
+  EXPERIENTIAL_INGEST_SECRET?: string;
+}
+
+export type Sleep = (ms: number) => Promise<void>;
+export const defaultSleep: Sleep = (ms) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+export function withoutBodies(
+  log: HeliconeLog,
+  note: StorageNote,
+): HeliconeLog {
+  const { bodies: _bodies, prompt_inputs: _inputs, ...rest } = log;
+  return { ...rest, storage_note: note };
+}
+
+async function encode(
+  payload: string,
+): Promise<{ body: BodyInit; gzip: boolean }> {
+  if (
+    payload.length < GZIP_ABOVE_BYTES ||
+    typeof CompressionStream === "undefined"
+  ) {
+    return { body: payload, gzip: false };
+  }
+  const stream = new Blob([payload])
+    .stream()
+    .pipeThrough(new CompressionStream("gzip"));
+  return { body: await new Response(stream).arrayBuffer(), gzip: true };
+}
+
+/** One POST of a batch; never throws. */
+export async function postLogs(
+  env: IngestTarget,
+  logs: HeliconeLog[],
+  fetcher: typeof fetch = fetch,
+): Promise<PostOutcome> {
+  if (!env.EXPERIENTIAL_INGEST_URL || !env.EXPERIENTIAL_INGEST_SECRET) {
+    console.error(
+      "Experiential ingest is not configured (EXPERIENTIAL_INGEST_URL/_SECRET)",
+    );
+    return "retryable";
+  }
+  try {
+    const { body, gzip } = await encode(JSON.stringify({ logs }));
+    const response = await fetcher(
+      `${env.EXPERIENTIAL_INGEST_URL.replace(/\/$/, "")}${INGEST_PATH}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${env.EXPERIENTIAL_INGEST_SECRET}`,
+          ...(gzip ? { "Content-Encoding": "gzip" } : {}),
+        },
+        body,
+      },
+    );
+    if (response.ok) {
+      const result = (await response.json().catch(() => null)) as {
+        rejected?: { index: number; error: string }[];
+      } | null;
+      for (const rejection of result?.rejected ?? []) {
+        // Content-free: the index and the code only.
+        console.error(
+          `Experiential ingest rejected log ${logs[rejection.index]?.request_id}: ${rejection.error}`,
+        );
+      }
+      return "delivered";
+    }
+    if (
+      response.status === 408 ||
+      response.status === 429 ||
+      response.status >= 500
+    ) {
+      return "retryable";
+    }
+    console.error(
+      `Experiential ingest refused a batch: HTTP ${response.status}`,
+    );
+    return "permanent";
+  } catch (error) {
+    console.error(`Experiential ingest unreachable: ${error}`);
+    return "retryable";
+  }
+}
+
+/** POST with retries; the outcome after the last attempt. */
+export async function postWithRetry(
+  env: IngestTarget,
+  logs: HeliconeLog[],
+  fetcher: typeof fetch = fetch,
+  sleep: Sleep = defaultSleep,
+): Promise<PostOutcome> {
+  let outcome = await postLogs(env, logs, fetcher);
+  for (const delay of RETRY_DELAYS_MS) {
+    if (outcome !== "retryable") {
+      return outcome;
+    }
+    await sleep(delay);
+    outcome = await postLogs(env, logs, fetcher);
+  }
+  return outcome;
+}
+
+/** Whether a log's bodies may be sent at all (the platform drops more than 5 MiB). */
+export function bodiesWithinBudget(sizes: number[]): boolean {
+  return (
+    sizes.reduce((total, size) => total + size, 0) <= LOG_BODY_BUDGET_BYTES
+  );
+}

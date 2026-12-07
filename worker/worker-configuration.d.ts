@@ -83,6 +83,10 @@ declare namespace Cloudflare {
 		UPSTASH_KAFKA_USERNAME: string;
 		UPSTASH_KAFKA_PASSWORD: string;
 		QUEUE_PROVIDER: string;
+		// Experiential log ingest (src/lib/experiential): "sqs" (default), "experiential", "both".
+		LOG_SINK?: string;
+		EXPERIENTIAL_INGEST_URL?: string;
+		EXPERIENTIAL_INGEST_SECRET?: string;
 		RATE_LIMITER: DurableObjectNamespace<import("./src/index").InMemoryRateLimiter>;
 		RATE_LIMITER_SQL: DurableObjectNamespace<import("./src/index").RateLimiterDO>;
 		BUCKET_RATE_LIMITER: DurableObjectNamespace<import("./src/index").BucketRateLimiterDO>;

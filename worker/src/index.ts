@@ -24,6 +24,11 @@ import { ModelProviderName } from "@helicone-package/cost/models/providers";
 // Needed for migrations
 export { RequestBodyBufferContainer } from "./RequestBodyBuffer/RequestBodyContainer";
 
+import {
+  FallbackMessage,
+  drainFallbackBatch,
+} from "./lib/experiential/ExperientialLogSink";
+
 const FALLBACK_QUEUE = "fallback-queue";
 
 export type Provider = ProviderName | "CUSTOM" | ModelProviderName;
@@ -95,6 +100,8 @@ async function modifyEnvBasedOnPath(
       S3_REGION: "eu-west-1",
       AWS_REGION: env.EU_AWS_REGION ?? "eu-west-1",
       HELICONE_ORG_ID: env.EU_HELICONE_ORG_ID,
+      // EU logs stay on Helicone's EU stack (Experiential serves no EU region).
+      LOG_SINK: "sqs",
     };
 
     request.requestBodyBuffer.resetS3Client(env);
@@ -417,9 +424,10 @@ export default {
       return handleError(e);
     }
   },
-  async queue(_batch: MessageBatch<string>, _env: Env): Promise<void> {
+  async queue(_batch: MessageBatch<unknown>, _env: Env): Promise<void> {
     if (_batch.queue.includes(FALLBACK_QUEUE)) {
-      throw new Error("Fallback queue not implemented");
+      // The Experiential log ingest's bounded fallback (ExperientialLogSink).
+      await drainFallbackBatch(_env, _batch as MessageBatch<FallbackMessage>);
     } else {
       console.error(`Unknown queue: ${_batch.queue}`);
     }

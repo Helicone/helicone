@@ -39,6 +39,26 @@ import {
 } from "../../RequestBodyBuffer/IRequestBodyBuffer";
 import { ModelProviderName } from "@helicone-package/cost/models/providers";
 import { BodyMappingType } from "@helicone-package/cost/models/types";
+import {
+  ExperientialLogEnv,
+  HeliconeLog,
+  HeliconeLogBodies,
+  LogSinkMode,
+  LOG_BODY_BUDGET_BYTES,
+  StorageNote,
+  bodiesWithinBudget,
+  deliverLog,
+} from "../experiential/ExperientialLogSink";
+import {
+  LegacyParsedResponse,
+  computeLogMetrics,
+} from "@helicone-package/cost/experiential/logMetrics";
+// jawn's own body processors (shared, Node-free) so the worker logs exactly
+// what jawn's consumer did.
+import {
+  logSizeBytes,
+  processLogBodies,
+} from "../../../../valhalla/jawn/src/lib/shared/bodyProcessors/processLogBodies";
 
 export interface DBLoggableProps {
   response: {
@@ -444,7 +464,9 @@ export class DBLoggable {
         prompt_tokens:
           usage?.prompt_tokens ?? usage?.input_tokens ?? usage?.inputTokens,
         completion_tokens:
-          usage?.completion_tokens ?? usage?.output_tokens ?? usage?.outputTokens,
+          usage?.completion_tokens ??
+          usage?.output_tokens ??
+          usage?.outputTokens,
       };
     }
 
@@ -510,21 +532,15 @@ export class DBLoggable {
       const usage = response.usage;
 
       return {
-        prompt_tokens:
-          usage?.prompt_tokens ?? usage?.input_tokens,
-        completion_tokens:
-          usage?.completion_tokens ?? usage?.output_tokens,
+        prompt_tokens: usage?.prompt_tokens ?? usage?.input_tokens,
+        completion_tokens: usage?.completion_tokens ?? usage?.output_tokens,
         prompt_cache_read_tokens:
           usage?.prompt_tokens_details?.cached_tokens ??
           usage?.cache_read_input_tokens,
-        prompt_cache_write_tokens:
-          usage?.cache_creation_input_tokens,
-        prompt_audio_tokens:
-          usage?.prompt_tokens_details?.audio_tokens,
-        completion_audio_tokens:
-          usage?.completion_tokens_details?.audio_tokens,
-        reasoning_tokens:
-          usage?.completion_tokens_details?.reasoning_tokens,
+        prompt_cache_write_tokens: usage?.cache_creation_input_tokens,
+        prompt_audio_tokens: usage?.prompt_tokens_details?.audio_tokens,
+        completion_audio_tokens: usage?.completion_tokens_details?.audio_tokens,
+        reasoning_tokens: usage?.completion_tokens_details?.reasoning_tokens,
       };
     }
 
@@ -701,6 +717,238 @@ export class DBLoggable {
         };
   }
 
+  // The AI Gateway's OpenAI-shaped answer (what the dashboard shows), when it applies.
+  async normalizedAIGatewayResponse(
+    providerResponse: string
+  ): Promise<string | undefined> {
+    if (!this.request.attempt?.endpoint) {
+      return undefined;
+    }
+    const responseStatus = await this.response.status();
+    if (responseStatus >= 400) {
+      return providerResponse;
+    }
+    try {
+      const bodyMapping =
+        this.request.attempt?.endpoint.userConfig?.gatewayMapping;
+      // Normalize response and convert to user's requested format (OPENAI or RESPONSES)
+      return await normalizeAIGatewayResponse({
+        responseText: providerResponse,
+        isStream: this.request.isStream,
+        provider: this.request.attempt?.endpoint.provider ?? "openai",
+        providerModelId: this.request.attempt?.endpoint.providerModelId ?? "",
+        responseFormat:
+          this.request.attempt?.endpoint.modelConfig.responseFormat ?? "OPENAI",
+        bodyMapping: bodyMapping ?? "OPENAI",
+      });
+    } catch (e) {
+      console.error("Failed to normalize AI Gateway response:", e);
+      return providerResponse;
+    }
+  }
+
+  /**
+   * The Experiential log ingest: jawn's derived numbers plus the raw bodies,
+   * POSTed with retries and a bounded fallback (ExperientialLogSink). Replaces
+   * the S3 upload and the SQS message when LOG_SINK is "experiential".
+   */
+  async sendExperiential(
+    experiential: ExperientialLogEnv,
+    message: MessageData,
+    facts: {
+      organizationId: string;
+      rawResponse: string;
+      responseEndTime: Date;
+      skipBodies: boolean;
+      percentLog: number;
+    }
+  ): Promise<void> {
+    const request = message.log.request;
+    const response = message.log.response;
+    const meta = message.heliconeMeta;
+    // jawn's RateLimitHandler percent_log sampling, applied before any body is read.
+    const sampledOut =
+      facts.percentLog !== 100_000 &&
+      Math.random() * 100_000 > facts.percentLog;
+
+    const requestSize = await this.request.requestBodyBuffer.bodyLength();
+    const responseSize = facts.rawResponse.length;
+    const withBodies =
+      !sampledOut &&
+      !facts.skipBodies &&
+      bodiesWithinBudget([requestSize, responseSize, responseSize]);
+    let nativeRequest: string | null = null;
+    try {
+      // Read for the bodies, and for the request model of the metrics unless the
+      // body is past the budget (a remote buffer would pull it all back).
+      nativeRequest =
+        withBodies || (!sampledOut && requestSize <= LOG_BODY_BUDGET_BYTES)
+          ? await this.request.requestBodyBuffer.unsafeGetRawText()
+          : null;
+    } catch (e) {
+      console.error("Experiential log could not read the request body:", e);
+    }
+    const openAIRequest =
+      this.request.requestBodyBuffer.getOriginalOpenAIRequest();
+    const shownRequest = openAIRequest ?? nativeRequest;
+    const normalized = withBodies
+      ? await this.normalizedAIGatewayResponse(facts.rawResponse)
+      : undefined;
+
+    // jawn's processed bodies (its own processors, processLogBodies.ts) over what
+    // jawn read back from S3: nothing when the upload was skipped, the
+    // OpenAI-format pair on an AI Gateway request. They give jawn's legacy
+    // usage, response model and size_bytes (Helicone's bytes_sum meter).
+    const s3Request = facts.skipBodies
+      ? undefined
+      : (shownRequest ?? undefined);
+    const s3Response = facts.skipBodies
+      ? undefined
+      : ((await this.normalizedAIGatewayResponse(facts.rawResponse)) ??
+        facts.rawResponse);
+    const processed = sampledOut
+      ? null
+      : await processLogBodies({
+          rawRequest: s3Request,
+          rawResponse: s3Response,
+          isStream: request.isStream,
+          provider: request.provider,
+          status: response.status,
+          path: request.path,
+          targetUrl: request.targetUrl,
+          requestReferrer: request.requestReferrer,
+          omitRequest: meta.omitRequestLog === true,
+          omitResponse: meta.omitResponseLog === true,
+          modelOverride: meta.modelOverride,
+        });
+    const processedUsage = processed?.usage ?? {};
+    const legacy: LegacyParsedResponse | null = sampledOut
+      ? null
+      : {
+          model: processed?.responseModel ?? response.model,
+          prompt_tokens: processedUsage.promptTokens ?? response.promptTokens,
+          completion_tokens:
+            processedUsage.completionTokens ?? response.completionTokens,
+          prompt_cache_write_tokens:
+            processedUsage.promptCacheWriteTokens ??
+            response.promptCacheWriteTokens,
+          prompt_cache_read_tokens:
+            processedUsage.promptCacheReadTokens ??
+            response.promptCacheReadTokens,
+          prompt_audio_tokens:
+            processedUsage.promptAudioTokens ?? response.promptAudioTokens,
+          completion_audio_tokens:
+            processedUsage.completionAudioTokens ??
+            response.completionAudioTokens,
+        };
+    const sizeBytes = processed
+      ? logSizeBytes(processed.requestBody, processed.responseBody)
+      : undefined;
+    const metrics = sampledOut
+      ? null
+      : await computeLogMetrics({
+          requestText: shownRequest,
+          responseText: facts.rawResponse,
+          isStream: request.isStream,
+          provider: request.provider,
+          path: request.path,
+          targetUrl: request.targetUrl,
+          modelOverride: meta.modelOverride,
+          gatewayProvider: meta.gatewayProvider,
+          gatewayModel: meta.gatewayModel,
+          providerModelId: meta.providerModelId,
+          requestReferrer: request.requestReferrer,
+          legacy,
+        });
+
+    const omitRequest = meta.omitRequestLog === true;
+    const omitResponse = meta.omitResponseLog === true;
+    let storageNote: StorageNote | undefined;
+    if (sampledOut) {
+      storageNote = "none";
+    } else if (meta.freeLimitExceeded && !meta.isPassthroughBilling) {
+      storageNote = "not_stored_exceeded_free";
+    } else if (facts.skipBodies) {
+      storageNote = omitRequest && omitResponse ? "omitted" : "none";
+    } else if (!withBodies) {
+      storageNote = "too_large";
+    }
+    const bodies: HeliconeLogBodies | undefined =
+      withBodies && storageNote === undefined
+        ? {
+            request: omitRequest ? undefined : (shownRequest ?? undefined),
+            request_native:
+              omitRequest || openAIRequest === null
+                ? undefined
+                : (nativeRequest ?? undefined),
+            response: omitResponse ? undefined : facts.rawResponse,
+            response_normalized: omitResponse ? undefined : normalized,
+          }
+        : undefined;
+
+    const createdAt = new Date(request.requestCreatedAt);
+    const log: HeliconeLog = {
+      v: 1,
+      region: "us",
+      helicone_org_id: facts.organizationId,
+      request_id: request.id,
+      helicone_api_key_id:
+        request.heliconeApiKeyId !== undefined
+          ? String(request.heliconeApiKeyId)
+          : undefined,
+      helicone_proxy_key_id: request.heliconeProxyKeyId,
+      sampled_out: sampledOut || undefined,
+      request_created_at: createdAt.toISOString(),
+      response_created_at: facts.responseEndTime.toISOString(),
+      status: response.status,
+      model: metrics?.model ?? "",
+      provider: meta.gatewayProvider ?? request.provider ?? "",
+      target_url: request.targetUrl,
+      path: request.path,
+      user_id: request.userId || undefined,
+      properties: request.properties ?? {},
+      is_stream: request.isStream,
+      country_code: request.countryCode,
+      threat: request.threat,
+      request_referrer: request.requestReferrer,
+      delay_ms: Math.max(0, Math.round(response.delayMs ?? 0)),
+      time_to_first_token_ms:
+        response.timeToFirstToken !== undefined
+          ? Math.max(0, Math.round(response.timeToFirstToken))
+          : undefined,
+      cached_latency_ms: Math.max(0, Math.round(response.cachedLatency ?? 0)),
+      response_id: response.id,
+      cache_enabled: request.cacheEnabled,
+      cache_reference_id: request.cacheReferenceId,
+      prompt_id: meta.promptId,
+      prompt_version: meta.promptVersionId,
+      prompt_inputs: withBodies
+        ? (meta.promptInputs as Record<string, unknown> | undefined)
+        : undefined,
+      prompt_environment: meta.promptEnvironment,
+      passthrough_billing: meta.isPassthroughBilling,
+      body_mapping: meta.aiGatewayBodyMapping,
+      gateway_provider: meta.gatewayProvider,
+      gateway_model: meta.gatewayModel,
+      provider_model_id: meta.providerModelId,
+      webhook_enabled: meta.webhookEnabled,
+      free_limit_exceeded: meta.freeLimitExceeded,
+      omit_request: omitRequest,
+      omit_response: omitResponse,
+      usage: metrics?.usage,
+      cost_nano_usd: metrics?.costNanoUsd,
+      request_body_size: requestSize,
+      response_body_size: responseSize,
+      size_bytes: sizeBytes,
+      bodies,
+      storage_note: storageNote,
+    };
+    const outcome = await deliverLog(experiential.env, log);
+    if (outcome === "lost" || outcome === "permanent") {
+      console.error(`Experiential log ${request.id} not delivered: ${outcome}`);
+    }
+  }
+
   isSuccessResponse = (status: number | undefined | null): boolean =>
     status != null && status >= 200 && status <= 299;
 
@@ -711,6 +959,8 @@ export class DBLoggable {
       clickhouse: ClickhouseClientWrapper;
       requestResponseManager: RequestResponseManager;
       producer: HeliconeProducer;
+      // Experiential log ingest; absent or mode "sqs" keeps the S3 + SQS path.
+      experiential?: ExperientialLogEnv;
     },
     S3_ENABLED: Env["S3_ENABLED"],
     requestHeaders?: HeliconeHeaders,
@@ -770,6 +1020,8 @@ export class DBLoggable {
       clickhouse: ClickhouseClientWrapper;
       requestResponseManager: RequestResponseManager;
       producer: HeliconeProducer;
+      // Experiential log ingest; absent or mode "sqs" keeps the S3 + SQS path.
+      experiential?: ExperientialLogEnv;
     },
     authParams: AuthParams,
     S3_ENABLED: Env["S3_ENABLED"],
@@ -824,7 +1076,8 @@ export class DBLoggable {
       const parsedResponse = JSON.parse(responseText);
       extractedUsage = this.getDetailedUsage(parsedResponse);
       // Check if we actually got usage tokens
-      failedToGetUsage = !extractedUsage.prompt_tokens && !extractedUsage.completion_tokens;
+      failedToGetUsage =
+        !extractedUsage.prompt_tokens && !extractedUsage.completion_tokens;
       // Extract model from response (OpenAI format)
       if (
         typeof parsedResponse === "object" &&
@@ -852,40 +1105,16 @@ export class DBLoggable {
       requestHeaders?.omitHeaders?.omitResponse === true;
     const skipS3Storage = skipS3ForFreeTier || skipS3ForOmitHeaders;
 
-    if (S3_ENABLED === "true" && !skipS3Storage) {
+    const sinkMode: LogSinkMode = db.experiential?.mode ?? "sqs";
+    if (
+      S3_ENABLED === "true" &&
+      !skipS3Storage &&
+      sinkMode !== "experiential"
+    ) {
       try {
         const providerResponse = rawResponseBody.join("");
-        let openAIResponse: string | undefined;
-
-        // Check if this is an AI Gateway request
-        const isAIGateway = this.request.attempt?.endpoint;
-
-        if (isAIGateway) {
-          const responseStatus = await this.response.status();
-          if (responseStatus < 400) {
-            try {
-              const bodyMapping = this.request.attempt?.endpoint.userConfig?.gatewayMapping;
-
-              // Normalize response and convert to user's requested format (OPENAI or RESPONSES)
-              openAIResponse = await normalizeAIGatewayResponse({
-                responseText: providerResponse,
-                isStream: this.request.isStream,
-                provider: this.request.attempt?.endpoint.provider ?? "openai",
-                providerModelId:
-                  this.request.attempt?.endpoint.providerModelId ?? "",
-                responseFormat:
-                  this.request.attempt?.endpoint.modelConfig.responseFormat ??
-                  "OPENAI",
-                bodyMapping: bodyMapping ?? "OPENAI",
-              });
-            } catch (e) {
-              console.error("Failed to normalize AI Gateway response:", e);
-              openAIResponse = providerResponse;
-            }
-          } else {
-            openAIResponse = providerResponse;
-          }
-        }
+        const openAIResponse =
+          await this.normalizedAIGatewayResponse(providerResponse);
 
         const s3Result =
           await db.requestResponseManager.storeRequestResponseRaw({
@@ -928,7 +1157,8 @@ export class DBLoggable {
 
       gatewayProvider = provider as ModelProviderName;
       gatewayModel = model as string;
-      aiGatewayBodyMapping = this.request.attempt?.endpoint.userConfig?.gatewayMapping ?? "OPENAI";
+      aiGatewayBodyMapping =
+        this.request.attempt?.endpoint.userConfig?.gatewayMapping ?? "OPENAI";
     }
 
     const kafkaMessage: MessageData = {
@@ -1032,6 +1262,25 @@ export class DBLoggable {
         },
       },
     };
+
+    if (sinkMode === "experiential" || sinkMode === "both") {
+      const delivery = this.sendExperiential(db.experiential!, kafkaMessage, {
+        organizationId: authParams.organizationId,
+        rawResponse: rawResponseBody.join(""),
+        responseEndTime: endTime,
+        skipBodies: skipS3Storage || S3_ENABLED !== "true",
+        percentLog: org.data.percentLog ?? 100_000,
+      });
+      if (sinkMode === "experiential") {
+        await delivery;
+        // The body buffer is done with (the S3 path deletes it after its upload).
+        await this.request.requestBodyBuffer.delete();
+        return ok(null);
+      }
+      await delivery.catch((e) =>
+        console.error("Experiential shadow log failed:", e)
+      );
+    }
 
     if (orgRateLimit) {
       console.log(

@@ -1,3 +1,4 @@
+import { experientialLogEnv } from "../experiential/ExperientialLogSink";
 import { createClient } from "@supabase/supabase-js";
 import { gatewayForwarder } from "../../routers/gatewayRouter";
 import {
@@ -140,6 +141,7 @@ export async function errorForwarder(
           )
         ),
         producer: new HeliconeProducer(env),
+        experiential: experientialLogEnv(env),
       },
       S3_ENABLED ?? env.S3_ENABLED ?? "true",
       proxyRequest?.requestWrapper.heliconeHeaders,

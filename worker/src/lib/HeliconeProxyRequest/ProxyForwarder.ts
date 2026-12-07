@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { experientialLogEnv } from "../experiential/ExperientialLogSink";
 import { Provider } from "@helicone-package/llm-mapper/types";
 import { createClient } from "@supabase/supabase-js";
 import {
@@ -554,6 +555,7 @@ async function log(
         )
       ),
       producer: new HeliconeProducer(env),
+      experiential: experientialLogEnv(env),
     },
     S3_ENABLED ?? env.S3_ENABLED ?? "true",
     proxyRequest?.requestWrapper.heliconeHeaders,
