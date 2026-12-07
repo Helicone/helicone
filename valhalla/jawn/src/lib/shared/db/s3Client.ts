@@ -16,6 +16,11 @@ import {
 import { compressData } from "../../../utils/helpers";
 import Bottleneck from "bottleneck";
 import * as Sentry from "@sentry/node";
+import {
+  experientialBodyLink,
+  isExperientialBodyStore,
+  requestBodyKeyParts,
+} from "./experientialBodyLinks";
 
 // Stay within S3 limits
 
@@ -73,6 +78,20 @@ export class S3Client {
     sourceKey: string,
     destinationKey: string
   ): Promise<Result<string, string>> {
+    const body = isExperientialBodyStore() ? requestBodyKeyParts(sourceKey) : null;
+    if (body) {
+      // A request body is not in this bucket on Experiential's storage: read it
+      // through its body link and write the copy (a dataset row) here.
+      const content = await this.fetchContent(
+        experientialBodyLink(body.orgId, body.requestId)
+      );
+      if (content.error || !content.data) {
+        return err(
+          `Failed to copy object: ${content.error?.notFoundErr ?? content.error?.error ?? "no body"}`
+        );
+      }
+      return this.store(destinationKey, JSON.stringify(content.data));
+    }
     try {
       const command = new CopyObjectCommand({
         Bucket: this.bucketName,
@@ -160,6 +179,9 @@ export class S3Client {
     orgId: string,
     requestId: string
   ): Promise<Result<string, string>> {
+    if (isExperientialBodyStore()) {
+      return this.experientialLink(orgId, requestId);
+    }
     const key = this.getRawRequestResponseKey(requestId, orgId);
     return await this.getSignedUrl(key);
   }
@@ -168,6 +190,9 @@ export class S3Client {
     orgId: string,
     requestId: string
   ): Promise<Result<string, string>> {
+    if (isExperientialBodyStore()) {
+      return this.experientialLink(orgId, requestId);
+    }
     const key = this.getRequestResponseKey(requestId, orgId);
     return await this.getSignedUrl(key);
   }
@@ -177,8 +202,23 @@ export class S3Client {
     requestId: string,
     assetId: string
   ): Promise<Result<string, string>> {
+    if (isExperientialBodyStore()) {
+      // Helicone stopped uploading assets; none were moved to Experiential.
+      return err("Request assets are not stored on this deployment");
+    }
     const key = this.getRequestResponseImageKey(requestId, orgId, assetId);
     return await this.getSignedUrl(key);
+  }
+
+  private experientialLink(
+    orgId: string,
+    requestId: string
+  ): Result<string, string> {
+    try {
+      return ok(experientialBodyLink(orgId, requestId));
+    } catch (error: unknown) {
+      return err(error instanceof Error ? error.message : String(error));
+    }
   }
 
   async uploadBase64ToS3(

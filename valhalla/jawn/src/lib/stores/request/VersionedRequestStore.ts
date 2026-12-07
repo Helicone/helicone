@@ -3,6 +3,7 @@ import {
   CacheMetricSMT,
   clickhouseDb,
 } from "../../db/ClickhouseWrapper";
+import { isExperientialClickhouse } from "../../db/experientialClickhouse";
 import { dbExecute } from "../../shared/db/dbExecute";
 import {
   PromiseGenericResult,
@@ -228,6 +229,15 @@ export class VersionedRequestStore {
 
     if (request.error || !request.data) {
       return err(request.error || "Request not found");
+    }
+
+    if (isExperientialClickhouse()) {
+      // Experiential's ClickHouse: the request row is its ingest's, so the
+      // change is one annotation row that request_response_rmt shows over it.
+      const written = await clickhouseDb.insertRequestAnnotations([
+        { request_id: request.data.id, kind: "property", key: property, value },
+      ]);
+      return written.error ? err(written.error) : ok(null);
     }
 
     // Merge new property with existing properties
