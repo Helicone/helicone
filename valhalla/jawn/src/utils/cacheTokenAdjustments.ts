@@ -15,6 +15,21 @@ import { DEFAULT_UUID } from "@helicone-package/llm-mapper/types";
 export const PTB_BILLING_FILTER = `is_passthrough_billing = true
           AND cache_reference_id = '${DEFAULT_UUID}'`;
 
+/**
+ * Pass-through billing spend per organization, in cost units (USD x 10^9).
+ *
+ * Replaces the `organization_ptb_spend_mv` / `organization_ptb_spend` rollup:
+ * after the move to Experiential's infrastructure, ClickHouse is the
+ * request_response_rmt compatibility table in Experiential's store, which has
+ * no such rollup. Same rule as the rollup (every pass-through row, cache hits
+ * included), read FINAL so a row written twice counts once (the old
+ * SummingMergeTree rollup counted a re-insert twice).
+ */
+export const PTB_SPEND_SQL = `
+  SELECT toString(organization_id) as organization_id, sum(cost) as spend
+  FROM request_response_rmt FINAL
+  WHERE is_passthrough_billing = true`;
+
 export interface CacheTokenAdjustment {
   orgId: string;
   model: string;

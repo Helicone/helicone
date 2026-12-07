@@ -236,6 +236,11 @@ export class LogManager {
     if (!SecretManager.getSecret("STRIPE_SECRET_KEY")) {
       return;
     }
+    // After the cutover Experiential's meter sync sends these same events (same
+    // identifiers) from its own store; jawn must not send them as well.
+    if (process.env.STRIPE_METER_EMITTER === "experiential") {
+      return;
+    }
     const start = performance.now();
     await stripeLogHandler.handleResults();
     const end = performance.now();
