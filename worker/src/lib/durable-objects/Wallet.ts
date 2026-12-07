@@ -47,6 +47,23 @@ export interface WalletState {
   disputeStatus: DisputeStatus;
   // active disputes
   activeDisputes: Dispute[];
+  // the move to Experiential (null fields until each step happens)
+  migration: WalletMigrationState;
+}
+
+// The move of this wallet's balance to Experiential's credit ledger.
+// frozenAt: no new escrow is admitted from then on (requests get a retryable
+// error); escrows already open still settle. sealedAt: stale escrows were
+// cleared and the balance at this instant is the one that moves. Every money
+// movement after the seal is also kept in late_movements, so the balance at
+// the seal is (credits - lateCredits) - (debits - lateDebits) and the late
+// amounts are booked on Experiential's side afterwards. All units are scaled
+// cents (SCALE_FACTOR).
+export interface WalletMigrationState {
+  frozenAt: number | null;
+  sealedAt: number | null;
+  lateDebitUnits: number;
+  lateCreditUnits: number;
 }
 
 export interface PurchasedCredits {
@@ -156,6 +173,20 @@ export class Wallet extends DurableObject<Env> {
         state TEXT NOT NULL DEFAULT '${ALERT_STATE_OFF}',
         created_at INTEGER NOT NULL
       );
+      -- The move to Experiential: one row, id 'migration'.
+      CREATE TABLE IF NOT EXISTS migration_state (
+        id TEXT PRIMARY KEY,
+        frozen_at INTEGER,
+        sealed_at INTEGER
+      );
+      -- Money that moved after the seal (kind 'debit' or 'credit', signed units).
+      CREATE TABLE IF NOT EXISTS late_movements (
+        id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        units INTEGER NOT NULL,
+        reference TEXT NOT NULL
+      );
       -- Tracks disputes 
       CREATE TABLE IF NOT EXISTS disputes (
         id TEXT PRIMARY KEY,
@@ -168,6 +199,98 @@ export class Wallet extends DurableObject<Env> {
         event_id TEXT NOT NULL UNIQUE
       );
     `);
+  }
+
+  private migrationRow(): { frozen_at: number | null; sealed_at: number | null } {
+    const row = this.ctx.storage.sql
+      .exec<{ frozen_at: number | null; sealed_at: number | null }>(
+        "SELECT frozen_at, sealed_at FROM migration_state WHERE id = 'migration'"
+      )
+      .toArray()[0];
+    return row ?? { frozen_at: null, sealed_at: null };
+  }
+
+  isFrozenForMigration(): boolean {
+    return this.migrationRow().frozen_at !== null;
+  }
+
+  // Called inside the money transaction of every movement.
+  private recordLateMovement(
+    kind: "debit" | "credit",
+    units: number,
+    reference: string
+  ): void {
+    if (this.migrationRow().sealed_at === null || units === 0) {
+      return;
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT INTO late_movements (id, created_at, kind, units, reference) VALUES (?, ?, ?, ?, ?)",
+      crypto.randomUUID(),
+      Date.now(),
+      kind,
+      units,
+      reference
+    );
+  }
+
+  getMigrationState(): WalletMigrationState {
+    const row = this.migrationRow();
+    const late = this.ctx.storage.sql
+      .exec<{ kind: string; total: number }>(
+        "SELECT kind, COALESCE(SUM(units), 0) as total FROM late_movements GROUP BY kind"
+      )
+      .toArray();
+    return {
+      frozenAt: row.frozen_at,
+      sealedAt: row.sealed_at,
+      lateDebitUnits: late.find((l) => l.kind === "debit")?.total ?? 0,
+      lateCreditUnits: late.find((l) => l.kind === "credit")?.total ?? 0,
+    };
+  }
+
+  // Step 1 of the move: stop admitting new escrows. Idempotent.
+  freezeForMigration(): WalletMigrationState {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO migration_state (id, frozen_at, sealed_at) VALUES ('migration', ?, NULL) ON CONFLICT(id) DO NOTHING",
+      Date.now()
+    );
+    return this.getMigrationState();
+  }
+
+  // Step 2: once in-flight requests had time to finish, drop escrows older than
+  // maxEscrowAgeMs (Helicone's own stale sweep drops them after an hour, without
+  // a debit) and seal. Refused while a younger escrow is still open.
+  sealForMigration(
+    maxEscrowAgeMs: number
+  ): Result<WalletMigrationState, string> {
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.migrationRow();
+      if (row.frozen_at === null) {
+        return err("Freeze the wallet before sealing it");
+      }
+      if (row.sealed_at !== null) {
+        return ok(this.getMigrationState());
+      }
+      const cutoff = Date.now() - maxEscrowAgeMs;
+      if (cutoff < row.frozen_at) {
+        return err("Escrows must be older than the freeze to be dropped");
+      }
+      this.ctx.storage.sql.exec(
+        "DELETE FROM escrows WHERE created_at < ?",
+        cutoff
+      );
+      const open = this.ctx.storage.sql
+        .exec<{ count: number }>("SELECT COUNT(*) as count FROM escrows")
+        .one().count;
+      if (open > 0) {
+        return err(`${open} escrow(s) are still open`);
+      }
+      this.ctx.storage.sql.exec(
+        "UPDATE migration_state SET sealed_at = ? WHERE id = 'migration'",
+        Date.now()
+      );
+      return ok(this.getMigrationState());
+    });
   }
 
   addToDisallowList(
@@ -219,6 +342,7 @@ export class Wallet extends DurableObject<Env> {
   addCredits(amount: number, eventId: string): void {
     const scaledAmount = amount * SCALE_FACTOR;
     this.ctx.storage.transactionSync(() => {
+      this.recordLateMovement("credit", scaledAmount, eventId);
       this.ctx.storage.sql.exec(
         "INSERT INTO credit_purchases (id, created_at, credits, reference_id) VALUES (?, ?, ?, ?)",
         crypto.randomUUID(),
@@ -302,6 +426,7 @@ export class Wallet extends DurableObject<Env> {
         );
       }
 
+      this.recordLateMovement("credit", -scaledAmount, eventId);
       // Process the refund by adding a negative credit purchase
       this.ctx.storage.sql.exec(
         "INSERT INTO credit_purchases (id, created_at, credits, reference_id) VALUES (?, ?, ?, ?)",
@@ -440,6 +565,7 @@ export class Wallet extends DurableObject<Env> {
 
       const balance = totalCreditsPurchased - debits;
       return {
+        migration: this.getMigrationState(),
         balance: balance / SCALE_FACTOR,
         effectiveBalance: (balance - escrowSum) / SCALE_FACTOR,
         totalEscrow: escrowSum / SCALE_FACTOR,
@@ -478,6 +604,13 @@ export class Wallet extends DurableObject<Env> {
           statusCode: 403,
           message:
             "Wallet is suspended due to payment disputes. Please contact support.",
+        } as { statusCode: number; message: string });
+      }
+      if (this.isFrozenForMigration()) {
+        return err({
+          statusCode: 503,
+          message:
+            "Your credit balance is moving to Experiential. Retry in a few minutes.",
         } as { statusCode: number; message: string });
       }
       const totalCreditsPurchased = this.ctx.storage.sql
@@ -562,6 +695,7 @@ export class Wallet extends DurableObject<Env> {
         now
       );
       this.ctx.storage.sql.exec("DELETE FROM escrows WHERE id = ?", escrowId);
+      this.recordLateMovement("debit", actualCostScaled, escrowId);
 
       // Get clickhouse last checked timestamp
       const result = this.ctx.storage.sql
@@ -651,6 +785,7 @@ export class Wallet extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       const now = Date.now();
 
+      this.recordLateMovement("debit", actualCostScaled, "direct-debit");
       // Upsert to add the debit directly (same pattern as finalizeEscrow but without escrow deletion)
       this.ctx.storage.sql.exec(
         `INSERT INTO aggregated_debits (org_id, debits, updated_at, ch_last_checked_at, ch_last_value)
@@ -913,6 +1048,9 @@ export class Wallet extends DurableObject<Env> {
   }
 
   async checkAndScheduleAutoTopoffAlarm(orgId: string): Promise<void> {
+    if (this.isFrozenForMigration()) {
+      return;
+    }
     await this.ctx.storage.put("org_id", orgId);
 
     const alarm = await this.ctx.storage.getAlarm();
@@ -945,6 +1083,10 @@ export class Wallet extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     const orgId = await this.ctx.storage.get<string>("org_id");
+    // A wallet that is moving to Experiential never charges a card again here.
+    if (this.isFrozenForMigration()) {
+      return;
+    }
     try {
       const autoTopoffManager = new AutoTopoffManager(this.env);
 
