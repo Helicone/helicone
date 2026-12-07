@@ -12,6 +12,10 @@ import { Result, err, ok } from "@/packages/common/result";
 import { FilterNode, TimeFilter } from "@helicone-package/filters/filterDefs";
 import { Permission, Role, hasPermission } from "../../services/lib/user";
 import { dbExecute } from "./db/dbExecute";
+import {
+  isExperientialClickhouse,
+  runWithClickhouseOrg,
+} from "./db/experientialClickhouse";
 import { logger } from "@/lib/telemetry/logger";
 
 export interface HandlerWrapperNext<RetVal> {
@@ -114,20 +118,26 @@ export function withAuth<T>(
       return;
     }
 
-    await handler({
-      req,
-      res,
-      heliconeClient: client,
-      userData: {
-        orgHasOnboarded: org.data.org.has_onboarded,
-        orgId: org.data.org.id,
-        org: org.data.org,
-        user: user.data,
-        role: org.data.role,
-        userId: user.data.id,
-      },
-      body: new RequestBodyParser(req),
-    });
+    const run = () =>
+      handler({
+        req,
+        res,
+        heliconeClient: client,
+        userData: {
+          orgHasOnboarded: org.data.org.has_onboarded,
+          orgId: org.data.org.id,
+          org: org.data.org,
+          user: user.data,
+          role: org.data.role,
+          userId: user.data.id,
+        },
+        body: new RequestBodyParser(req),
+      });
+    // Experiential's ClickHouse: every ClickHouse read of this request is
+    // scoped to the signed-in organization.
+    await (isExperientialClickhouse()
+      ? runWithClickhouseOrg(org.data.org.id, run)
+      : run());
   };
 }
 

@@ -41,6 +41,22 @@ backends; both default to Helicone's, so unsetting them is the rollback.
   public model comparison, the admin cross-organization reports, the admin HQL, and
   the reseller customer views of other organizations.
 
+## The dashboard's own ClickHouse reads (web/)
+
+Some dashboard pages query ClickHouse from `web/` server code, not through jawn: the
+Cache page, rate limits, error codes, feedback, property metrics, active users. The
+same switch applies there (`web/lib/api/db/experientialClickhouse.ts`): with
+`CLICKHOUSE_BACKEND=experiential` on the web deployment, `withAuth` scopes the request
+to the signed-in organization and `dbQueryClickhouse` reads the compatibility database
+with that organization named. Set on the web deployment: `CLICKHOUSE_BACKEND`,
+`CLICKHOUSE_HOST`, `CLICKHOUSE_USER` / `CLICKHOUSE_PASSWORD` (the dashboard login, as
+jawn's) and optionally `CLICKHOUSE_COMPAT_DATABASE`. Web's cross-organization admin and
+public stats routes (`/api/stats`, `/api/public-stats`) have no organization and fail in
+this mode. The legacy `/api/properties/*` routes read `properties_v3`, which no page
+calls and the compatibility layer does not provide. `web/lib/api/db/__tests__/
+experientialCompat.test.ts` compares every page query on both sides (same seed as below,
+`npx tsx --test`).
+
 ## Environment contract
 
 | Variable | Value on Experiential's cluster |

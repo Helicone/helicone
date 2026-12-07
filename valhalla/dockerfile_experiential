@@ -21,9 +21,9 @@ COPY ./yarn.lock ./yarn.lock
 WORKDIR /usr/src/app/valhalla/jawn
 COPY ./valhalla/jawn .
 RUN find . -name ".env*" -not -name ".env.example" -delete \
-    && yarn --frozen-lockfile \
+    && yarn --frozen-lockfile --network-timeout 600000 \
     && yarn build \
-    && yarn install --frozen-lockfile --production --ignore-scripts --prefer-offline
+    && yarn install --frozen-lockfile --production --ignore-scripts --prefer-offline --network-timeout 600000
 
 FROM node:20.19.4-bookworm-slim AS runtime
 # ffmpeg serves jawn's audio routes, as in Helicone's image; curl is the probe.
