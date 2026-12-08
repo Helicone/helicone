@@ -3,7 +3,9 @@
 #
 # Two stages so the runtime image is small: the whole-monorepo install (several GB of
 # node_modules) stays in the build stage, which bundles the worker once with wrangler's
-# own bundler (`deploy --dry-run --outdir`, nothing is uploaded). The runtime stage
+# own bundler (`deploy --dry-run --outdir`, nothing is uploaded), from a copy of
+# wrangler.toml without the top-level containers block (a dry run would otherwise build
+# the container image, and the build has no Docker). The runtime stage
 # carries only wrangler, the bundle, wrangler.toml and the container Dockerfile that
 # wrangler.toml names (containers stay disabled at run time). The single-stage image was
 # 6 GB and its pulls filled shared preview nodes' disks.
@@ -15,7 +17,8 @@ RUN yarn install --frozen-lockfile --network-timeout 300000 --ignore-scripts
 WORKDIR /app/worker
 RUN find /app/worker -name ".env.*" -delete && rm -rf ./.wrangler \
     && npx wrangler --version > /tmp/wrangler-version \
-    && npx wrangler deploy --dry-run --outdir /out
+    && awk '/^containers = \[/{skip=1} !skip{print} skip&&/^\]/{skip=0}' wrangler.toml > wrangler.bundle.toml \
+    && npx wrangler deploy --dry-run --outdir /out -c wrangler.bundle.toml
 
 FROM node:20-bookworm-slim
 WORKDIR /worker
