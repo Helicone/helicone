@@ -36,6 +36,11 @@ export interface HeliconeLog {
   helicone_api_key_id?: string;
   helicone_proxy_key_id?: string;
   sampled_out?: boolean;
+  // An AI Gateway attempt: its order (0 first) and whether it was the final one.
+  // Helicone logged every forwarded attempt as its own rmt row; Experiential keeps
+  // the final one as the request and earlier ones in their own table.
+  attempt_index?: number;
+  attempt_final?: boolean;
   request_created_at: string;
   response_created_at?: string;
   status: number;

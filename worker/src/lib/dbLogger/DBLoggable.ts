@@ -60,6 +60,10 @@ import {
   processLogBodies,
 } from "../../../../valhalla/jawn/src/lib/shared/bodyProcessors/processLogBodies";
 
+// How long an AI Gateway attempt's log waits to learn whether it was the final
+// attempt (the gateway settles it as soon as it forwards a later one or returns).
+const ATTEMPT_FINALITY_WAIT_MS = 60_000;
+
 export interface DBLoggableProps {
   response: {
     responseId: string;
@@ -766,6 +770,18 @@ export class DBLoggable {
     const request = message.log.request;
     const response = message.log.response;
     const meta = message.heliconeMeta;
+    // An AI Gateway attempt's log waits until the gateway knows whether a later
+    // attempt followed (bounded: an unknown outcome counts as final, so no
+    // request is ever lost from the requests view).
+    const finality = this.request.attempt?.finality;
+    const attemptFinal = finality
+      ? await Promise.race([
+          finality.final,
+          new Promise<boolean>((resolve) =>
+            setTimeout(() => resolve(true), ATTEMPT_FINALITY_WAIT_MS)
+          ),
+        ])
+      : true;
     // jawn's RateLimitHandler percent_log sampling, applied before any body is read.
     const sampledOut =
       facts.percentLog !== 100_000 &&
@@ -774,6 +790,7 @@ export class DBLoggable {
     const requestSize = await this.request.requestBodyBuffer.bodyLength();
     const responseSize = facts.rawResponse.length;
     const withBodies =
+      attemptFinal &&
       !sampledOut &&
       !facts.skipBodies &&
       bodiesWithinBudget([requestSize, responseSize, responseSize]);
@@ -864,7 +881,7 @@ export class DBLoggable {
     const omitRequest = meta.omitRequestLog === true;
     const omitResponse = meta.omitResponseLog === true;
     let storageNote: StorageNote | undefined;
-    if (sampledOut) {
+    if (sampledOut || !attemptFinal) {
       storageNote = "none";
     } else if (meta.freeLimitExceeded && !meta.isPassthroughBilling) {
       storageNote = "not_stored_exceeded_free";
@@ -898,6 +915,8 @@ export class DBLoggable {
           : undefined,
       helicone_proxy_key_id: request.heliconeProxyKeyId,
       sampled_out: sampledOut || undefined,
+      attempt_index: finality?.index,
+      attempt_final: attemptFinal,
       request_created_at: createdAt.toISOString(),
       response_created_at: facts.responseEndTime.toISOString(),
       status: response.status,

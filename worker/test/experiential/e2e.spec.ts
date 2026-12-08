@@ -41,8 +41,8 @@ vi.mock("@supabase/supabase-js", () => ({
 }));
 
 describe("async log into Experiential", () => {
-  it("logs one request through the worker into the platform ingest", async () => {
-    expect(ORG, "run through run_e2e.sh").toBeTruthy();
+  // Only through run_e2e.sh, which names the harness's org (skipped in the unit run).
+  it.skipIf(!ORG)("logs one request through the worker into the platform ingest", async () => {
     const start = Date.now() - 900;
     const response = await SELF.fetch("https://api.worker.helicone.ai/oai/v1/log", {
       method: "POST",
