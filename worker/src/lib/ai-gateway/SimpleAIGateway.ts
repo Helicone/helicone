@@ -11,7 +11,13 @@ import { gatewayForwarder } from "../../routers/gatewayRouter";
 import { AttemptBuilder } from "./AttemptBuilder";
 import { AttemptExecutor } from "./AttemptExecutor";
 import { Plugin } from "@helicone-package/cost/models/types";
-import { Attempt, AttemptError, DisallowListEntry, EscrowInfo } from "./types";
+import {
+  Attempt,
+  AttemptError,
+  AttemptFinality,
+  DisallowListEntry,
+  EscrowInfo,
+} from "./types";
 import { DisallowListKVSync } from "./DisallowListKVSync";
 import { ant2oaiResponse } from "../clients/llmmapper/router/oai2ant/nonStream";
 import { ant2oaiStreamResponse } from "../clients/llmmapper/router/oai2ant/stream";
@@ -103,7 +109,19 @@ export class SimpleAIGateway {
     this.attemptExecutor = new AttemptExecutor(env, ctx, cacheProvider, tracer);
   }
 
+  // The last attempt forwarded to a provider (its log waits on its finality).
+  private lastForwarded: AttemptFinality | null = null;
+
   async handle(): Promise<Response> {
+    try {
+      return await this.handleAttempts();
+    } finally {
+      // Whatever path returned, the last forwarded attempt is the final one.
+      this.lastForwarded?.resolve(true);
+    }
+  }
+
+  private async handleAttempts(): Promise<Response> {
     // Step 0: Apply token limit exception handler if configured
     // This must run BEFORE parsing to allow body modification (e.g., model fallback)
     // We use "CUSTOM" as the provider since the actual provider is determined per-model
@@ -224,6 +242,15 @@ export class SimpleAIGateway {
       targetBaseUrl: string | null,
       escrowInfo?: EscrowInfo
     ) => {
+      // A forward is an attempt Helicone logs: a later forward makes the earlier
+      // attempt non-final.
+      const attempt = this.requestWrapper.getGatewayAttempt();
+      if (attempt) {
+        const previous = this.lastForwarded;
+        attempt.finality = new AttemptFinality(previous ? previous.index + 1 : 0);
+        previous?.resolve(false);
+        this.lastForwarded = attempt.finality;
+      }
       return gatewayForwarder(
         {
           targetBaseUrl,
