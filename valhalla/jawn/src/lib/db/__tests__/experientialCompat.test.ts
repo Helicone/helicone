@@ -42,6 +42,8 @@ async function onSide<T>(
     metrics: typeof import("../../../managers/MetricsManager");
     sessions: typeof import("../../../managers/SessionManager");
     users: typeof import("../../../managers/UserManager");
+    hql: typeof import("../../../managers/HeliconeSqlManager");
+    requestManager: typeof import("../../../managers/request/RequestManager");
   }) => Promise<T>,
 ): Promise<T> {
   const s = seed!;
@@ -81,6 +83,8 @@ async function onSide<T>(
       metrics: require("../../../managers/MetricsManager"),
       sessions: require("../../../managers/SessionManager"),
       users: require("../../../managers/UserManager"),
+      hql: require("../../../managers/HeliconeSqlManager"),
+      requestManager: require("../../../managers/request/RequestManager"),
     };
     result = scope.runWithClickhouseOrg(orgId, () => fn(modules));
   });
@@ -225,6 +229,42 @@ describeSeeded("jawn on Experiential's compatibility layer", () => {
       "INSERT INTO tags (organization_id, entity_type, entity_id, tag) VALUES (generateUUIDv4(), 'session', 'x', 'y')",
     );
     expect(write.error).not.toBeNull();
+  });
+
+  it("shows HQL's schema panel exactly as Helicone (GET /v1/helicone-sql/schema)", async () => {
+    const org = seed!.org_a;
+    const { helicone, experiential } = await both(org, ({ hql }) =>
+      new hql.HeliconeSqlManager({ organizationId: org }).getClickhouseSchema(),
+    );
+    expect(experiential.error).toBeNull();
+    // What the HQL page shows: each table's column names and types. (A view has no
+    // DEFAULT, CODEC or TTL; the page never renders those fields.)
+    const shown = (tables: any[] | null) =>
+      (tables ?? []).map((t) => ({
+        table: t.table_name,
+        columns: t.columns.map((c: any) => [c.name, c.type]),
+      }));
+    expect(shown(experiential.data as any[])).toEqual(
+      shown(helicone.data as any[]),
+    );
+    const rmt = (experiential.data as any[]).find(
+      (t) => t.table_name === "request_response_rmt",
+    );
+    expect(rmt.columns).toHaveLength(38);
+  });
+
+  it("counts requests (POST /v1/request/count/query)", async () => {
+    for (const org of orgs()) {
+      const { helicone, experiential } = await both(org, ({ requestManager }) =>
+        new requestManager.RequestManager({
+          organizationId: org,
+        }).getRequestCount({
+          filter: "all",
+        } as any),
+      );
+      expect(experiential).toEqual(helicone);
+      expect(experiential.data).toBeGreaterThan(0);
+    }
   });
 
   it("never answers one organization with another's rows", async () => {
