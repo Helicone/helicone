@@ -1,5 +1,9 @@
 import Stripe from "stripe";
 import {
+  fetchExperientialBalance,
+  isExperientialBilling,
+} from "../../lib/shared/db/experientialBilling";
+import {
   LLMUsage,
   StripePaymentIntentsResponse,
   PaymentIntentSearchKind,
@@ -1070,6 +1074,21 @@ WHERE (${builtFilter.filter})`,
   async updateAutoTopoffSettings(
     settings: UpdateAutoTopoffSettingsRequest,
   ): Promise<Result<AutoTopoffSettings, string>> {
+    // A moved wallet is sealed: its Durable Object never tops up again, so
+    // turning auto top-off on here would silently do nothing.
+    if (settings.enabled && isExperientialBilling()) {
+      const moved = await fetchExperientialBalance(
+        this.authParams.organizationId,
+      );
+      if (moved.error !== null) {
+        return err(moved.error);
+      }
+      if (moved.data.moved) {
+        return err(
+          "Your credits moved to Experiential. Set up automatic top-ups there.",
+        );
+      }
+    }
     try {
       const validationError = validateAutoTopoffSettings(settings);
       if (validationError) {
