@@ -7,6 +7,19 @@
  */
 
 export const INGEST_PATH = "/api/helicone/ingest/v1/logs";
+// Names the batch's one Helicone organization so the ingest can share its
+// decode slots fairly per org (platform helicone_ingest.ORG_HEADER). Sent only
+// when every log of the batch belongs to that org; scheduling only, the body
+// still names each log's org.
+export const INGEST_ORG_HEADER = "X-Helicone-Organization-Id";
+
+/** The batch's single org, or undefined when it mixes orgs (or is empty). */
+export function batchOrg(logs: HeliconeLog[]): string | undefined {
+  const org = logs[0]?.helicone_org_id;
+  return org && logs.every((log) => log.helicone_org_id === org)
+    ? org
+    : undefined;
+}
 export const RETRY_DELAYS_MS = [250, 1000, 3000];
 const GZIP_ABOVE_BYTES = 64 * 1024;
 // The platform keeps at most 5 MiB of bodies per log (log_ingest.LOG_BODY_BUDGET_BYTES).
@@ -138,6 +151,7 @@ export async function postLogs(
     );
     return "retryable";
   }
+  const org = batchOrg(logs);
   try {
     const { body, gzip } = await encode(JSON.stringify({ logs }));
     const response = await fetcher(
@@ -148,6 +162,7 @@ export async function postLogs(
           "Content-Type": "application/json",
           Authorization: `Bearer ${env.EXPERIENTIAL_INGEST_SECRET}`,
           ...(gzip ? { "Content-Encoding": "gzip" } : {}),
+          ...(org ? { [INGEST_ORG_HEADER]: org } : {}),
         },
         body,
       },
