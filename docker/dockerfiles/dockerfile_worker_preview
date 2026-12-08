@@ -23,6 +23,9 @@ RUN find /app/worker -name ".env.*" -delete && rm -rf ./.wrangler \
 FROM node:20-bookworm-slim
 WORKDIR /worker
 COPY --from=build /tmp/wrangler-version /tmp/wrangler-version
+# workerd verifies upstream TLS against the system store, which the slim base lacks.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 # The same wrangler release the build stage bundled with.
 RUN npm install -g "wrangler@$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' /tmp/wrangler-version | head -1)" \
     && npm cache clean --force
