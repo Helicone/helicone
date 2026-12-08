@@ -1,11 +1,30 @@
-# Preview build of the proxy worker (wrangler dev --local, i.e. workerd) for the
-# Experiential combined preview. dockerfile_worker pins node 18.11 on Debian bullseye,
-# whose security packages now 404, so this builds from the whole repository instead.
-FROM node:20-bookworm
+# Preview build of the proxy worker for the Experiential combined preview: workerd
+# through `wrangler dev --local` on a pre-built bundle.
+#
+# Two stages so the runtime image is small: the whole-monorepo install (several GB of
+# node_modules) stays in the build stage, which bundles the worker once with wrangler's
+# own bundler (`deploy --dry-run --outdir`, nothing is uploaded). The runtime stage
+# carries only wrangler, the bundle, wrangler.toml and the container Dockerfile that
+# wrangler.toml names (containers stay disabled at run time). The single-stage image was
+# 6 GB and its pulls filled shared preview nodes' disks.
+FROM node:20-bookworm AS build
 WORKDIR /app
 ENV NODE_OPTIONS="--dns-result-order=ipv4first"
 COPY . .
 RUN yarn install --frozen-lockfile --network-timeout 300000 --ignore-scripts
 WORKDIR /app/worker
-RUN find /app/worker -name ".env.*" -delete && rm -rf ./.wrangler
-CMD env > .dev.vars && echo "n" | npx wrangler dev --local --enable-containers=false --var WORKER_TYPE:${WORKER_TYPE} --ip 0.0.0.0 --port ${WORKER_PORT}
+RUN find /app/worker -name ".env.*" -delete && rm -rf ./.wrangler \
+    && npx wrangler --version > /tmp/wrangler-version \
+    && npx wrangler deploy --dry-run --outdir /out
+
+FROM node:20-bookworm-slim
+WORKDIR /worker
+COPY --from=build /tmp/wrangler-version /tmp/wrangler-version
+# The same wrangler release the build stage bundled with.
+RUN npm install -g "wrangler@$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' /tmp/wrangler-version | head -1)" \
+    && npm cache clean --force
+COPY --from=build /out ./dist
+COPY --from=build /app/worker/wrangler.toml ./wrangler.toml
+COPY --from=build /app/worker/RequestBodyBufferContainer ./RequestBodyBufferContainer
+ENV WRANGLER_SEND_METRICS=false
+CMD env > .dev.vars && echo "n" | wrangler dev dist/index.js --no-bundle --local --enable-containers=false --var WORKER_TYPE:${WORKER_TYPE} --ip 0.0.0.0 --port ${WORKER_PORT}
