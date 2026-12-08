@@ -487,11 +487,13 @@ export class RequestManager extends BaseManager {
     });
 
     const query = `
-    SELECT COUNT(*) FROM request_response_rmt
+    SELECT count(*) AS count FROM request_response_rmt
     WHERE (${builtFilter.filter})
     `;
 
-    const { data, error } = await dbQueryClickhouse<{ count: number }>(
+    // ClickHouse names an unaliased COUNT(*) `count()` and returns 64-bit
+    // integers as strings: alias it and convert, or the count reads as 0.
+    const { data, error } = await dbQueryClickhouse<{ count: number | string }>(
       query,
       builtFilter.argsAcc
     );
@@ -500,7 +502,7 @@ export class RequestManager extends BaseManager {
       return err(error);
     }
 
-    return ok(data?.[0].count ?? 0);
+    return ok(Number(data?.[0]?.count ?? 0));
   }
 
   async getRequestsClickhouse(
