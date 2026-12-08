@@ -1,6 +1,33 @@
 import { ENVIRONMENT } from "../../lib/clients/constant";
 import { err, ok, Result } from "../../packages/common/result";
 import { WalletState } from "../../types/wallet";
+import {
+  ExperientialBalance,
+  fetchExperientialBalance,
+  isExperientialBilling,
+  NANO_PER_USD,
+} from "../../lib/shared/db/experientialBilling";
+
+/**
+ * A moved organization's balance in jawn's WalletState shape (dollars).
+ * effectiveBalance is what the org can spend (Experiential's available
+ * balance, open holds subtracted); totalEscrow is the holds; totalCredits is
+ * the larger of the moved amount and the balance, so totalDebits is never
+ * negative. Helicone's disallow list has no Experiential counterpart.
+ */
+export function walletStateFromExperiential(
+  balance: Extract<ExperientialBalance, { moved: true }>,
+): WalletState {
+  const totalCredits = Math.max(balance.transferNano, balance.balanceNano);
+  return {
+    balance: balance.balanceNano / NANO_PER_USD,
+    effectiveBalance: balance.availableNano / NANO_PER_USD,
+    totalCredits: totalCredits / NANO_PER_USD,
+    totalDebits: (totalCredits - balance.balanceNano) / NANO_PER_USD,
+    totalEscrow: (balance.balanceNano - balance.availableNano) / NANO_PER_USD,
+    disallowList: [],
+  };
+}
 
 const WORKER_API_URL =
   process.env.HELICONE_WORKER_API ||
@@ -17,6 +44,24 @@ export class WalletManager {
   }
 
   public async getWalletState(): Promise<Result<WalletState, string>> {
+    if (isExperientialBilling()) {
+      // A moved wallet lives in Experiential's ledger; its Durable Object is
+      // sealed and stale. An unreachable Experiential is an error, never a
+      // silent read of the stale Durable Object.
+      const moved = await fetchExperientialBalance(this.orgId);
+      if (moved.error !== null) {
+        return err(moved.error);
+      }
+      if (moved.data.moved) {
+        return ok(walletStateFromExperiential(moved.data));
+      }
+    }
+    return this.getDurableObjectWalletState();
+  }
+
+  private async getDurableObjectWalletState(): Promise<
+    Result<WalletState, string>
+  > {
     try {
       // Use the admin endpoint that can query any org's wallet
       const controller = new AbortController();
