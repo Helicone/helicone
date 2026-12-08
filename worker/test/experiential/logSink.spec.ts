@@ -89,6 +89,34 @@ describe("postLogs", () => {
     expect(String(init.body)).not.toContain("sk-helicone");
   });
 
+  it("names the batch's org for the ingest's per-org fairness, only when it has one", async () => {
+    const fetcher = vi.fn(async () =>
+      Response.json({ accepted: 1, rejected: [] })
+    );
+    const env = {
+      EXPERIENTIAL_INGEST_URL: "https://api.example",
+      EXPERIENTIAL_INGEST_SECRET: SECRET,
+    };
+    const other = "33333333-3333-4333-8333-333333333333";
+    await postLogs(env, [log(), log()], fetcher as unknown as typeof fetch);
+    await postLogs(
+      env,
+      [log(), log({ helicone_org_id: other })],
+      fetcher as unknown as typeof fetch
+    );
+    const headers = fetcher.mock.calls.map(
+      (call) =>
+        ((call as unknown as [string, RequestInit])[1].headers ?? {}) as Record<
+          string,
+          string
+        >
+    );
+    expect(headers[0]["X-Helicone-Organization-Id"]).toBe(
+      "22222222-2222-4222-8222-222222222222"
+    );
+    expect(headers[1]["X-Helicone-Organization-Id"]).toBeUndefined();
+  });
+
   it("gzips a large batch", async () => {
     const fetcher = vi.fn(async () =>
       Response.json({ accepted: 1, rejected: [] })
