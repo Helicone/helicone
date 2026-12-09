@@ -118,7 +118,72 @@ export const FORBIDDEN_TABLE_FUNCTIONS = [
   "timeSeriesMetrics",
   "timeSeriesTags",
   "timeSeriesSelector",
+  "timeSeriesSamples",
+  // Index introspection reads every organization's granules (it ignores row
+  // policies); found by the independent review (verify-2).
+  "mergeTreeAnalyzeIndexes",
+  "mergeTreeAnalyzeIndexesUUID",
+  "mergeTreeTextIndex",
+  "primes",
+  "format",
+  "filesystem",
+  "prometheusQuery",
+  "prometheusQueryRange",
+  "SQLStandardValues",
+  "deltaLakeS3Cluster",
+  "deltaLakeAzureCluster",
+  "icebergLocalCluster",
+  "paimonS3",
+  "paimonAzure",
+  "paimonHDFS",
+  "paimonLocal",
+  "paimonS3Cluster",
+  "paimonAzureCluster",
+  "paimonHDFSCluster",
 ];
+
+/** Databases a query may never name: only the allowlisted tables, bare. */
+const FORBIDDEN_DATABASES = [
+  "system",
+  "explabs",
+  "helicone_compat",
+  "information_schema",
+  "default",
+];
+
+const qualifiedDatabasePattern = new RegExp(
+  `\\b(${FORBIDDEN_DATABASES.join("|")})\\s*\\.`,
+  "i"
+);
+
+/**
+ * The index just past the parenthesised group that starts at `start` (which
+ * must be "("), or -1 when it never closes.
+ */
+function closingParen(text: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * What follows one FROM / JOIN source: an optional alias (AS x, or a bare x
+ * that is not a clause keyword) and FINAL. A comma there is a second source
+ * (a comma join), which only the allowlist check of a JOIN would catch.
+ */
+function followsAnotherSource(rest: string): boolean {
+  const tail = rest.replace(
+    /^\s*(?:AS\s+)?(?!(?:WHERE|GROUP|ORDER|LIMIT|HAVING|UNION|EXCEPT|INTERSECT|INNER|LEFT|RIGHT|FULL|CROSS|ANY|ALL|ASOF|SEMI|ANTI|ARRAY|JOIN|ON|USING|PREWHERE|SAMPLE|FINAL|WINDOW|QUALIFY|FORMAT|OFFSET|FETCH)\b)[A-Za-z_][A-Za-z0-9_]*/i,
+    ""
+  );
+  return /^\s*(?:FINAL\s*)?,/i.test(tail);
+}
 
 const forbiddenTableFunctionPattern = new RegExp(
   `\\b(${FORBIDDEN_TABLE_FUNCTIONS.join("|")})\\s*\\(`,
@@ -277,8 +342,32 @@ export function validateSql(sql: string): Result<null, HqlError> {
     );
   }
 
+  // No database may be named anywhere (system.x, explabs.requests, ...): the
+  // allowlisted tables are referenced bare.
+  const qualified = stripped.match(qualifiedDatabasePattern);
+  if (qualified) {
+    return hqlError(
+      HqlErrorCode.INVALID_TABLE,
+      "Database-qualified table names are not allowed"
+    );
+  }
+
+  // `x IN some_table` reads that table: IN takes a list, a tuple or a
+  // subquery (whose FROM is checked below), never a bare table name.
+  const inTable = stripped.match(
+    /\bIN\s+(?!(?:tuple|array)\s*\()([A-Za-z_][A-Za-z0-9_]*)\b/i
+  );
+  if (inTable) {
+    return hqlError(
+      HqlErrorCode.INVALID_TABLE,
+      `IN ${inTable[1]} is not allowed: use a list or a subquery`
+    );
+  }
+
   // Every FROM / JOIN target must be either a parenthesised subquery or exactly
-  // one of the allowlisted tables (bare, unqualified, not a function call).
+  // one of the allowlisted tables (bare, unqualified, not a function call), and
+  // exactly one source per FROM: a comma join's second source would bypass the
+  // allowlist, so it must be written as a JOIN, which is checked.
   const tableRefPattern = /\b(?:FROM|JOIN)\b\s*/gi;
   let match;
   while ((match = tableRefPattern.exec(stripped)) !== null) {
@@ -290,6 +379,19 @@ export function validateSql(sql: string): Result<null, HqlError> {
         return hqlError(
           HqlErrorCode.INVALID_TABLE,
           "Only subqueries are allowed in parentheses after FROM/JOIN"
+        );
+      }
+      const end = closingParen(rest, 0);
+      if (end < 0) {
+        return hqlError(
+          HqlErrorCode.INVALID_TABLE,
+          "Unbalanced parentheses after FROM/JOIN"
+        );
+      }
+      if (followsAnotherSource(rest.slice(end))) {
+        return hqlError(
+          HqlErrorCode.INVALID_TABLE,
+          "Comma joins are not allowed: use JOIN"
         );
       }
       continue;
@@ -324,6 +426,12 @@ export function validateSql(sql: string): Result<null, HqlError> {
       return hqlError(
         HqlErrorCode.INVALID_TABLE,
         "Database-qualified table names are not allowed"
+      );
+    }
+    if (followsAnotherSource(rest.slice(ident[1].length))) {
+      return hqlError(
+        HqlErrorCode.INVALID_TABLE,
+        "Comma joins are not allowed: use JOIN"
       );
     }
   }

@@ -85,6 +85,24 @@ export function clickhouseOrgSettings(
   return { SQL_helicone_organization_id: orgId, quota_key: orgId };
 }
 
+/**
+ * The request header that names the organization again. The row policies on
+ * Experiential's side require it to equal SQL_helicone_organization_id: a
+ * query can set a setting (SETTINGS ...), never its request's headers, so a
+ * query naming another organization reads nothing.
+ */
+export const CLICKHOUSE_ORG_HEADER = "X-Helicone-Organization-Id";
+
+/** The headers that bind one query to its organization (see CLICKHOUSE_ORG_HEADER). */
+export function clickhouseOrgHeaders(
+  orgId: string | undefined = currentClickhouseOrg(),
+): Record<string, string> {
+  if (!orgId) {
+    throw new MissingClickhouseOrgError();
+  }
+  return { [CLICKHOUSE_ORG_HEADER]: orgId };
+}
+
 export type RequestAnnotation = {
   request_id: string;
   kind: "property" | "score";

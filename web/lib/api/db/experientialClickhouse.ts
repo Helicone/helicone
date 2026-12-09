@@ -76,3 +76,37 @@ export function clickhouseOrgSettings(
   }
   return { SQL_helicone_organization_id: orgId, quota_key: orgId };
 }
+
+/**
+ * The request header that names the organization again. Experiential's row
+ * policies require it to equal SQL_helicone_organization_id: a query can set a
+ * setting (SETTINGS ...), never its request's headers.
+ */
+export const CLICKHOUSE_ORG_HEADER = "X-Helicone-Organization-Id";
+
+/**
+ * Bind a client made for ONE query to its organization's header.
+ *
+ * web's @clickhouse/client (0.0.x) takes no per-query or configured headers,
+ * so the header goes on the connection's own header map; dbQueryClickhouse
+ * creates one client per query, so it never outlives the scope. Fails loudly
+ * if the client's shape ever changes, never sends a query without it.
+ */
+export function bindClickhouseOrgHeader<C>(
+  client: C,
+  orgId: string | undefined = currentClickhouseOrg(),
+): C {
+  if (!orgId) {
+    throw new MissingClickhouseOrgError();
+  }
+  const connection = (client as { connection?: { headers?: unknown } })
+    .connection;
+  const headers = connection?.headers;
+  if (headers === null || typeof headers !== "object") {
+    throw new Error(
+      "The ClickHouse client has no header map to bind the organization to",
+    );
+  }
+  (headers as Record<string, string>)[CLICKHOUSE_ORG_HEADER] = orgId;
+  return client;
+}

@@ -162,6 +162,25 @@ app.get("/healthcheck", (req, res) => {
   });
 });
 
+// Readiness, apart from liveness (/healthcheck): a stopping replica answers 503
+// here while it still serves, so a load balancer or Kubernetes takes it out of
+// rotation before it stops accepting connections (JAWN_SHUTDOWN_DRAIN_SECONDS).
+let draining = false;
+app.get("/readyz", (req, res) => {
+  if (draining) {
+    res.status(503).json({ status: "draining" });
+    return;
+  }
+  res.json({ status: "ready" });
+});
+// While draining, every answer asks its client to reconnect (to a ready replica).
+app.use((req, res, next) => {
+  if (draining) {
+    res.setHeader("Connection", "close");
+  }
+  next();
+});
+
 initSentry(app);
 initLogs(app);
 
@@ -302,8 +321,39 @@ server.headersTimeout = 66 * 1000;
 
 // This shuts down the server and all delayed operations with delay only locally, on AWS it will be killed by the OS with no delay
 // Please wait few minutes before terminating the original task on AWS
+/**
+ * Seconds a stopping replica keeps serving after it turned not-ready, so the
+ * endpoints that still route to it (Kubernetes removes a pod asynchronously)
+ * drain instead of meeting a refused connection. 0 (the default) stops at once,
+ * as before. On Experiential's cluster, set above the readiness probe's period
+ * times its failure threshold, and keep the pod's termination grace above it
+ * plus 30 s.
+ */
+function shutdownDrainSeconds(): number {
+  const value = Number(process.env.JAWN_SHUTDOWN_DRAIN_SECONDS ?? "0");
+  if (!Number.isFinite(value) || value < 0 || value > 300) {
+    throw new Error("JAWN_SHUTDOWN_DRAIN_SECONDS must be between 0 and 300");
+  }
+  return value;
+}
+
+const SHUTDOWN_DRAIN_SECONDS = shutdownDrainSeconds();
+
 async function gracefulShutdown(signal: string) {
-  console.log(`Received ${signal}. Starting graceful shutdown...`);
+  if (draining) {
+    return;
+  }
+  draining = true;
+  console.log(
+    `Received ${signal}. Not ready; serving for ${SHUTDOWN_DRAIN_SECONDS}s before shutting down...`
+  );
+  if (SHUTDOWN_DRAIN_SECONDS > 0) {
+    await new Promise((resolve) =>
+      setTimeout(resolve, SHUTDOWN_DRAIN_SECONDS * 1000)
+    );
+  }
+  // Idle keep-alive sockets would hold close() open: ask clients to reconnect.
+  server.closeIdleConnections?.();
 
   server.close(async () => {
     console.log("HTTP server closed.");
