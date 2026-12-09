@@ -140,6 +140,83 @@ describeSeeded("jawn on Experiential's compatibility layer", () => {
     }
   });
 
+  it("pages requests exactly as Helicone's own query, sibling attempts included (request list and GET /v1/request/{id})", async () => {
+    // Helicone's side runs Helicone's original top_requests query; ours runs
+    // the two-query form (select the top rows once, then read their rows).
+    const page = async (
+      org: string,
+      filter: any,
+      offset: number,
+      limit: number,
+      direction: "asc" | "desc",
+    ) => {
+      const run = (side: Side) =>
+        onSide(side, org, async ({ requests }) => {
+          // Each side runs its own branch of jawn's code: Helicone's query on
+          // Helicone's table, ours on the compatibility layer.
+          process.env.CLICKHOUSE_BACKEND = side;
+          try {
+            return await requests.getRequestsClickhouseNoSort(org, filter, offset, limit, direction);
+          } finally {
+            process.env.CLICKHOUSE_BACKEND = "experiential";
+          }
+        });
+      // One side at a time: the switch is process-wide.
+      const helicone = await run("helicone");
+      const experiential = await run("experiential");
+      return { helicone, experiential };
+    };
+    const shape = (rows: any[] | null) =>
+      (rows ?? []).map((r) => ({
+        id: r.request_id,
+        at: r.request_created_at,
+        status: r.response_status,
+        provider: r.provider,
+        model: r.request_model,
+        tokens: r.total_tokens,
+        cost: r.cost,
+        properties: r.properties,
+        scores: r.scores,
+      }));
+    // The seed's failovers are within its first hour; a day covers a late run.
+    const lastDay = {
+      request_response_rmt: {
+        request_created_at: { gte: new Date(Date.now() - 24 * 3600 * 1000) },
+      },
+    };
+    const finals = {
+      request_response_rmt: { status: { equals: 403 } },
+    };
+    for (const org of orgs()) {
+      for (const [filter, offset, limit, direction] of [
+        ["all", 0, 50, "desc"],
+        ["all", 7, 13, "asc"],
+        [lastDay, 0, 4, "desc"],
+        [finals, 0, 2, "desc"],
+        [finals, 0, 0, "desc"],
+      ] as const) {
+        const { helicone, experiential } = await page(org, filter, offset, limit, direction);
+        expect(experiential.error).toBeNull();
+        expect(helicone.error).toBeNull();
+        expect(shape(experiential.data)).toEqual(shape(helicone.data));
+      }
+      // Selecting only final attempts still returns each one's failed sibling.
+      const { experiential } = await page(org, finals, 0, 2, "desc");
+      const statuses = experiential.data!.map((r) => r.response_status).sort();
+      expect(statuses).toEqual([401, 401, 403, 403]);
+      // A lookup by id (RequestManager.uncachedGetRequestById's filter).
+      const id = experiential.data![0].request_id;
+      const byId = {
+        operator: "and",
+        left: lastDay,
+        right: { request_response_rmt: { request_id: { equals: id } } },
+      };
+      const lookup = await page(org, byId, 0, 1, "desc");
+      expect(shape(lookup.experiential.data)).toEqual(shape(lookup.helicone.data));
+      expect(lookup.experiential.data!.length).toBe(2);
+    }
+  });
+
   it("answers the dashboard totals (POST /v1/metrics/*)", async () => {
     for (const org of orgs()) {
       const { helicone, experiential } = await both(
