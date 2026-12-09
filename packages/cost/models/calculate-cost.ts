@@ -191,6 +191,10 @@ export function calculateModelCostBreakdown(params: {
   // Preprocess pricing tiers once upfront to fill missing fields from previous tiers
   const preprocessedPricing = preprocessPricingTiers(sortedPricing);
   const basePricing = preprocessedPricing[0];
+  const tierMultiplier = (pricing: ModelPricing): number =>
+    modelUsage.serviceTier
+      ? (pricing.serviceTierMultipliers?.[modelUsage.serviceTier] ?? 1.0)
+      : 1.0;
 
   const breakdown: CostBreakdown = {
     inputCost: 0,
@@ -205,35 +209,47 @@ export function calculateModelCostBreakdown(params: {
   };
 
   const inputPricing = getPricingTier(preprocessedPricing, getThresholdValue(modelUsage, "inputCost"));
-  breakdown.inputCost = modelUsage.input * inputPricing.input;
+  breakdown.inputCost =
+    modelUsage.input * inputPricing.input * tierMultiplier(inputPricing);
 
   if (modelUsage.cacheDetails) {
     if (modelUsage.cacheDetails.cachedInput > 0) {
       const cachedInputPricing = getPricingTier(preprocessedPricing, getThresholdValue(modelUsage, "cachedInputCost"));
       const cachedMultiplier = cachedInputPricing.cacheMultipliers?.cachedInput ?? 1.0;
       breakdown.cachedInputCost =
-        modelUsage.cacheDetails.cachedInput * cachedInputPricing.input * cachedMultiplier;
+        modelUsage.cacheDetails.cachedInput *
+        cachedInputPricing.input *
+        cachedMultiplier *
+        tierMultiplier(cachedInputPricing);
     }
 
     if (modelUsage.cacheDetails.write5m) {
       const write5mMultiplier = basePricing.cacheMultipliers?.write5m ?? 1.0;
       breakdown.cacheWrite5mCost =
-        modelUsage.cacheDetails.write5m * basePricing.input * write5mMultiplier;
+        modelUsage.cacheDetails.write5m *
+        basePricing.input *
+        write5mMultiplier *
+        tierMultiplier(basePricing);
     }
 
     if (modelUsage.cacheDetails.write1h) {
       const write1hMultiplier = basePricing.cacheMultipliers?.write1h ?? 1.0;
       breakdown.cacheWrite1hCost =
-        modelUsage.cacheDetails.write1h * basePricing.input * write1hMultiplier;
+        modelUsage.cacheDetails.write1h *
+        basePricing.input *
+        write1hMultiplier *
+        tierMultiplier(basePricing);
     }
   }
 
   const outputPricing = getPricingTier(preprocessedPricing, getThresholdValue(modelUsage, "outputCost"));
-  breakdown.outputCost = modelUsage.output * outputPricing.output;
+  breakdown.outputCost =
+    modelUsage.output * outputPricing.output * tierMultiplier(outputPricing);
 
   if (modelUsage.thinking) {
     const thinkingRate = basePricing.thinking ?? basePricing.output;
-    breakdown.thinkingCost = modelUsage.thinking * thinkingRate;
+    breakdown.thinkingCost =
+      modelUsage.thinking * thinkingRate * tierMultiplier(basePricing);
   }
 
   // Calculate per-modality costs
@@ -246,7 +262,8 @@ export function calculateModelCostBreakdown(params: {
       breakdown[modality] = calculateModalityCost(
         modalityUsage,
         modalityPricing,
-        basePricing
+        basePricing,
+        tierMultiplier(basePricing),
       );
     }
   }
@@ -297,7 +314,8 @@ function hasModalityTokens(usage: ModalityUsage): boolean {
 function calculateModalityCost(
   modalityUsage: ModalityUsage,
   modalityPricing: ModalityPricing | undefined,
-  basePricing: ModelPricing
+  basePricing: ModelPricing,
+  tierMultiplier: number,
 ): ModalityCostBreakdown {
   // Input rate fallback: modality.input -> text input
   const inputRate = modalityPricing?.input ?? basePricing.input;
@@ -312,8 +330,12 @@ function calculateModalityCost(
   const outputRate = modalityPricing?.output ?? basePricing.output;
 
   return {
-    inputCost: (modalityUsage.input ?? 0) * inputRate,
-    cachedInputCost: (modalityUsage.cachedInput ?? 0) * inputRate * cachedMultiplier,
-    outputCost: (modalityUsage.output ?? 0) * outputRate,
+    inputCost: (modalityUsage.input ?? 0) * inputRate * tierMultiplier,
+    cachedInputCost:
+      (modalityUsage.cachedInput ?? 0) *
+      inputRate *
+      cachedMultiplier *
+      tierMultiplier,
+    outputCost: (modalityUsage.output ?? 0) * outputRate * tierMultiplier,
   };
 }
