@@ -455,8 +455,14 @@ describe("an ingest outage loses nothing (verify 2, check 5)", () => {
       );
       expect(acked).toEqual([]);
       expect(retried).toHaveLength(3);
-      expect(delays).toEqual([30, 120, 900]);
+      expect(delays).toEqual([5, 20, 900]);
     }
+  });
+
+  it("retries fast for the first deliveries, then backs off", () => {
+    expect([1, 2, 3, 4, 12, 13, 14, 20].map(drainRetryDelay)).toEqual([
+      5, 10, 20, 30, 30, 60, 120, 900,
+    ]);
   });
 
   it("a hundred retries cover about a day before the dead-letter queue", () => {

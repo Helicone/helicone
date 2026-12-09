@@ -18,8 +18,9 @@
  *      counted (`experiential_log_dropped`). Anything else is parked;
  *   2. then the bounded local fallback: the Cloudflare Queue FALLBACK_QUEUE,
  *      whose consumer (index.ts queue()) re-posts in batches of at most 8 MiB.
- *      A message that does not land is retried after 30 s doubling to 15 min
- *      (about a day over max_retries = 100), then moved to the dead-letter
+ *      A message that does not land is retried after 5 s doubling to 30 s for
+ *      its first 12 deliveries, then doubling to 15 min (about a day over
+ *      max_retries = 100), then moved to the dead-letter
  *      queue (wrangler.toml, fallback-queue-<env>-dlq). Only a log refused on
  *      its own (413, 400) is dropped; a 401, 403 or 404 is retried like a 5xx. A refused batch is split until each log is
  *      posted alone, so one bad log never costs the others. A log over the queue's 128 KB message
@@ -52,15 +53,24 @@ export const DRAIN_POST_LIMIT = 8 * 1024 * 1024;
 // The live path's whole POST budget, well inside waitUntil's 30 s (the request's
 // own logging work runs in the same window before this starts).
 export const LIVE_DELIVERY_BUDGET_MS = 12_000;
-// The consumer's retry delay: 30 s doubling per delivery, capped at 15 minutes,
-// so max_retries = 100 keeps retrying for about a day before the dead-letter queue.
-export const DRAIN_RETRY_BASE_SECONDS = 30;
+// The consumer's retry delay: 5 s doubling to 30 s for the first deliveries,
+// so a log parked during an outage of a few minutes lands within ~30 s of its
+// end (preview pr-903800 rerun, 2026-12-09: with 30 s doubling, a 2 minute S3
+// block left rows up to 84 s late after recovery); from the 13th delivery on
+// it doubles to 15 minutes, so max_retries = 100 still covers about a day.
+export const DRAIN_RETRY_BASE_SECONDS = 5;
+export const DRAIN_RETRY_FAST_SECONDS = 30;
+export const DRAIN_RETRY_FAST_DELIVERIES = 12;
 export const DRAIN_RETRY_MAX_SECONDS = 15 * 60;
 
 /** The redelivery delay of a message that has been delivered ``attempts`` times. */
 export function drainRetryDelay(attempts: number): number {
-  const doublings = Math.max(0, Math.min(attempts - 1, 10));
-  return Math.min(DRAIN_RETRY_MAX_SECONDS, DRAIN_RETRY_BASE_SECONDS * 2 ** doublings);
+  if (attempts <= DRAIN_RETRY_FAST_DELIVERIES) {
+    const doublings = Math.max(0, attempts - 1);
+    return Math.min(DRAIN_RETRY_FAST_SECONDS, DRAIN_RETRY_BASE_SECONDS * 2 ** doublings);
+  }
+  const doublings = Math.min(attempts - DRAIN_RETRY_FAST_DELIVERIES, 10);
+  return Math.min(DRAIN_RETRY_MAX_SECONDS, DRAIN_RETRY_FAST_SECONDS * 2 ** doublings);
 }
 const KV_TTL_SECONDS = 3 * 24 * 3600;
 

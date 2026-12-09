@@ -150,7 +150,7 @@ describe("sendExperientialLog", () => {
     expect(rows).toHaveLength(0);
   }, 20_000);
 
-  it("backs off from 30 s to 15 minutes", () => {
-    expect([1, 2, 3, 30].map(outboxBackoffSeconds)).toEqual([30, 60, 120, 900]);
+  it("retries fast first, then backs off to 15 minutes", () => {
+    expect([1, 2, 3, 4, 12, 13, 30].map(outboxBackoffSeconds)).toEqual([5, 10, 20, 30, 30, 60, 900]);
   });
 });

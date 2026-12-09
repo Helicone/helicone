@@ -530,7 +530,8 @@ async function log(
     env.SUPABASE_SERVICE_ROLE_KEY
   );
   const db = new DBWrapper(env, auth);
-  const { data: orgData, error: orgError } = await db.getAuthParams();
+  // Logging a request already served: survives a Helicone database outage.
+  const { data: orgData, error: orgError } = await db.getAuthParamsForLogging();
   if (!orgData) {
     console.error(
       "Could not get org data for request w/ id: ",

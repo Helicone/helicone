@@ -206,10 +206,15 @@ export async function sendExperientialLog(
   }
 }
 
-/** The redelivery pause after ``attempts`` failed deliveries: 30 s doubling, capped. */
+/**
+ * The redelivery pause after ``attempts`` failed deliveries: 5 s doubling to
+ * 30 s for the first 12, then doubling to 15 minutes (the worker's schedule).
+ */
 export function outboxBackoffSeconds(attempts: number): number {
-  const doublings = Math.max(0, Math.min(attempts - 1, 10));
-  return Math.min(OUTBOX_MAX_BACKOFF_SECONDS, 30 * 2 ** doublings);
+  if (attempts <= 12) {
+    return Math.min(30, 5 * 2 ** Math.max(0, attempts - 1));
+  }
+  return Math.min(OUTBOX_MAX_BACKOFF_SECONDS, 30 * 2 ** Math.min(attempts - 12, 10));
 }
 
 type OutboxRow = { id: string; payload: HeliconeLog; attempts: number };

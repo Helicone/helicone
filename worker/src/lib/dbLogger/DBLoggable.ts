@@ -1025,7 +1025,8 @@ export class DBLoggable {
     cacheSettings?: CacheSettings
   ): Promise<Result<void, string>> {
     try {
-      const { data: authParams, error } = await db.dbWrapper.getAuthParams();
+      const { data: authParams, error } =
+        await db.dbWrapper.getAuthParamsForLogging();
       if (error || !authParams?.organizationId) {
         return err(`Auth failed! ${error}`);
       }
