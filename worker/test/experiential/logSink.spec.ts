@@ -8,6 +8,7 @@ import {
   deliverLog,
   drainFallbackBatch,
   logSinkMode,
+  drainRetryDelay,
   parkedKey,
   postLogs,
 } from "../../src/lib/experiential/ExperientialLogSink";
@@ -246,17 +247,23 @@ describe("drainFallbackBatch", () => {
   function batch(messages: FallbackMessage[]) {
     const acked: string[] = [];
     const retried: string[] = [];
+    const delays: number[] = [];
     const id = (body: FallbackMessage) =>
       body.kind === "experiential-log" ? body.log.request_id : body.request_id;
     return {
       acked,
       retried,
+      delays,
       batch: {
         queue: "fallback-queue-dev",
-        messages: messages.map((body) => ({
+        messages: messages.map((body, index) => ({
           body,
+          attempts: index + 1,
           ack: () => acked.push(id(body)),
-          retry: () => retried.push(id(body)),
+          retry: (options?: { delaySeconds?: number }) => {
+            retried.push(id(body));
+            delays.push(options?.delaySeconds ?? 0);
+          },
         })),
       } as unknown as MessageBatch<FallbackMessage>,
     };
@@ -355,6 +362,109 @@ describe("drainFallbackBatch", () => {
     await drainFallbackBatch(env, b, fetcher as unknown as typeof fetch);
     expect(sizes).toEqual([2, 2]);
     expect(acked).toHaveLength(4);
+  });
+});
+
+describe("an ingest outage loses nothing (verify 2, check 5)", () => {
+  const target = {
+    EXPERIENTIAL_INGEST_URL: "https://a",
+    EXPERIENTIAL_INGEST_SECRET: SECRET,
+  };
+
+  it("parks inside the budget when every POST hangs (the control plane is gone)", async () => {
+    const { sent, queue } = fakeQueue();
+    const hung = vi.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new Error("timed out")));
+        })
+    );
+    const started = Date.now();
+    const outcome = await deliverLog(
+      { ...target, FALLBACK_QUEUE: queue },
+      log(),
+      hung as unknown as typeof fetch,
+      noSleep,
+      1_500
+    );
+    expect(outcome).toBe("parked");
+    expect(Date.now() - started).toBeLessThan(2_500);
+    expect(sent).toHaveLength(1);
+  });
+
+  for (const status of [401, 403, 404, 502, 503, 504]) {
+    it(`parks the log on a ${status} instead of dropping it`, async () => {
+      const { sent, queue } = fakeQueue();
+      const outcome = await deliverLog(
+        { ...target, FALLBACK_QUEUE: queue },
+        log(),
+        (async () => new Response("", { status })) as unknown as typeof fetch,
+        noSleep
+      );
+      expect(outcome).toBe("parked");
+      expect(sent).toHaveLength(1);
+    });
+  }
+
+  it("parks on a refused connection", async () => {
+    const { sent, queue } = fakeQueue();
+    const outcome = await deliverLog(
+      { ...target, FALLBACK_QUEUE: queue },
+      log(),
+      (async () => {
+        throw new TypeError("connection refused");
+      }) as unknown as typeof fetch,
+      noSleep
+    );
+    expect(outcome).toBe("parked");
+    expect(sent).toHaveLength(1);
+  });
+
+  it("the consumer retries with backoff on any non-delivery, never acks it", async () => {
+    for (const status of [401, 404, 503]) {
+      const { acked, retried, delays, batch: b } = (() => {
+        const messages: FallbackMessage[] = ["m1", "m2", "m3"].map((id) => ({
+          kind: "experiential-log",
+          log: log({ request_id: id }),
+        }));
+        const acked: string[] = [];
+        const retried: string[] = [];
+        const delays: number[] = [];
+        return {
+          acked,
+          retried,
+          delays,
+          batch: {
+            queue: "fallback-queue-dev",
+            messages: messages.map((body, index) => ({
+              body,
+              attempts: [1, 3, 40][index],
+              ack: () => acked.push("x"),
+              retry: (options?: { delaySeconds?: number }) => {
+                retried.push("x");
+                delays.push(options?.delaySeconds ?? 0);
+              },
+            })),
+          } as unknown as MessageBatch<FallbackMessage>,
+        };
+      })();
+      await drainFallbackBatch(
+        target,
+        b,
+        (async () => new Response("", { status })) as unknown as typeof fetch
+      );
+      expect(acked).toEqual([]);
+      expect(retried).toHaveLength(3);
+      expect(delays).toEqual([30, 120, 900]);
+    }
+  });
+
+  it("a hundred retries cover about a day before the dead-letter queue", () => {
+    let total = 0;
+    for (let attempts = 1; attempts <= 100; attempts += 1) {
+      total += drainRetryDelay(attempts);
+    }
+    expect(total).toBeGreaterThan(20 * 3600);
   });
 });
 
