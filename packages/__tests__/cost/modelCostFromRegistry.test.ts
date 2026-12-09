@@ -436,4 +436,77 @@ describe("modelCostBreakdownFromRegistry", () => {
       }
     });
   });
+
+  describe("service tier pricing", () => {
+    const gpt51Cost = (modelUsage: ModelUsage) =>
+      modelCostBreakdownFromRegistry({
+        modelUsage,
+        providerModelId: "gpt-5.1",
+        provider: "openai" as ModelProviderName,
+      });
+
+    it("should charge GPT-5.1 priority requests at the priority rate", () => {
+      const standard = gpt51Cost({ input: 857, output: 900 });
+      const priority = gpt51Cost({
+        input: 857,
+        output: 900,
+        serviceTier: "priority",
+      });
+
+      expect(standard?.totalCost).toBeCloseTo(0.01007125, 10);
+      // $2.50 per 1M input, $20 per 1M output
+      expect(priority?.inputCost).toBeCloseTo(857 * 0.0000025, 12);
+      expect(priority?.outputCost).toBeCloseTo(900 * 0.00002, 12);
+      expect(priority?.totalCost).toBeCloseTo(0.0201425, 10);
+    });
+
+    it("should apply the priority multiplier to cached input and reasoning tokens", () => {
+      const breakdown = gpt51Cost({
+        input: 1000,
+        output: 100,
+        cacheDetails: { cachedInput: 2000 },
+        thinking: 400,
+        serviceTier: "priority",
+      });
+
+      // $0.25 per 1M cached input, reasoning billed as $20 per 1M output
+      expect(breakdown?.cachedInputCost).toBeCloseTo(2000 * 0.00000025, 12);
+      expect(breakdown?.thinkingCost).toBeCloseTo(400 * 0.00002, 12);
+    });
+
+    it("should not apply the priority multiplier to web search calls", () => {
+      const breakdown = gpt51Cost({
+        input: 0,
+        output: 0,
+        web_search: 2,
+        serviceTier: "priority",
+      });
+
+      expect(breakdown?.webSearchCost).toBe(0.02);
+      expect(breakdown?.totalCost).toBe(0.02);
+    });
+
+    it("should keep the standard rate for tiers without a multiplier", () => {
+      const standard = gpt51Cost({ input: 857, output: 900 });
+      const flex = gpt51Cost({ input: 857, output: 900, serviceTier: "flex" });
+
+      expect(flex?.totalCost).toBe(standard?.totalCost);
+    });
+
+    it("should keep the standard rate for models without priority pricing", () => {
+      const usage: ModelUsage = { input: 1000, output: 1000 };
+      const standard = modelCostBreakdownFromRegistry({
+        modelUsage: usage,
+        providerModelId: "gpt-5-nano",
+        provider: "openai" as ModelProviderName,
+      });
+      const priority = modelCostBreakdownFromRegistry({
+        modelUsage: { ...usage, serviceTier: "priority" },
+        providerModelId: "gpt-5-nano",
+        provider: "openai" as ModelProviderName,
+      });
+
+      expect(priority?.totalCost).toBe(standard?.totalCost);
+    });
+  });
 });
