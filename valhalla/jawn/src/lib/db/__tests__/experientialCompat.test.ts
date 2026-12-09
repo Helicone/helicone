@@ -44,6 +44,7 @@ async function onSide<T>(
     users: typeof import("../../../managers/UserManager");
     hql: typeof import("../../../managers/HeliconeSqlManager");
     requestManager: typeof import("../../../managers/request/RequestManager");
+    db: typeof import("../ClickhouseWrapper");
   }) => Promise<T>,
 ): Promise<T> {
   const s = seed!;
@@ -85,6 +86,7 @@ async function onSide<T>(
       users: require("../../../managers/UserManager"),
       hql: require("../../../managers/HeliconeSqlManager"),
       requestManager: require("../../../managers/request/RequestManager"),
+      db: require("../ClickhouseWrapper"),
     };
     result = scope.runWithClickhouseOrg(orgId, () => fn(modules));
   });
@@ -342,6 +344,43 @@ describeSeeded("jawn on Experiential's compatibility layer", () => {
       expect(experiential).toEqual(helicone);
       expect(experiential.data).toBeGreaterThan(0);
     }
+  });
+
+  it("writes jawn's annotations and tags into its own organization only (0097)", async () => {
+    // Experiential's constraints check the organization in the setting AND the
+    // request header; jawn writes synchronously so the header reaches them.
+    const org = orgs()[0];
+    const requestId = "00000000-0000-4000-8000-00000000c0de";
+    const tag = `t-${Date.now()}`;
+    const written = await onSide("experiential", org, async ({ db }) => {
+      const annotation = await db.clickhouseDb.insertRequestAnnotations([
+        { request_id: requestId, kind: "property", key: "compat-check", value: tag },
+      ]);
+      const tagged = await db.clickhouseDb.dbInsertClickhouse("tags", [
+        { organization_id: org, entity_type: "session", entity_id: tag, tag: "kept" } as any,
+      ]);
+      const back = await db.clickhouseDb.dbQuery<{ n: string }>(
+        `SELECT count() AS n FROM request_annotations WHERE value = '${tag}'`,
+        [],
+      );
+      const tags = await db.clickhouseDb.dbQuery<{ n: string }>(
+        `SELECT count() AS n FROM tags WHERE entity_id = '${tag}'`,
+        [],
+      );
+      return { annotation, tagged, back, tags };
+    });
+    expect(written.annotation.error).toBeNull();
+    expect(written.tagged.error).toBeNull();
+    expect(Number(written.back.data![0].n)).toBe(1);
+    expect(Number(written.tags.data![0].n)).toBe(1);
+    // The other organization sees none of it.
+    const other = await onSide("experiential", orgs()[1], async ({ db }) =>
+      db.clickhouseDb.dbQuery<{ n: string }>(
+        `SELECT count() AS n FROM tags WHERE entity_id = '${tag}'`,
+        [],
+      ),
+    );
+    expect(Number(other.data![0].n)).toBe(0);
   });
 
   it("never answers one organization with another's rows", async () => {
