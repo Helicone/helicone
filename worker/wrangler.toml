@@ -217,7 +217,9 @@ queues.producers = [
 # A message that fails 100 deliveries (about 50 minutes at 30 s) moves to the
 # dead-letter queue, never dropped: create it before the deploy
 # (`wrangler queues create fallback-queue-prod-dlq`), and redrive it by pointing a
-# consumer at it once the ingest is back.
+# consumer at it once the ingest is back. Retries back off to 15 minutes (about a
+# day over 100 retries), so give both queues the longest retention:
+# `wrangler queues update <queue> --message-retention-period-secs 1209600` (14 days).
 queues.consumers = [
 	{ queue = "fallback-queue-prod", max_batch_size = 50, max_batch_timeout = 5, max_retries = 100, dead_letter_queue = "fallback-queue-prod-dlq" },
 ]

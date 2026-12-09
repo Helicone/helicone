@@ -26,6 +26,10 @@ import { initLogs } from "./utils/injectLogs";
 import { initSentry } from "./utils/injectSentry";
 import { startConsumers, startSQSConsumers } from "./workers/consumerInterface";
 import { isExperientialClickhouse } from "./lib/db/experientialClickhouse";
+import {
+  experientialLogsEnabled,
+  startExperientialOutboxDrain,
+} from "./lib/experiential/experientialLogs";
 import { IS_ON_PREM } from "./constants/IS_ON_PREM";
 import { toExpressRequest } from "./utils/expressHelpers";
 import { webSocketControlPlaneServer } from "./controlPlane/controlPlane";
@@ -266,6 +270,10 @@ const port = parseInt(process.env.PORT ?? "8585");
 const server = app.listen(port, "0.0.0.0", () => {
   console.log(`Server is running on http://localhost:${port}`);
 });
+if (experientialLogsEnabled()) {
+  // Logs the ingest could not take are parked in Postgres and retried here.
+  startExperientialOutboxDrain();
+}
 
 server.on("upgrade", async (req, socket, head) => {
   const { data: requestWrapper, error: requestWrapperErr } =
