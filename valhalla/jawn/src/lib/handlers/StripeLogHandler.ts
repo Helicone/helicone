@@ -13,6 +13,40 @@ import { HandlerContext } from "./HandlerContext";
 import { cacheResultCustom } from "../../utils/cacheResult";
 
 const DEFAULT_CACHE_REFERENCE_ID = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * The one cutover instant T shared with Experiential's meter sync
+ * (STRIPE_METER_CUTOVER_AT here, HELICONE_STRIPE_METER_CUTOVER_AT there, the
+ * same ISO 8601 instant). jawn meters requests CREATED before T and never
+ * after; Experiential meters live requests created at or after T. The rule is
+ * the request's creation time, never when a process or a flag flips, so a
+ * request still queued across the switch is metered by exactly one side, and
+ * one both sides see is billed once through the identical event id. Unset:
+ * jawn meters everything, as before the move.
+ */
+export function meterCutoverAt(
+  env: NodeJS.ProcessEnv = process.env
+): Date | null {
+  const value = env.STRIPE_METER_CUTOVER_AT?.trim();
+  if (!value) {
+    return null;
+  }
+  if (!/(Z|[+-]\d{2}:\d{2})$/.test(value)) {
+    throw new Error("STRIPE_METER_CUTOVER_AT must carry a time zone");
+  }
+  const at = new Date(value);
+  if (Number.isNaN(at.getTime())) {
+    throw new Error(`STRIPE_METER_CUTOVER_AT is not a time: ${value}`);
+  }
+  return at;
+}
+
+export function jawnMetersRequest(
+  requestCreatedAt: Date,
+  cutoverAt: Date | null
+): boolean {
+  return cutoverAt === null || requestCreatedAt.getTime() < cutoverAt.getTime();
+}
 type StripeMeterEvent = Stripe.V2.Billing.MeterEventStreamCreateParams.Event;
 
 const cache = new KVCache(60 * 1000); // 1 hour
@@ -50,6 +84,16 @@ export class StripeLogHandler extends AbstractLogHandler {
     });
     const organizationId = context.authParams?.organizationId;
     if (!organizationId) {
+      return await super.handle(context);
+    }
+
+    // Created at or after the shared cutover: Experiential meters it.
+    if (
+      !jawnMetersRequest(
+        context.message.log.request.requestCreatedAt,
+        meterCutoverAt()
+      )
+    ) {
       return await super.handle(context);
     }
 
