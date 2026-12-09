@@ -1,4 +1,3 @@
-import { WalletKVSync } from "../../lib/ai-gateway/WalletKVSync";
 import crypto, { timingSafeEqual } from "crypto";
 import { OpenAPIRouterType } from "@cloudflare/itty-router-openapi";
 import { Route } from "itty-router";
@@ -301,11 +300,12 @@ export function getWalletRouter(
     }
   );
 
-  // The move to Experiential, step 1: stop new escrows (idempotent). The KV
-  // mirror is zeroed so the optimistic fast path waits for the (refused) escrow
-  // instead of serving on a cached balance.
+  // The handoff to Experiential, with no interruption: from now on the wallet
+  // keeps serving and forwards every money movement (the balance first) to
+  // Experiential's credit ledger. Idempotent. A wallet below zero (a credit
+  // line) hands off only with carryDebt, an owner decision per org.
   router.post(
-    "/admin/wallet/:orgId/migration/freeze",
+    "/admin/wallet/:orgId/migration/handoff",
     async (
       { params: { orgId } },
       requestWrapper: RequestWrapper,
@@ -314,49 +314,26 @@ export function getWalletRouter(
     ) => {
       const authError = validateAdminAuth(requestWrapper, env);
       if (authError) return authError;
+      const data = await requestWrapper.unsafeGetJson<{ carryDebt?: boolean }>();
+      const carryDebt = data?.carryDebt === true;
       const walletStub = env.WALLET.get(env.WALLET.idFromName(orgId));
       try {
-        const migration = await walletStub.freezeForMigration();
-        await new WalletKVSync(env.WALLET_KV, orgId).storeWalletState(0);
-        console.log(`Wallet frozen for migration: orgId=${orgId}`);
+        const state = await walletStub.getWalletState(orgId);
+        if (state.migration.handoffAt === null && state.balance < 0 && !carryDebt) {
+          return InternalResponse.newError(
+            "This wallet is below zero: hand it off with carryDebt only after an owner decision",
+            409
+          );
+        }
+        const migration = await walletStub.handoffToExperiential(orgId, carryDebt);
+        console.log(`Wallet handed off to Experiential: orgId=${orgId}`);
         return InternalResponse.successJSON(migration);
       } catch (e) {
         return InternalResponse.newError(
-          e instanceof Error ? e.message : "Failed to freeze wallet",
+          e instanceof Error ? e.message : "Failed to hand off wallet",
           500
         );
       }
-    }
-  );
-
-  // Step 2: drop escrows older than maxEscrowAgeMs and seal the balance.
-  router.post(
-    "/admin/wallet/:orgId/migration/seal",
-    async (
-      { params: { orgId } },
-      requestWrapper: RequestWrapper,
-      env: Env,
-      _ctx: ExecutionContext
-    ) => {
-      const authError = validateAdminAuth(requestWrapper, env);
-      if (authError) return authError;
-      const data = await requestWrapper.unsafeGetJson<{
-        maxEscrowAgeMs: number;
-      }>();
-      const maxAge = data?.maxEscrowAgeMs;
-      if (typeof maxAge !== "number" || !(maxAge >= 35 * 60 * 1000)) {
-        return InternalResponse.newError(
-          "maxEscrowAgeMs must be at least 35 minutes (the longest request)",
-          400
-        );
-      }
-      const walletStub = env.WALLET.get(env.WALLET.idFromName(orgId));
-      const result = await walletStub.sealForMigration(maxAge);
-      if (result.error !== null) {
-        return InternalResponse.newError(result.error, 409);
-      }
-      console.log(`Wallet sealed for migration: orgId=${orgId}`);
-      return InternalResponse.successJSON(result.data);
     }
   );
 

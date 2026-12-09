@@ -7,7 +7,7 @@ import { clickhouseDb } from "../../lib/db/ClickhouseWrapper";
 import {
   getTotalCacheTokenAdjustment,
   PTB_BILLING_FILTER,
-  PTB_SPEND_SQL,
+  ptbSpendSql,
 } from "../../utils/cacheTokenAdjustments";
 
 // Timeout constants for wallet API calls
@@ -195,7 +195,7 @@ export class AdminWalletManager extends BaseManager {
     }>(
       `
         SELECT organization_id, spend as total_cost
-        FROM (${PTB_SPEND_SQL} GROUP BY organization_id)
+        FROM (${ptbSpendSql()} GROUP BY organization_id)
       `,
       []
     );

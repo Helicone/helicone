@@ -2,6 +2,10 @@ import { DurableObject } from "cloudflare:workers";
 import { err, ok, Result } from "../util/results";
 import Stripe from "stripe";
 import { AutoTopoffManager } from "../managers/AutoTopoffManager";
+import {
+  forwardToExperiential,
+  forwarderEnv,
+} from "../experiential/walletForwarder";
 
 export const MS_BETWEEN_ALARMS = 5 * 1000 * 60; // 5 minutes
 
@@ -13,6 +17,11 @@ export const SCALE_FACTOR = 10_000_000_000;
 // minimum wallet balance to start an escrow: 1 cent, scaled
 const MINIMUM_RESERVE = 1 * SCALE_FACTOR;
 
+// After the handoff, queued movements leave every few seconds, 100 at a time.
+const FORWARD_INTERVAL_MS = 5 * 1000;
+const FORWARD_BATCH = 100;
+// Experiential reports nano-USD; the wallet counts scaled cents (10^10 per cent).
+const NANO_TO_UNITS = 1000;
 export const SYNC_STALENESS_THRESHOLD = 60_000; // 1min
 export const ALERT_THRESHOLD = 10; // $0.10, 10cents
 export const ALERT_ID = "total_spend_delta_alert";
@@ -47,24 +56,36 @@ export interface WalletState {
   disputeStatus: DisputeStatus;
   // active disputes
   activeDisputes: Dispute[];
-  // the move to Experiential (null fields until each step happens)
+  // the handoff to Experiential (null until it happens)
   migration: WalletMigrationState;
 }
 
-// The move of this wallet's balance to Experiential's credit ledger.
-// frozenAt: no new escrow is admitted from then on (requests get a retryable
-// error); escrows already open still settle. sealedAt: stale escrows were
-// cleared and the balance at this instant is the one that moves. Every money
-// movement after the seal is also kept in late_movements, so the balance at
-// the seal is (credits - lateCredits) - (debits - lateDebits) and the late
-// amounts are booked on Experiential's side afterwards. All units are scaled
-// cents (SCALE_FACTOR).
+// The handoff of this wallet to Experiential's credit ledger, with no
+// interruption: nothing is frozen and no request is refused. At handoffAt the
+// wallet records its balance (credits minus debits; open escrows are not spent
+// yet) and queues it as the opening. From then on every money movement is ALSO
+// queued (forward_queue) and forwarded to Experiential in order, exactly once,
+// by the alarm: Experiential's ledger is the authority, this wallet a mirror
+// that keeps serving and caps its admissions by the balance Experiential last
+// reported (remoteAvailableUnits). All *Units fields are scaled cents
+// (SCALE_FACTOR); balance and the other WalletState fields are cents.
 export interface WalletMigrationState {
-  frozenAt: number | null;
-  sealedAt: number | null;
-  lateDebitUnits: number;
-  lateCreditUnits: number;
+  handoffAt: number | null;
+  handoffBalanceUnits: number | null;
+  pendingMovements: number;
+  pendingDebitUnits: number;
+  forwardedMovements: number;
+  remoteAvailableUnits: number | null;
+  lastForwardError: string | null;
 }
+
+export type MovementKind =
+  | "opening"
+  | "debit"
+  | "purchase"
+  | "refund"
+  | "dispute"
+  | "dispute_won";
 
 export interface PurchasedCredits {
   id: string;
@@ -173,19 +194,27 @@ export class Wallet extends DurableObject<Env> {
         state TEXT NOT NULL DEFAULT '${ALERT_STATE_OFF}',
         created_at INTEGER NOT NULL
       );
-      -- The move to Experiential: one row, id 'migration'.
+      -- The handoff to Experiential: one row, id 'migration'.
       CREATE TABLE IF NOT EXISTS migration_state (
         id TEXT PRIMARY KEY,
-        frozen_at INTEGER,
-        sealed_at INTEGER
+        handoff_at INTEGER NOT NULL,
+        balance_units INTEGER NOT NULL,
+        carry_debt INTEGER NOT NULL DEFAULT 0,
+        remote_available_units INTEGER,
+        last_forward_error TEXT
       );
-      -- Money that moved after the seal (kind 'debit' or 'credit', signed units).
-      CREATE TABLE IF NOT EXISTS late_movements (
-        id TEXT PRIMARY KEY,
-        created_at INTEGER NOT NULL,
+      -- Money movements after the handoff, forwarded in seq order. Debits are
+      -- coalesced into the one open row (open = 1) until the alarm closes it,
+      -- so a resent movement always carries the same amount.
+      CREATE TABLE IF NOT EXISTS forward_queue (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        movement_id TEXT NOT NULL UNIQUE,
         kind TEXT NOT NULL,
         units INTEGER NOT NULL,
-        reference TEXT NOT NULL
+        reference TEXT NOT NULL,
+        occurred_at INTEGER NOT NULL,
+        open INTEGER NOT NULL DEFAULT 0,
+        forwarded INTEGER NOT NULL DEFAULT 0
       );
       -- Tracks disputes 
       CREATE TABLE IF NOT EXISTS disputes (
@@ -201,96 +230,205 @@ export class Wallet extends DurableObject<Env> {
     `);
   }
 
-  private migrationRow(): { frozen_at: number | null; sealed_at: number | null } {
-    const row = this.ctx.storage.sql
-      .exec<{ frozen_at: number | null; sealed_at: number | null }>(
-        "SELECT frozen_at, sealed_at FROM migration_state WHERE id = 'migration'"
-      )
-      .toArray()[0];
-    return row ?? { frozen_at: null, sealed_at: null };
+  private migrationRow(): {
+    handoff_at: number;
+    balance_units: number;
+    carry_debt: number;
+    remote_available_units: number | null;
+    last_forward_error: string | null;
+  } | null {
+    return (
+      this.ctx.storage.sql
+        .exec<{
+          handoff_at: number;
+          balance_units: number;
+          carry_debt: number;
+          remote_available_units: number | null;
+          last_forward_error: string | null;
+        }>(
+          "SELECT handoff_at, balance_units, carry_debt, remote_available_units, last_forward_error FROM migration_state WHERE id = 'migration'"
+        )
+        .toArray()[0] ?? null
+    );
   }
 
-  isFrozenForMigration(): boolean {
-    return this.migrationRow().frozen_at !== null;
+  isHandedOff(): boolean {
+    return this.migrationRow() !== null;
   }
 
-  // Called inside the money transaction of every movement.
-  private recordLateMovement(
-    kind: "debit" | "credit",
+  // Queue one movement after the handoff, inside the caller's transaction.
+  private queueMovement(
+    kind: MovementKind,
     units: number,
     reference: string
   ): void {
-    if (this.migrationRow().sealed_at === null || units === 0) {
+    if (!this.isHandedOff() || !(units > 0)) {
       return;
     }
+    const now = Date.now();
+    if (kind === "debit") {
+      const open = this.ctx.storage.sql
+        .exec<{ seq: number }>(
+          "SELECT seq FROM forward_queue WHERE open = 1 AND kind = 'debit' LIMIT 1"
+        )
+        .toArray()[0];
+      if (open) {
+        this.ctx.storage.sql.exec(
+          "UPDATE forward_queue SET units = units + ? WHERE seq = ?",
+          units,
+          open.seq
+        );
+        this.scheduleForward();
+        return;
+      }
+    }
+    this.scheduleForward();
     this.ctx.storage.sql.exec(
-      "INSERT INTO late_movements (id, created_at, kind, units, reference) VALUES (?, ?, ?, ?, ?)",
-      crypto.randomUUID(),
-      Date.now(),
+      "INSERT INTO forward_queue (movement_id, kind, units, reference, occurred_at, open) VALUES (?, ?, ?, ?, ?, ?)",
+      `${kind}-${crypto.randomUUID()}`,
       kind,
       units,
-      reference
+      reference,
+      now,
+      kind === "debit" ? 1 : 0
+    );
+  }
+
+  // Bring the alarm forward to the forwarding interval (never push it back).
+  private scheduleForward(): void {
+    const due = Date.now() + FORWARD_INTERVAL_MS;
+    void this.ctx.storage.getAlarm().then((at) => {
+      if (at === null || at > due) {
+        return this.ctx.storage.setAlarm(due);
+      }
+    });
+  }
+
+  private pendingDebitUnits(): number {
+    return this.ctx.storage.sql
+      .exec<{ total: number }>(
+        "SELECT COALESCE(SUM(units), 0) as total FROM forward_queue WHERE forwarded = 0 AND kind = 'debit'"
+      )
+      .one().total;
+  }
+
+  // What this wallet may still admit, in units: its own available balance,
+  // capped after the handoff by Experiential's last reported balance minus
+  // the debits not forwarded yet (Experiential's ledger is the authority).
+  private capByExperiential(localAvailableUnits: number): number {
+    const row = this.migrationRow();
+    if (row === null || row.remote_available_units === null || row.carry_debt === 1) {
+      return localAvailableUnits;
+    }
+    return Math.min(
+      localAvailableUnits,
+      row.remote_available_units - this.pendingDebitUnits()
     );
   }
 
   getMigrationState(): WalletMigrationState {
     const row = this.migrationRow();
-    const late = this.ctx.storage.sql
-      .exec<{ kind: string; total: number }>(
-        "SELECT kind, COALESCE(SUM(units), 0) as total FROM late_movements GROUP BY kind"
+    const counts = this.ctx.storage.sql
+      .exec<{ pending: number; forwarded: number }>(
+        "SELECT COALESCE(SUM(forwarded = 0), 0) as pending, COALESCE(SUM(forwarded = 1), 0) as forwarded FROM forward_queue"
       )
-      .toArray();
+      .one();
     return {
-      frozenAt: row.frozen_at,
-      sealedAt: row.sealed_at,
-      lateDebitUnits: late.find((l) => l.kind === "debit")?.total ?? 0,
-      lateCreditUnits: late.find((l) => l.kind === "credit")?.total ?? 0,
+      handoffAt: row?.handoff_at ?? null,
+      handoffBalanceUnits: row?.balance_units ?? null,
+      pendingMovements: counts.pending,
+      pendingDebitUnits: this.pendingDebitUnits(),
+      forwardedMovements: counts.forwarded,
+      remoteAvailableUnits: row?.remote_available_units ?? null,
+      lastForwardError: row?.last_forward_error ?? null,
     };
   }
 
-  // Step 1 of the move: stop admitting new escrows. Idempotent.
-  freezeForMigration(): WalletMigrationState {
-    this.ctx.storage.sql.exec(
-      "INSERT INTO migration_state (id, frozen_at, sealed_at) VALUES ('migration', ?, NULL) ON CONFLICT(id) DO NOTHING",
-      Date.now()
-    );
+  // The handoff, one transaction: the balance now becomes the opening, and
+  // every later movement is forwarded. Idempotent. Nothing is refused.
+  handoffToExperiential(orgId: string, carryDebt: boolean): WalletMigrationState {
+    void this.ctx.storage.put("org_id", orgId);
+    this.scheduleForward();
+    this.ctx.storage.transactionSync(() => {
+      if (this.isHandedOff()) {
+        return;
+      }
+      const credits = this.ctx.storage.sql
+        .exec<{ total: number }>(
+          "SELECT COALESCE(SUM(credits), 0) as total FROM credit_purchases"
+        )
+        .one().total;
+      const debits = this.ctx.storage.sql
+        .exec<{ total: number }>(
+          "SELECT COALESCE(SUM(debits), 0) as total FROM aggregated_debits WHERE org_id = ?",
+          orgId
+        )
+        .one().total;
+      const now = Date.now();
+      this.ctx.storage.sql.exec(
+        "INSERT INTO migration_state (id, handoff_at, balance_units, carry_debt) VALUES ('migration', ?, ?, ?)",
+        now,
+        credits - debits,
+        carryDebt ? 1 : 0
+      );
+      this.ctx.storage.sql.exec(
+        "INSERT INTO forward_queue (movement_id, kind, units, reference, occurred_at, open) VALUES ('opening', 'opening', ?, 'handoff', ?, 0)",
+        credits - debits,
+        now
+      );
+    });
     return this.getMigrationState();
   }
 
-  // Step 2: once in-flight requests had time to finish, drop escrows older than
-  // maxEscrowAgeMs (Helicone's own stale sweep drops them after an hour, without
-  // a debit) and seal. Refused while a younger escrow is still open.
-  sealForMigration(
-    maxEscrowAgeMs: number
-  ): Result<WalletMigrationState, string> {
+  // The movements to send next, in order (the open debit row is closed first
+  // so its amount is fixed before it ever leaves).
+  nextForwardBatch(limit: number): Array<{
+    movement_id: string;
+    kind: MovementKind;
+    units: number;
+    occurred_at: number;
+  }> {
     return this.ctx.storage.transactionSync(() => {
-      const row = this.migrationRow();
-      if (row.frozen_at === null) {
-        return err("Freeze the wallet before sealing it");
-      }
-      if (row.sealed_at !== null) {
-        return ok(this.getMigrationState());
-      }
-      const cutoff = Date.now() - maxEscrowAgeMs;
-      if (cutoff < row.frozen_at) {
-        return err("Escrows must be older than the freeze to be dropped");
-      }
       this.ctx.storage.sql.exec(
-        "DELETE FROM escrows WHERE created_at < ?",
-        cutoff
+        "UPDATE forward_queue SET open = 0 WHERE open = 1"
       );
-      const open = this.ctx.storage.sql
-        .exec<{ count: number }>("SELECT COUNT(*) as count FROM escrows")
-        .one().count;
-      if (open > 0) {
-        return err(`${open} escrow(s) are still open`);
-      }
-      this.ctx.storage.sql.exec(
-        "UPDATE migration_state SET sealed_at = ? WHERE id = 'migration'",
-        Date.now()
-      );
-      return ok(this.getMigrationState());
+      return this.ctx.storage.sql
+        .exec<{
+          movement_id: string;
+          kind: MovementKind;
+          units: number;
+          occurred_at: number;
+        }>(
+          "SELECT movement_id, kind, units, occurred_at FROM forward_queue WHERE forwarded = 0 ORDER BY seq LIMIT ?",
+          limit
+        )
+        .toArray();
     });
+  }
+
+  // Experiential's answer: what it booked, and its balance after.
+  recordForwardResult(
+    appliedIds: string[],
+    remoteAvailableUnits: number | null,
+    error: string | null
+  ): void {
+    this.ctx.storage.transactionSync(() => {
+      for (const id of appliedIds) {
+        this.ctx.storage.sql.exec(
+          "UPDATE forward_queue SET forwarded = 1 WHERE movement_id = ?",
+          id
+        );
+      }
+      this.ctx.storage.sql.exec(
+        "UPDATE migration_state SET remote_available_units = COALESCE(?, remote_available_units), last_forward_error = ? WHERE id = 'migration'",
+        remoteAvailableUnits,
+        error
+      );
+    });
+  }
+
+  carriesDebt(): boolean {
+    return (this.migrationRow()?.carry_debt ?? 0) === 1;
   }
 
   addToDisallowList(
@@ -342,7 +480,7 @@ export class Wallet extends DurableObject<Env> {
   addCredits(amount: number, eventId: string): void {
     const scaledAmount = amount * SCALE_FACTOR;
     this.ctx.storage.transactionSync(() => {
-      this.recordLateMovement("credit", scaledAmount, eventId);
+      this.queueMovement("purchase", scaledAmount, eventId);
       this.ctx.storage.sql.exec(
         "INSERT INTO credit_purchases (id, created_at, credits, reference_id) VALUES (?, ?, ?, ?)",
         crypto.randomUUID(),
@@ -426,7 +564,7 @@ export class Wallet extends DurableObject<Env> {
         );
       }
 
-      this.recordLateMovement("credit", -scaledAmount, eventId);
+      this.queueMovement("refund", scaledAmount, eventId);
       // Process the refund by adding a negative credit purchase
       this.ctx.storage.sql.exec(
         "INSERT INTO credit_purchases (id, created_at, credits, reference_id) VALUES (?, ?, ?, ?)",
@@ -567,7 +705,7 @@ export class Wallet extends DurableObject<Env> {
       return {
         migration: this.getMigrationState(),
         balance: balance / SCALE_FACTOR,
-        effectiveBalance: (balance - escrowSum) / SCALE_FACTOR,
+        effectiveBalance: this.capByExperiential(balance - escrowSum) / SCALE_FACTOR,
         totalEscrow: escrowSum / SCALE_FACTOR,
         totalDebits: debits / SCALE_FACTOR,
         totalCredits: totalCreditsPurchased / SCALE_FACTOR,
@@ -606,13 +744,6 @@ export class Wallet extends DurableObject<Env> {
             "Wallet is suspended due to payment disputes. Please contact support.",
         } as { statusCode: number; message: string });
       }
-      if (this.isFrozenForMigration()) {
-        return err({
-          statusCode: 503,
-          message:
-            "Your credit balance is moving to Experiential. Retry in a few minutes.",
-        } as { statusCode: number; message: string });
-      }
       const totalCreditsPurchased = this.ctx.storage.sql
         .exec<{
           total: number;
@@ -637,6 +768,12 @@ export class Wallet extends DurableObject<Env> {
 
       if (creditLine.enabled) {
         availableBalance += creditLine.limit * SCALE_FACTOR;
+      }
+      // After the handoff Experiential's balance caps admissions, except for a
+      // credit-line org whose handoff carried its debt (Helicone keeps honoring
+      // the credit line; Experiential books every debit).
+      if (!this.carriesDebt()) {
+        availableBalance = this.capByExperiential(availableBalance);
       }
 
       if (availableBalance - amountToReserveScaled < MINIMUM_RESERVE) {
@@ -695,7 +832,7 @@ export class Wallet extends DurableObject<Env> {
         now
       );
       this.ctx.storage.sql.exec("DELETE FROM escrows WHERE id = ?", escrowId);
-      this.recordLateMovement("debit", actualCostScaled, escrowId);
+      this.queueMovement("debit", actualCostScaled, escrowId);
 
       // Get clickhouse last checked timestamp
       const result = this.ctx.storage.sql
@@ -730,7 +867,9 @@ export class Wallet extends DurableObject<Env> {
         .one().total;
 
       const remainingBalance =
-        (totalCreditsPurchased - totalDebits - totalEscrow) / SCALE_FACTOR;
+        this.capByExperiential(
+          totalCreditsPurchased - totalDebits - totalEscrow
+        ) / SCALE_FACTOR;
 
       // Probabilistic cleanup: 1% chance to clean stale escrows
       let staleEscrowsCleared: number | undefined;
@@ -785,7 +924,7 @@ export class Wallet extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       const now = Date.now();
 
-      this.recordLateMovement("debit", actualCostScaled, "direct-debit");
+      this.queueMovement("debit", actualCostScaled, "direct-debit");
       // Upsert to add the debit directly (same pattern as finalizeEscrow but without escrow deletion)
       this.ctx.storage.sql.exec(
         `INSERT INTO aggregated_debits (org_id, debits, updated_at, ch_last_checked_at, ch_last_value)
@@ -833,7 +972,9 @@ export class Wallet extends DurableObject<Env> {
         .one().total;
 
       const remainingBalance =
-        (totalCreditsPurchased - totalDebits - totalEscrow) / SCALE_FACTOR;
+        this.capByExperiential(
+          totalCreditsPurchased - totalDebits - totalEscrow
+        ) / SCALE_FACTOR;
 
       return {
         clickhouseLastCheckedAt: result.checked_at,
@@ -994,6 +1135,8 @@ export class Wallet extends DurableObject<Env> {
           return err(`Dispute ${disputeId} already exists`);
         }
 
+        // After the handoff the disputed amount is held back on Experiential too.
+        this.queueMovement("dispute", scaledAmount, disputeId);
         // Insert the dispute
         this.ctx.storage.sql.exec(
           "INSERT INTO disputes (id, charge_id, amount, currency, reason, status, created_at, event_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1032,6 +1175,17 @@ export class Wallet extends DurableObject<Env> {
           return err(`Dispute ${disputeId} not found`);
         }
 
+        // A dispute Helicone won gives the held amount back on Experiential.
+        const previous = this.ctx.storage.sql
+          .exec<{ status: string; amount: number }>(
+            "SELECT status, amount FROM disputes WHERE id = ?",
+            disputeId
+          )
+          .one();
+        if (status === "won" && previous.status !== "won") {
+          this.queueMovement("dispute_won", previous.amount, disputeId);
+        }
+
         // Update the dispute status
         this.ctx.storage.sql.exec(
           "UPDATE disputes SET status = ?, event_id = ? WHERE id = ?",
@@ -1048,14 +1202,15 @@ export class Wallet extends DurableObject<Env> {
   }
 
   async checkAndScheduleAutoTopoffAlarm(orgId: string): Promise<void> {
-    if (this.isFrozenForMigration()) {
-      return;
-    }
     await this.ctx.storage.put("org_id", orgId);
 
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm !== null) {
       // Alarm already scheduled
+      return;
+    }
+    if (this.getMigrationState().pendingMovements > 0) {
+      await this.ctx.storage.setAlarm(Date.now() + FORWARD_INTERVAL_MS);
       return;
     }
 
@@ -1081,11 +1236,46 @@ export class Wallet extends DurableObject<Env> {
     }
   }
 
+  // Send the queued movements to Experiential (one signed batch), in order.
+  // Returns true when the queue is empty afterwards.
+  async forwardMovements(orgId: string): Promise<boolean> {
+    const batch = this.nextForwardBatch(FORWARD_BATCH);
+    if (batch.length === 0) {
+      return true;
+    }
+    const result = await forwardToExperiential(
+      forwarderEnv(this.env),
+      orgId,
+      batch.map((m) => ({
+        id: m.movement_id,
+        kind: m.kind,
+        units: m.units,
+        occurredAtMs: m.occurred_at,
+        carryDebt: m.kind === "opening" ? this.carriesDebt() : undefined,
+      }))
+    );
+    this.recordForwardResult(
+      result.appliedIds,
+      result.availableNano === null ? null : result.availableNano * NANO_TO_UNITS,
+      result.error
+    );
+    return this.getMigrationState().pendingMovements === 0;
+  }
+
   async alarm(): Promise<void> {
     const orgId = await this.ctx.storage.get<string>("org_id");
-    // A wallet that is moving to Experiential never charges a card again here.
-    if (this.isFrozenForMigration()) {
-      return;
+    if (orgId && this.isHandedOff()) {
+      let drained = false;
+      try {
+        drained = await this.forwardMovements(orgId);
+      } catch (error) {
+        console.error(`Forwarding wallet movements failed for ${orgId}:`, error);
+      }
+      if (!drained) {
+        // Retry soon; nothing waits on this but our ledger catching up.
+        await this.ctx.storage.setAlarm(Date.now() + FORWARD_INTERVAL_MS);
+        return;
+      }
     }
     try {
       const autoTopoffManager = new AutoTopoffManager(this.env);

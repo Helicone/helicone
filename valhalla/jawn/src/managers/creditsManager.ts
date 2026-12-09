@@ -19,7 +19,7 @@ import {
 import {
   getCacheTokenAdjustmentsByModel,
   PTB_BILLING_FILTER,
-  PTB_SPEND_SQL,
+  ptbSpendSql,
 } from "../utils/cacheTokenAdjustments";
 
 export interface PTBInvoice {
@@ -128,7 +128,7 @@ export class CreditsManager extends BaseManager {
       try {
         const query = `
           SELECT spend / ${COST_PRECISION_MULTIPLIER / 100} as spend_cents
-          FROM (${PTB_SPEND_SQL}
+          FROM (${ptbSpendSql()}
             AND organization_id = {val_0 : String}
             GROUP BY organization_id)
         `;
