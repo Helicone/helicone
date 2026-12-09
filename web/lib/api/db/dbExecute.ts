@@ -5,6 +5,7 @@ import dateFormat from "dateformat";
 import { logger } from "@/lib/telemetry/logger";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
 import {
+  bindClickhouseOrgHeader,
   clickhouseOrgSettings,
   compatDatabase,
   isExperientialClickhouse,
@@ -73,12 +74,14 @@ export async function dbQueryClickhouse<T>(
     const experiential = isExperientialClickhouse();
     const scope = experiential ? clickhouseOrgSettings() : {};
 
-    const client = clickhouseCreateClient({
+    const created = clickhouseCreateClient({
       host: getClickhouseHost(),
       username: SecretManager.getSecret("CLICKHOUSE_USER") ?? "default",
       password: SecretManager.getSecret("CLICKHOUSE_PASSWORD") ?? "",
       ...(experiential ? { database: compatDatabase() } : {}),
     });
+    // The organization again, as a header the query text cannot change.
+    const client = experiential ? bindClickhouseOrgHeader(created) : created;
 
     const queryResult = await client.query({
       query,

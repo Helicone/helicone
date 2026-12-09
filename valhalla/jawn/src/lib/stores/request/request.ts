@@ -18,6 +18,7 @@ import {
 import { COST_PRECISION_MULTIPLIER } from "@helicone-package/cost/costCalc";
 import { SortDirection } from "../../shared/sorts/requests/sorts";
 import { safeJsonParse } from "../../../utils/helpers";
+import { isExperientialClickhouse } from "../../db/experientialClickhouse";
 
 export interface HeliconeRequestAsset {
   assetUrl: string;
@@ -333,8 +334,14 @@ async function mapLLMCalls(
 ): Promise<Result<HeliconeRequest[], string>> {
   const promises =
     heliconeRequests?.map(async (heliconeRequest) => {
-      // Check storage location - if clickhouse, only parse JSON
-      if (heliconeRequest.storage_location === "clickhouse") {
+      // Check storage location - if clickhouse, only parse JSON. On
+      // Experiential's ClickHouse the column shows Helicone's own value, but no
+      // body is ever inline there (the body columns are ''): the body comes
+      // from Experiential's body store like any other.
+      if (
+        heliconeRequest.storage_location === "clickhouse" &&
+        !isExperientialClickhouse()
+      ) {
         // Parse JSON strings if they are strings
         if (typeof heliconeRequest.response_body === "string") {
           const parsed = safeJsonParse(heliconeRequest.response_body);

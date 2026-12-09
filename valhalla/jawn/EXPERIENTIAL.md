@@ -71,10 +71,25 @@ experientialCompat.test.ts` compares every page query on both sides (same seed a
 | `EXPERIENTIAL_BODY_LINK_KEY` | the same 32+ byte secret as Experiential's `EXPLABS_HELICONE_BODY_LINK_KEY` |
 | `S3_BUCKET_NAME`, `S3_PROMPT_BUCKET_NAME`, `HQL_STORE_BUCKET`, `S3_REGION` | an Experiential bucket; credentials from the pod's role (leave `S3_ACCESS_KEY` empty) |
 | `SQS_ENABLED` | `false` |
-| `PORT` | `8585`; health check `GET /healthcheck` |
+| `PORT` | `8585`; liveness `GET /healthcheck`, readiness `GET /readyz` |
+| `JAWN_SHUTDOWN_DRAIN_SECONDS` | `20`: after SIGTERM, `/readyz` answers 503 while jawn keeps serving for this long, then it stops (0, the default, stops at once) |
 | everything else | as Helicone's task definition (Supabase, Redis, Stripe, manual access key, ...) |
 
 The image is `valhalla/dockerfile_experiential` (API only, non-root).
+
+## Availability (zero interruption)
+
+One replica fails every dashboard read while it restarts (measured: 100% for 39 s
+on a pod delete). The deployment runs:
+
+- at least 2 replicas, rolled with `maxUnavailable: 0` (`maxSurge` 1);
+- a PodDisruptionBudget with `minAvailable: 1`, so a node drain never takes the last
+  replica;
+- a readiness probe on `GET /readyz` (period 5 s, failure threshold 2) and a liveness
+  probe on `GET /healthcheck`;
+- `JAWN_SHUTDOWN_DRAIN_SECONDS=20` (above the readiness period times its threshold, so
+  every endpoint stops routing before jawn stops accepting) and
+  `terminationGracePeriodSeconds` of at least 60 (the drain plus jawn's 30 s close).
 
 ## Tests
 

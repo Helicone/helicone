@@ -10,6 +10,7 @@ import { TestClickhouseClientWrapper } from "./test/TestClickhouseWrapper";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
 import {
   clickhouseBackend,
+  clickhouseOrgHeaders,
   clickhouseOrgSettings,
   ClickhouseBackend,
   compatDatabase,
@@ -95,6 +96,7 @@ export class ClickhouseClientWrapper {
         table: "request_annotations",
         values: rows.map((row) => ({ ...row, organization_id })),
         format: "JSONEachRow",
+        http_headers: clickhouseOrgHeaders(organization_id),
         clickhouse_settings: {
           async_insert: 1,
           wait_end_of_query: 1,
@@ -114,6 +116,7 @@ export class ClickhouseClientWrapper {
   ): Promise<Result<string, string>> {
     let target: string = table;
     let scope: Record<string, string> = {};
+    let headers: Record<string, string> | undefined;
     if (this.backend === "experiential") {
       if (EXPERIENTIAL_SKIPPED_INSERTS.has(table)) {
         return { data: "skipped", error: null };
@@ -129,11 +132,13 @@ export class ClickhouseClientWrapper {
     try {
       if (this.backend === "experiential") {
         scope = clickhouseOrgSettings();
+        headers = clickhouseOrgHeaders();
       }
       const queryResult = await this.clickHouseClient.insert({
         table: target,
         values: values,
         format: "JSONEachRow",
+        http_headers: headers,
         // Recommended for cluster usage to avoid situations
         // where a query processing error occurred after the response code
         // and HTTP headers were sent to the client.
@@ -166,6 +171,10 @@ export class ClickhouseClientWrapper {
         query,
         query_params,
         format: "JSONEachRow",
+        // Experiential's row policies also read the organization from this
+        // header, which no query text can change.
+        http_headers:
+          this.backend === "experiential" ? clickhouseOrgHeaders() : undefined,
         // Recommended for cluster usage to avoid situations
         // where a query processing error occurred after the response code
         // and HTTP headers were sent to the client.
@@ -245,12 +254,21 @@ export class ClickhouseClientWrapper {
         query,
         query_params,
         format: "JSONEachRow",
+        // The organization again, where the query text cannot reach: the HQL
+        // row policies require this header to name the same organization as
+        // the setting, so a SETTINGS clause naming another one reads nothing.
+        http_headers:
+          this.backend === "experiential"
+            ? clickhouseOrgHeaders(organizationId)
+            : undefined,
         clickhouse_settings: (this.backend === "experiential"
           ? {
-              // The HQL login's profile holds read-only (readonly=2: no
-              // writes or DDL, which a query cannot change) and the caps (30 s,
-              // 2 GiB, 10,000 result rows) as ceilings a query cannot raise.
+              // The HQL login's profile pins readonly = 1 (no setting may change
+              // but the organization, no writes, no DDL) and the caps (30 s,
+              // 2 GiB, 10,000 result rows); readonly is sent too, as Helicone's
+              // own backend does.
               wait_end_of_query: 1,
+              readonly: "1",
               ...clickhouseOrgSettings(organizationId),
             }
           : {
