@@ -182,6 +182,8 @@ describe("sendExperientialLog", () => {
   }, 20_000);
 
   it("retries fast first, then backs off to 15 minutes", () => {
-    expect([1, 2, 3, 4, 12, 13, 30].map(outboxBackoffSeconds)).toEqual([5, 10, 20, 30, 30, 60, 900]);
+    expect([1, 2, 3, 4, 12, 18, 19, 30].map(outboxBackoffSeconds)).toEqual([
+      2, 4, 8, 10, 10, 10, 30, 900,
+    ]);
   });
 });

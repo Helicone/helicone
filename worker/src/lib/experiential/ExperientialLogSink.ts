@@ -18,8 +18,8 @@
  *      counted (`experiential_log_dropped`). Anything else is parked;
  *   2. then the bounded local fallback: the Cloudflare Queue FALLBACK_QUEUE,
  *      whose consumer (index.ts queue()) re-posts in batches of at most 8 MiB.
- *      A message that does not land is retried after 5 s doubling to 30 s for
- *      its first 12 deliveries, then doubling to 15 min (about a day over
+ *      A message that does not land is retried after 2, 4 and 8 s, then every
+ *      10 s to its 18th delivery, then doubling to 15 min (about 19 hours over
  *      max_retries = 100), then moved to the dead-letter
  *      queue (wrangler.toml, fallback-queue-<env>-dlq). Only a log refused on
  *      its own (413, 400) is dropped; a 401, 403 or 404 is retried like a 5xx. A refused batch is split until each log is
@@ -41,6 +41,7 @@ import {
   defaultSleep,
   postLogs,
   postWithRetry,
+  redeliveryDelaySeconds,
   withoutBodies,
 } from "@helicone-package/cost/experiential/heliconeLog";
 
@@ -53,24 +54,13 @@ export const DRAIN_POST_LIMIT = 8 * 1024 * 1024;
 // The live path's whole POST budget, well inside waitUntil's 30 s (the request's
 // own logging work runs in the same window before this starts).
 export const LIVE_DELIVERY_BUDGET_MS = 12_000;
-// The consumer's retry delay: 5 s doubling to 30 s for the first deliveries,
-// so a log parked during an outage of a few minutes lands within ~30 s of its
-// end (preview pr-903800 rerun, 2026-12-09: with 30 s doubling, a 2 minute S3
-// block left rows up to 84 s late after recovery); from the 13th delivery on
-// it doubles to 15 minutes, so max_retries = 100 still covers about a day.
-export const DRAIN_RETRY_BASE_SECONDS = 5;
-export const DRAIN_RETRY_FAST_SECONDS = 30;
-export const DRAIN_RETRY_FAST_DELIVERIES = 12;
-export const DRAIN_RETRY_MAX_SECONDS = 15 * 60;
+// The consumer's retry delay: the shared redelivery schedule
+// (``redeliveryDelaySeconds``: 2, 4, 8 s, then 10 s for the first 18
+// deliveries, then doubling to 15 minutes; 100 deliveries cover about 19 hours).
 
 /** The redelivery delay of a message that has been delivered ``attempts`` times. */
 export function drainRetryDelay(attempts: number): number {
-  if (attempts <= DRAIN_RETRY_FAST_DELIVERIES) {
-    const doublings = Math.max(0, attempts - 1);
-    return Math.min(DRAIN_RETRY_FAST_SECONDS, DRAIN_RETRY_BASE_SECONDS * 2 ** doublings);
-  }
-  const doublings = Math.min(attempts - DRAIN_RETRY_FAST_DELIVERIES, 10);
-  return Math.min(DRAIN_RETRY_MAX_SECONDS, DRAIN_RETRY_FAST_SECONDS * 2 ** doublings);
+  return redeliveryDelaySeconds(attempts);
 }
 // A parked large log outlives the dead-letter queue's 14-day retention plus a
 // week to redrive it (review 1b W1: a 3-day TTL acked a redriven message as
@@ -194,7 +184,7 @@ export function countDropped(log: HeliconeLog, reason: string): void {
  * workerd alike) cancels about 30 s after the response; anything still running
  * then is lost with nothing parked. So the POSTs get ``LIVE_DELIVERY_BUDGET_MS``
  * in all (each attempt's timeout cut to fit) and every outcome but delivered
- * goes to the queue, whose consumer retries for about a day and then moves the
+ * goes to the queue, whose consumer retries for about 19 hours and then moves the
  * message to the dead-letter queue. The one drop: a log the ingest refuses
  * (413, 400) even without its bodies.
  */

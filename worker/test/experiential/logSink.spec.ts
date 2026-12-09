@@ -456,22 +456,35 @@ describe("an ingest outage loses nothing (verify 2, check 5)", () => {
       );
       expect(acked).toEqual([]);
       expect(retried).toHaveLength(3);
-      expect(delays).toEqual([5, 20, 900]);
+      expect(delays).toEqual([2, 8, 900]);
     }
   });
 
-  it("retries fast for the first deliveries, then backs off", () => {
-    expect([1, 2, 3, 4, 12, 13, 14, 20].map(drainRetryDelay)).toEqual([
-      5, 10, 20, 30, 30, 60, 120, 900,
+  it("retries within seconds, then every 10 s, then backs off", () => {
+    expect([1, 2, 3, 4, 12, 18, 19, 20, 30].map(drainRetryDelay)).toEqual([
+      2, 4, 8, 10, 10, 10, 30, 60, 900,
     ]);
   });
 
-  it("a hundred retries cover about a day before the dead-letter queue", () => {
+  it("a log parked through a 2 minute outage is sent again within 10 s of its end", () => {
+    // Verify 4 (2026-12-09): a 120 s S3 block left rows up to 67 s late; with the
+    // old 30 s gaps a parked log could wait 30 s after the bucket came back.
+    const outage = 120;
+    let at = 0;
+    let attempts = 1;
+    while (at < outage) {
+      at += drainRetryDelay(attempts);
+      attempts += 1;
+    }
+    expect(at - outage).toBeLessThanOrEqual(10);
+  });
+
+  it("a hundred retries cover about 19 hours before the dead-letter queue", () => {
     let total = 0;
     for (let attempts = 1; attempts <= 100; attempts += 1) {
       total += drainRetryDelay(attempts);
     }
-    expect(total).toBeGreaterThan(20 * 3600);
+    expect(total).toBeGreaterThan(18 * 3600);
   });
 });
 

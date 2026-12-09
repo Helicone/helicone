@@ -25,6 +25,33 @@ export const RETRY_DELAYS_MS = [250, 1000, 3000];
 // connection must not use up the request's waitUntil budget before the log
 // is parked (review H7, 2026-12-09).
 export const POST_TIMEOUT_MS = 10_000;
+
+// The redelivery schedule of a log that could not be delivered live (the
+// worker's fallback queue and jawn's outbox): 2, 4 and 8 s, then every 10 s up
+// to the 18th delivery (about 2.7 minutes of outage), so a log parked during an
+// outage of a few minutes is sent again within 10 s of its end. Verify 4
+// (preview pr-903800, 2026-12-09): with 5 s doubling to 30 s, a 2 minute S3
+// block left rows 39 to 67 s late after the bucket came back. From the 19th
+// delivery it doubles from 30 s to 15 minutes, so 100 deliveries still cover
+// about 19 hours before the dead-letter queue (14 days' retention).
+export const RETRY_FIRST_SECONDS = [2, 4, 8] as const;
+export const RETRY_FAST_SECONDS = 10;
+export const RETRY_FAST_DELIVERIES = 18;
+export const RETRY_SLOW_BASE_SECONDS = 30;
+export const RETRY_MAX_SECONDS = 15 * 60;
+
+/** The wait before the next delivery of a log already delivered ``attempts`` times. */
+export function redeliveryDelaySeconds(attempts: number): number {
+  const index = Math.max(1, attempts) - 1;
+  if (index < RETRY_FIRST_SECONDS.length) {
+    return RETRY_FIRST_SECONDS[index];
+  }
+  if (attempts <= RETRY_FAST_DELIVERIES) {
+    return RETRY_FAST_SECONDS;
+  }
+  const doublings = Math.min(attempts - RETRY_FAST_DELIVERIES - 1, 10);
+  return Math.min(RETRY_MAX_SECONDS, RETRY_SLOW_BASE_SECONDS * 2 ** doublings);
+}
 const GZIP_ABOVE_BYTES = 64 * 1024;
 // The platform keeps at most 5 MiB of bodies per log (log_ingest.LOG_BODY_BUDGET_BYTES).
 export const LOG_BODY_BUDGET_BYTES = 5 * 1024 * 1024;
