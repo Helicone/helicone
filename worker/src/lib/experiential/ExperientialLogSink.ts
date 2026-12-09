@@ -10,15 +10,18 @@
  * key and the Helicone credential stay here).
  *
  * Delivery:
- *   1. up to 4 POSTs (0.25 s, 1 s, 3 s backoff), each abandoned after 10 s, on
- *      a timeout, network error, 408, 429 or 5xx; a 2xx is done (a per-log
- *      rejection is permanent and logged). A 413 or 400 is retried once with
- *      the bodies removed (storage_note "too_large"); a log refused even then
- *      is dropped and counted (`experiential_log_dropped`);
+ *   1. up to 4 POSTs (0.25 s, 1 s, 3 s backoff) inside a 12 s budget (each
+ *      abandoned when the budget runs out, at most 10 s) on a timeout, network
+ *      error, 408, 429 or 5xx; a 2xx is done (a per-log rejection is permanent
+ *      and logged). A 413 or 400 is retried once with the bodies removed
+ *      (storage_note "too_large"); a log refused even then is dropped and
+ *      counted (`experiential_log_dropped`). Anything else is parked;
  *   2. then the bounded local fallback: the Cloudflare Queue FALLBACK_QUEUE,
- *      whose consumer (index.ts queue()) re-posts in batches of at most 8 MiB
- *      with Cloudflare's own retries and dead-letter queue (wrangler.toml,
- *      fallback-queue-<env>-dlq). A refused batch is split until each log is
+ *      whose consumer (index.ts queue()) re-posts in batches of at most 8 MiB.
+ *      A message that does not land is retried after 30 s doubling to 15 min
+ *      (about a day over max_retries = 100), then moved to the dead-letter
+ *      queue (wrangler.toml, fallback-queue-<env>-dlq). Only a log refused on
+ *      its own (413, 400) is dropped; a 401, 403 or 404 is retried like a 5xx. A refused batch is split until each log is
  *      posted alone, so one bad log never costs the others. A log over the queue's 128 KB message
  *      limit parks its JSON in REQUEST_AND_RESPONSE_QUEUE_KV for 3 days and the
  *      message carries the key. If even that fails, the metadata alone is queued
@@ -46,6 +49,19 @@ const QUEUE_MESSAGE_LIMIT = 100 * 1024;
 // The fallback consumer's POST cap (JSON characters): the platform takes 16 MiB
 // on the wire and 48 MiB inflated, and a parked log carries up to 5 MiB.
 export const DRAIN_POST_LIMIT = 8 * 1024 * 1024;
+// The live path's whole POST budget, well inside waitUntil's 30 s (the request's
+// own logging work runs in the same window before this starts).
+export const LIVE_DELIVERY_BUDGET_MS = 12_000;
+// The consumer's retry delay: 30 s doubling per delivery, capped at 15 minutes,
+// so max_retries = 100 keeps retrying for about a day before the dead-letter queue.
+export const DRAIN_RETRY_BASE_SECONDS = 30;
+export const DRAIN_RETRY_MAX_SECONDS = 15 * 60;
+
+/** The redelivery delay of a message that has been delivered ``attempts`` times. */
+export function drainRetryDelay(attempts: number): number {
+  const doublings = Math.max(0, Math.min(attempts - 1, 10));
+  return Math.min(DRAIN_RETRY_MAX_SECONDS, DRAIN_RETRY_BASE_SECONDS * 2 ** doublings);
+}
 const KV_TTL_SECONDS = 3 * 24 * 3600;
 
 export type LogSinkMode = "sqs" | "experiential" | "both";
@@ -140,30 +156,46 @@ export function countDropped(log: HeliconeLog, reason: string): void {
   );
 }
 
-/** Deliver one finished request's log: POST with retries, else the fallback queue. */
+/**
+ * Deliver one finished request's log: POST with retries inside a budget, else
+ * the fallback queue.
+ *
+ * Runs in the proxied request's waitUntil, which a deployed worker (and local
+ * workerd alike) cancels about 30 s after the response; anything still running
+ * then is lost with nothing parked. So the POSTs get ``LIVE_DELIVERY_BUDGET_MS``
+ * in all (each attempt's timeout cut to fit) and every outcome but delivered
+ * goes to the queue, whose consumer retries for about a day and then moves the
+ * message to the dead-letter queue. The one drop: a log the ingest refuses
+ * (413, 400) even without its bodies.
+ */
 export async function deliverLog(
   env: IngestEnv,
   log: HeliconeLog,
   fetcher: typeof fetch = fetch,
-  sleep: Sleep = defaultSleep
+  sleep: Sleep = defaultSleep,
+  budgetMs: number = LIVE_DELIVERY_BUDGET_MS
 ): Promise<PostOutcome | "parked" | "lost"> {
-  let outcome = await postWithRetry(env, [log], fetcher, sleep);
+  const started = Date.now();
+  let outcome = await postWithRetry(env, [log], fetcher, sleep, budgetMs);
   if (outcome === "refused" && log.bodies) {
     // Too large or refused for its shape: the request row is worth keeping.
     outcome = await postWithRetry(
       env,
       [withoutBodies(log, "too_large")],
       fetcher,
-      sleep
+      sleep,
+      Math.max(0, budgetMs - (Date.now() - started))
     );
+  }
+  if (outcome === "delivered") {
+    return outcome;
   }
   if (outcome === "refused") {
     countDropped(log, "refused");
     return outcome;
   }
-  if (outcome !== "retryable") {
-    return outcome;
-  }
+  // Retryable, or any other refusal (a rotated secret, a route not yet up):
+  // never dropped here, the queue retries it and dead-letters what never lands.
   return (await parkLog(env, log)) ? "parked" : "lost";
 }
 
@@ -214,14 +246,20 @@ async function postSplitting(
     return;
   }
   for (const entry of entries) {
-    if (outcome === "retryable") {
-      entry.message.retry({ delaySeconds: 30 });
+    if (outcome === "delivered") {
+      done(entry.message);
       continue;
     }
-    if (outcome === "refused" || outcome === "permanent") {
+    if (outcome === "refused") {
+      // Refused on its own (413 or 400): no retry can land it.
       countDropped(entry.log, outcome);
+      done(entry.message);
+      continue;
     }
-    done(entry.message);
+    // Retryable, and any other refusal (401, 403, 404 while a deploy or a
+    // secret rotation is half done): retried with backoff, never dropped, and
+    // after max_retries moved to the dead-letter queue.
+    entry.message.retry({ delaySeconds: drainRetryDelay(entry.message.attempts) });
   }
 }
 

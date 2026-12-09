@@ -10,6 +10,10 @@ import {
 import { BaseRouter } from "./routerFactory";
 import { EscrowInfo } from "../lib/ai-gateway/types";
 import { vaultKeyOverrideRejection } from "../lib/security/credentialPin";
+import {
+  LocalTargetEnv,
+  localProviderTargetAllowed,
+} from "../lib/security/localProviderTargets";
 
 function validateURL(url: string) {
   try {
@@ -23,7 +27,8 @@ function validateURL(url: string) {
 async function getProvider(
   targetBaseUrl: string | null,
   setBaseURLOverride: (url: string) => void,
-  headers: Headers
+  headers: Headers,
+  env?: LocalTargetEnv
 ): Promise<
   Result<
     {
@@ -57,7 +62,10 @@ async function getProvider(
   // The target must be an approved provider origin. This is an authorization
   // check, not a rate limit: the outbound request may carry a decrypted
   // provider key, so it must never be sent to a caller-chosen host.
-  if (!isApprovedApiBase(targetBaseUrlHost)) {
+  if (
+    !isApprovedApiBase(targetBaseUrlHost) &&
+    !localProviderTargetAllowed(env, targetBaseUrlHost)
+  ) {
     return err(
       new Response(
         `Target base url "${targetBaseUrlHost}" is not an approved provider domain. To request a new provider, contact engineering@helicone.ai`,
@@ -132,7 +140,8 @@ export const gatewayForwarder = async (
   const { data: provderResults, error } = await getProvider(
     targetProps.targetBaseUrl,
     targetProps.setBaseURLOverride,
-    requestWrapper.headers
+    requestWrapper.headers,
+    env
   );
 
   if (error) {

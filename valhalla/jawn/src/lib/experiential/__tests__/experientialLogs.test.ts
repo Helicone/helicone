@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
-import { buildExperientialLog, sendExperientialLog } from "../experientialLogs";
+import {
+  buildExperientialLog,
+  drainExperientialOutbox,
+  outboxBackoffSeconds,
+  sendExperientialLog,
+} from "../experientialLogs";
 import { KafkaMessageContents } from "../../handlers/HandlerContext";
 
 const ORG = "22222222-2222-4222-8222-222222222222";
@@ -75,21 +80,77 @@ describe("buildExperientialLog", () => {
 });
 
 describe("sendExperientialLog", () => {
-  const realFetch = global.fetch;
-  afterEach(() => {
-    global.fetch = realFetch;
-  });
+  process.env.EXPERIENTIAL_INGEST_URL = "https://ingest.example";
+  process.env.EXPERIENTIAL_INGEST_SECRET = "s".repeat(40);
+  const down = (async () =>
+    new Response("", { status: 503 })) as unknown as typeof fetch;
 
-  it("throws when the ingest stays down (the SDK sees a failure, not a silent drop)", async () => {
-    process.env.EXPERIENTIAL_INGEST_URL = "https://ingest.example";
-    process.env.EXPERIENTIAL_INGEST_SECRET = "s".repeat(40);
-    global.fetch = jest.fn(
-      async () => new Response("", { status: 503 }),
-    ) as unknown as typeof fetch;
-    jest.useFakeTimers({ advanceTimers: true });
-    await expect(
-      sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }),
-    ).rejects.toThrow("did not take request req-1");
-    jest.useRealTimers();
+  function fakeOutbox(failing = false) {
+    const rows: { id: number; payload: unknown; attempts: number; due: number }[] = [];
+    let next = 1;
+    const sql = (async (query: string, parameters: unknown[]) => {
+      if (failing) {
+        return { data: null, error: "connection refused" };
+      }
+      if (query.includes("INSERT INTO")) {
+        rows.push({ id: next++, payload: JSON.parse(String(parameters[2])), attempts: 0, due: 0 });
+        return { data: [], error: null };
+      }
+      if (query.startsWith("WITH due")) {
+        const claimed = rows.filter((row) => row.due <= Date.now()).slice(0, Number(parameters[0]));
+        for (const row of claimed) {
+          row.attempts += 1;
+          row.due = Date.now() + 60_000;
+        }
+        return {
+          data: claimed.map((row) => ({ id: String(row.id), payload: row.payload, attempts: row.attempts })),
+          error: null,
+        };
+      }
+      if (query.startsWith("DELETE")) {
+        const ids = new Set((parameters[0] as string[]).map(Number));
+        for (let i = rows.length - 1; i >= 0; i -= 1) {
+          if (ids.has(rows[i].id)) rows.splice(i, 1);
+        }
+        return { data: [], error: null };
+      }
+      if (query.trimStart().startsWith("UPDATE")) {
+        const row = rows.find((r) => r.id === Number(parameters[0]));
+        if (row) row.due = Date.now() + Number(parameters[1]) * 1000;
+        return { data: [], error: null };
+      }
+      throw new Error(`unexpected query ${query}`);
+    }) as never;
+    return { rows, sql };
+  }
+
+  it("parks the log in the durable outbox when the ingest stays down (verify 3)", async () => {
+    const { rows, sql } = fakeOutbox();
+    await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, sql, down);
+    expect(rows).toHaveLength(1);
+    expect((rows[0].payload as { request_id: string }).request_id).toBe("req-1");
   }, 20_000);
+
+  it("fails the SDK call only when the log can be neither delivered nor parked", async () => {
+    const { sql } = fakeOutbox(true);
+    await expect(
+      sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, sql, down),
+    ).rejects.toThrow("could not be parked");
+  }, 20_000);
+
+  it("the drain delivers parked logs once the ingest is back, and keeps them while it is down", async () => {
+    const { rows, sql } = fakeOutbox();
+    await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, sql, down);
+    expect(await drainExperientialOutbox(sql, down)).toBe(0);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].due).toBeGreaterThan(Date.now());
+    rows[0].due = 0; // its backoff has passed
+    const up = (async () => Response.json({ accepted: 1 })) as unknown as typeof fetch;
+    expect(await drainExperientialOutbox(sql, up)).toBe(1);
+    expect(rows).toHaveLength(0);
+  }, 20_000);
+
+  it("backs off from 30 s to 15 minutes", () => {
+    expect([1, 2, 3, 30].map(outboxBackoffSeconds)).toEqual([30, 60, 120, 900]);
+  });
 });

@@ -306,6 +306,44 @@ export async function dbLoggableRequestFromAsyncLogModel(
 }
 
 // Represents an object that can be logged to the database
+/**
+ * The org's logging facts, or safe defaults when Helicone's database cannot
+ * answer. The org id is the authenticated one either way. A Postgres or PostgREST
+ * outage used to drop every log while the proxied requests still answered 200
+ * (verify 3, 2026-12-09: a 4 s Postgres restart, 787 of 1,080 logs lost over the
+ * 2 min 17 s PostgREST took to reconnect). With the defaults the log is still
+ * sent: tier "unknown" (never treated as an over-limit free org) and no sampling.
+ */
+export async function organizationOrDefault(
+  dbWrapper: Pick<DBWrapper, "getOrganization">,
+  organizationId: string
+): Promise<{
+  tier: string;
+  id: string;
+  percentLog: number;
+  freeLimitExceeded: string | null;
+}> {
+  try {
+    const org = await dbWrapper.getOrganization();
+    if (org.error === null) {
+      return org.data;
+    }
+    console.error(
+      `Organization ${organizationId} unavailable, logging with defaults: ${org.error}`
+    );
+  } catch (error) {
+    console.error(
+      `Organization ${organizationId} unavailable, logging with defaults: ${error}`
+    );
+  }
+  return {
+    tier: "unknown",
+    id: organizationId,
+    percentLog: 100_000,
+    freeLimitExceeded: null,
+  };
+}
+
 export class DBLoggable {
   private response: DBLoggableProps["response"];
   private request: DBLoggableProps["request"];
@@ -994,12 +1032,12 @@ export class DBLoggable {
 
       let orgRateLimit = false;
       try {
-        const org = await db.dbWrapper.getOrganization();
-        if (org.error !== null) {
-          return err(org.error);
-        }
+        const org = await organizationOrDefault(
+          db.dbWrapper,
+          authParams.organizationId
+        );
 
-        const tier = org.data?.tier;
+        const tier = org.tier;
 
         const rateLimiter = await db.dbWrapper.getRateLimiter();
         if (rateLimiter.error !== null) {
@@ -1059,11 +1097,12 @@ export class DBLoggable {
       return err(`Auth failed! ${authParams?.organizationId}`);
     }
 
-    const org = await db.dbWrapper.getOrganization();
-
-    if (org.error !== null) {
-      return err(org.error);
-    }
+    const org = {
+      data: await organizationOrDefault(
+        db.dbWrapper,
+        authParams.organizationId
+      ),
+    };
 
     // Check if free tier limit is exceeded for the current month
     const currentMonth = new Date().toISOString().slice(0, 7);
@@ -1296,9 +1335,20 @@ export class DBLoggable {
         await this.request.requestBodyBuffer.delete();
         return ok(null);
       }
-      await delivery.catch((e) =>
+      // Shadow ("both"): Helicone's own SQS log goes first and never waits for
+      // ours. Ours already runs (bounded: 12 s of POSTs, then the fallback
+      // queue) and is awaited after, so a slow or hanging ingest can neither
+      // delay nor, through the 30 s waitUntil cut, cancel Helicone's current
+      // logging (verify 3, 2026-12-09: the serial await put it at risk).
+      const shadow = delivery.catch((e) =>
         console.error("Experiential shadow log failed:", e)
       );
+      if (orgRateLimit) {
+        db.producer.setLowerPriority();
+      }
+      await db.producer.sendMessage(kafkaMessage);
+      await shadow;
+      return ok(null);
     }
 
     if (orgRateLimit) {

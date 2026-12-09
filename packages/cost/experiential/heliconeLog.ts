@@ -210,23 +210,43 @@ export async function postLogs(
   }
 }
 
-/** POST with retries; the outcome after the last attempt. */
+/**
+ * POST with retries; the outcome after the last attempt.
+ *
+ * ``budgetMs`` bounds the whole call, attempts and pauses together: no attempt
+ * starts once the budget is spent, and each attempt's timeout is cut to what
+ * is left. The worker's live path passes one so it always reaches its fallback
+ * queue inside the request's waitUntil window (a hung POST used to outlive the
+ * window and the log was lost with nothing parked: preview pr-903800 verify 2,
+ * check 5, 2026-12-09). None keeps four attempts of ``POST_TIMEOUT_MS`` each.
+ */
 export async function postWithRetry(
   env: IngestTarget,
   logs: HeliconeLog[],
   fetcher: typeof fetch = fetch,
   sleep: Sleep = defaultSleep,
+  budgetMs?: number,
+  now: () => number = Date.now,
 ): Promise<PostOutcome> {
-  let outcome = await postLogs(env, logs, fetcher);
+  const deadline = budgetMs === undefined ? undefined : now() + budgetMs;
+  const left = () =>
+    deadline === undefined ? POST_TIMEOUT_MS : Math.min(POST_TIMEOUT_MS, deadline - now());
+  let outcome = await postLogs(env, logs, fetcher, left());
   for (const delay of RETRY_DELAYS_MS) {
     if (outcome !== "retryable") {
       return outcome;
     }
+    if (deadline !== undefined && now() + delay + MIN_ATTEMPT_MS > deadline) {
+      return outcome;
+    }
     await sleep(delay);
-    outcome = await postLogs(env, logs, fetcher);
+    outcome = await postLogs(env, logs, fetcher, left());
   }
   return outcome;
 }
+
+// An attempt is not started with less than this left of a budget.
+const MIN_ATTEMPT_MS = 1_000;
 
 /** Whether a log's bodies may be sent at all (the platform drops more than 5 MiB). */
 export function bodiesWithinBudget(sizes: number[]): boolean {
