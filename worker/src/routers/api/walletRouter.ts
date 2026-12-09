@@ -318,14 +318,12 @@ export function getWalletRouter(
       const carryDebt = data?.carryDebt === true;
       const walletStub = env.WALLET.get(env.WALLET.idFromName(orgId));
       try {
-        const state = await walletStub.getWalletState(orgId);
-        if (state.migration.handoffAt === null && state.balance < 0 && !carryDebt) {
-          return InternalResponse.newError(
-            "This wallet is below zero: hand it off with carryDebt only after an owner decision",
-            409
-          );
+        // The below-zero rule is decided inside the wallet's own transaction.
+        const result = await walletStub.handoffToExperiential(orgId, carryDebt);
+        if (result.error !== null) {
+          return InternalResponse.newError(result.error, 409);
         }
-        const migration = await walletStub.handoffToExperiential(orgId, carryDebt);
+        const migration = result.data;
         console.log(`Wallet handed off to Experiential: orgId=${orgId}`);
         return InternalResponse.successJSON(migration);
       } catch (e) {

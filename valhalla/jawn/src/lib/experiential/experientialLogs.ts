@@ -18,6 +18,7 @@ import {
   withoutBodies,
 } from "@helicone-package/cost/experiential/heliconeLog";
 import { dbExecute } from "../shared/db/dbExecute";
+import { meterAsyncLogBeforeCutover } from "./asyncLogMeter";
 import { computeLogMetrics } from "@helicone-package/cost/experiential/logMetrics";
 import { KafkaMessageContents } from "../handlers/HandlerContext";
 import {
@@ -166,8 +167,12 @@ export async function sendExperientialLog(
   bodies: { request: string; response: string },
   sql: OutboxSql = dbExecute as OutboxSql,
   fetcher: typeof fetch = fetch,
+  meter: (log: HeliconeLog) => Promise<unknown> = meterAsyncLogBeforeCutover,
 ): Promise<void> {
   const log = await buildExperientialLog(message, organizationId, bodies);
+  // A log created before the meter cutover is jawn's to meter, whatever
+  // happens to its delivery (Experiential records it but never bills it).
+  await meter(log);
   const target = ingestTarget();
   const started = Date.now();
   let outcome = await postWithRetry(

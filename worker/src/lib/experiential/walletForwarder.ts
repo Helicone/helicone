@@ -31,6 +31,8 @@ export interface ForwardMovement {
 
 export interface ForwardResult {
   appliedIds: string[];
+  // Refused for good by Experiential (a dead letter); the queue moves past them.
+  rejected: Array<{ id: string; reason: string }>;
   availableNano: number | null;
   error: string | null;
 }
@@ -99,6 +101,7 @@ export async function forwardToExperiential(
   if (!base.startsWith("https://") || Buffer.byteLength(key, "utf8") < 32) {
     return {
       appliedIds: [],
+      rejected: [],
       availableNano: null,
       error: "Experiential billing is not configured on this worker",
     };
@@ -125,12 +128,14 @@ export async function forwardToExperiential(
     if (!response.ok) {
       return {
         appliedIds: [],
+        rejected: [],
         availableNano: null,
         error: `Experiential answered ${response.status}`,
       };
     }
     const answer = (await response.json()) as {
       applied?: Array<{ id?: unknown }>;
+      rejected?: Array<{ id?: unknown; reason?: unknown }>;
       stopped_at?: unknown;
       stop_reason?: unknown;
       available_nano?: unknown;
@@ -147,10 +152,14 @@ export async function forwardToExperiential(
       typeof answer.stopped_at === "string"
         ? `stopped at ${answer.stopped_at} (${String(answer.stop_reason ?? "refused")})`
         : null;
-    return { appliedIds, availableNano: available, error: stopped };
+    const rejected = (answer.rejected ?? [])
+      .filter((r): r is { id: string; reason?: unknown } => typeof r.id === "string")
+      .map((r) => ({ id: r.id, reason: String(r.reason ?? "refused") }));
+    return { appliedIds, rejected, availableNano: available, error: stopped };
   } catch (error) {
     return {
       appliedIds: [],
+      rejected: [],
       availableNano: null,
       error: `forward failed: ${error}`,
     };

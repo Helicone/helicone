@@ -43,7 +43,7 @@ describe("wallet handoff to Experiential", () => {
   it("opens with the balance at the handoff (open escrows are not spent yet)", async () => {
     await runInDurableObject(wallet, (w: any) => {
       w.reserveCostInEscrow(ORG_ID, "r1", 5, CREDIT_LINE);
-      const state = w.handoffToExperiential(ORG_ID, false);
+      const state = w.handoffToExperiential(ORG_ID, false).data;
       expect(state.handoffBalanceUnits).toBe(10_000 * SCALE_FACTOR);
       const batch = w.nextForwardBatch(100);
       expect(batch[0]).toMatchObject({ movement_id: "opening", kind: "opening" });
@@ -99,6 +99,104 @@ describe("wallet handoff to Experiential", () => {
       w.updateDispute("dp_1", "won", "evt_d3");
       const kinds = w.nextForwardBatch(100).map((m: any) => m.kind);
       expect(kinds).toEqual(["opening", "refund", "dispute", "dispute_won"]);
+    });
+  });
+
+  // B1: a dispute open at the handoff was inside the opening; it is held, and
+  // won or lost resolve like one opened after the handoff.
+  it("holds a dispute open at the handoff; won releases it once, lost keeps it", async () => {
+    await runInDurableObject(wallet, (w: any) => {
+      w.addDispute("dp_won", "ch_1", 200, "usd", "fraudulent", "needs_response", "e1");
+      w.addDispute("dp_lost", "ch_2", 300, "usd", "fraudulent", "under_review", "e2");
+      w.addDispute("dp_done", "ch_3", 50, "usd", "fraudulent", "lost", "e3");
+      w.handoffToExperiential(ORG_ID, false);
+      w.updateDispute("dp_won", "won", "e4");
+      w.updateDispute("dp_won", "won", "e5");
+      w.updateDispute("dp_lost", "lost", "e6");
+      const moves = w.nextForwardBatch(100).map((m: any) => [m.kind, m.units]);
+      expect(moves).toEqual([
+        ["opening", 10_000 * SCALE_FACTOR],
+        ["dispute", 200 * SCALE_FACTOR],
+        ["dispute", 300 * SCALE_FACTOR],
+        ["dispute_won", 200 * SCALE_FACTOR],
+      ]);
+    });
+  });
+
+  // B6: an inquiry that closes with no chargeback gives the hold back.
+  it("releases an inquiry's hold when it closes without a chargeback", async () => {
+    await runInDurableObject(wallet, (w: any) => {
+      w.handoffToExperiential(ORG_ID, false);
+      w.addDispute("dp_inq", "ch_1", 100, "usd", "general", "warning_needs_response", "e1");
+      w.updateDispute("dp_inq", "warning_closed", "e2");
+      const kinds = w.nextForwardBatch(100).map((m: any) => m.kind);
+      expect(kinds).toEqual(["opening", "dispute", "dispute_won"]);
+    });
+  });
+
+  // B2: open escrows count against Experiential's figure too.
+  it("subtracts open escrows from Experiential's balance in the cap", async () => {
+    await runInDurableObject(wallet, (w: any) => {
+      w.handoffToExperiential(ORG_ID, false);
+      w.recordForwardResult(["opening"], 10 * SCALE_FACTOR, null);
+      expect(w.reserveCostInEscrow(ORG_ID, "r1", 4, CREDIT_LINE).error).toBeNull();
+      expect(w.reserveCostInEscrow(ORG_ID, "r2", 4, CREDIT_LINE).error).toBeNull();
+      // 10 reported, 8 held in escrows: a third 4-cent request would overdraw.
+      expect(w.reserveCostInEscrow(ORG_ID, "r3", 4, CREDIT_LINE).error?.statusCode).toBe(429);
+      expect(w.getWalletState(ORG_ID).effectiveBalance).toBe(2);
+    });
+  });
+
+  // B5: below-zero decided in the same transaction; dead letters do not block.
+  it("refuses a below-zero handoff without carryDebt inside the wallet", async () => {
+    await runInDurableObject(wallet, (w: any) => {
+      w.directDebit(ORG_ID, 20_000);
+      const refused = w.handoffToExperiential(ORG_ID, false);
+      expect(refused.error).toContain("below zero");
+      expect(w.getWalletState(ORG_ID).migration.handoffAt).toBeNull();
+      expect(w.handoffToExperiential(ORG_ID, true).error).toBeNull();
+    });
+  });
+
+  it("moves past a dead letter and never sends a debit worth under half a nano", async () => {
+    await runInDurableObject(wallet, (w: any) => {
+      w.handoffToExperiential(ORG_ID, false);
+      w.directDebit(ORG_ID, 1);
+      w.addCredits(100, "evt_a");
+      const batch = w.nextForwardBatch(100);
+      const debit = batch.find((m: any) => m.kind === "debit");
+      w.recordForwardResult(["opening"], null, null, [debit.movement_id]);
+      const next = w.nextForwardBatch(100).map((m: any) => m.kind);
+      expect(next).toEqual(["purchase"]);
+      expect(w.getWalletState(ORG_ID).migration.deadLetterMovements).toBe(1);
+      // A sub-nano debit stays open and accumulates instead of being sent.
+      w.directDebit(ORG_ID, 0.00000001); // 100 units
+      expect(w.nextForwardBatch(100).map((m: any) => m.kind)).toEqual(["purchase"]);
+    });
+  });
+
+  // B7: a refund after the handoff is checked against Experiential's balance.
+  it("refuses a refund larger than Experiential's balance", async () => {
+    await runInDurableObject(wallet, (w: any) => {
+      w.handoffToExperiential(ORG_ID, false);
+      // The org spent most of it on Experiential: 5 cents left there.
+      w.recordForwardResult(["opening"], 5 * SCALE_FACTOR, null);
+      expect(w.deductCredits(100, "re_1", ORG_ID).error).toContain("exceeds");
+      expect(w.deductCredits(5, "re_2", ORG_ID).error).toBeNull();
+    });
+  });
+
+  // B5: auto top-off runs on its own clock, even when forwarding fails.
+  it("runs the due top-off check even when forwarding cannot reach Experiential", async () => {
+    await runInDurableObject(wallet, async (w: any) => {
+      await w.ctx.storage.put("org_id", ORG_ID);
+      w.handoffToExperiential(ORG_ID, false);
+      await w.ctx.storage.put("topoff_due_at", Date.now() - 1);
+      await w.alarm(); // this worker has no Experiential billing settings
+      expect(w.getWalletState(ORG_ID).migration.lastForwardError).toContain("not configured");
+      expect(await w.ctx.storage.get("topoff_due_at")).toBeUndefined();
+      // Forwarding retries soon on its own clock.
+      expect(await w.ctx.storage.getAlarm()).not.toBeNull();
     });
   });
 
@@ -166,7 +264,12 @@ describe("wallet forwarder transport", () => {
       );
     }) as typeof fetch;
     const result = await forwardToExperiential(ENV, "ORG-ID", MOVES, fake);
-    expect(result).toEqual({ appliedIds: ["opening"], availableNano: 70, error: null });
+    expect(result).toEqual({
+      appliedIds: ["opening"],
+      rejected: [],
+      availableNano: 70,
+      error: null,
+    });
     const url = new URL(seen!.url);
     expect(url.pathname).toBe("/api/helicone/billing/movements");
     expect(url.searchParams.get("org")).toBe("org-id");
