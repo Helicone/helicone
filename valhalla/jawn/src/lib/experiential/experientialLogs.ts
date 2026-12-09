@@ -14,6 +14,7 @@ import {
   LOG_BODY_BUDGET_BYTES,
   StorageNote,
   postWithRetry,
+  withoutBodies,
 } from "@helicone-package/cost/experiential/heliconeLog";
 import { computeLogMetrics } from "@helicone-package/cost/experiential/logMetrics";
 import { KafkaMessageContents } from "../handlers/HandlerContext";
@@ -130,13 +131,15 @@ export async function sendExperientialLog(
   bodies: { request: string; response: string },
 ): Promise<void> {
   const log = await buildExperientialLog(message, organizationId, bodies);
-  const outcome = await postWithRetry(
-    {
-      EXPERIENTIAL_INGEST_URL: process.env.EXPERIENTIAL_INGEST_URL,
-      EXPERIENTIAL_INGEST_SECRET: process.env.EXPERIENTIAL_INGEST_SECRET,
-    },
-    [log],
-  );
+  const target = {
+    EXPERIENTIAL_INGEST_URL: process.env.EXPERIENTIAL_INGEST_URL,
+    EXPERIENTIAL_INGEST_SECRET: process.env.EXPERIENTIAL_INGEST_SECRET,
+  };
+  let outcome = await postWithRetry(target, [log]);
+  if (outcome === "refused" && log.bodies) {
+    // Refused for its size or shape (413, 400): keep the request row without bodies.
+    outcome = await postWithRetry(target, [withoutBodies(log, "too_large")]);
+  }
   if (outcome !== "delivered") {
     throw new ExperientialDeliveryError(
       `Experiential log ingest did not take request ${log.request_id}: ${outcome}`,

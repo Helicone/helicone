@@ -30,7 +30,7 @@ queues.producers = [
 ]
 # The Experiential log ingest's bounded fallback (src/lib/experiential/ExperientialLogSink.ts).
 queues.consumers = [
-	{ queue = "fallback-queue-dev", max_batch_size = 50, max_batch_timeout = 5, max_retries = 100 },
+	{ queue = "fallback-queue-dev", max_batch_size = 50, max_batch_timeout = 5, max_retries = 100, dead_letter_queue = "fallback-queue-dev-dlq" },
 ]
 
 containers = [
@@ -214,8 +214,12 @@ queues.producers = [
 	{ binding = "FALLBACK_QUEUE", queue = "fallback-queue-prod" },
 ]
 # The Experiential log ingest's bounded fallback (src/lib/experiential/ExperientialLogSink.ts).
+# A message that fails 100 deliveries (about 50 minutes at 30 s) moves to the
+# dead-letter queue, never dropped: create it before the deploy
+# (`wrangler queues create fallback-queue-prod-dlq`), and redrive it by pointing a
+# consumer at it once the ingest is back.
 queues.consumers = [
-	{ queue = "fallback-queue-prod", max_batch_size = 50, max_batch_timeout = 5, max_retries = 100 },
+	{ queue = "fallback-queue-prod", max_batch_size = 50, max_batch_timeout = 5, max_retries = 100, dead_letter_queue = "fallback-queue-prod-dlq" },
 ]
 
 [env.production.vars]
@@ -290,7 +294,7 @@ queues.producers = [
 ]
 # The Experiential log ingest's bounded fallback (src/lib/experiential/ExperientialLogSink.ts).
 queues.consumers = [
-	{ queue = "fallback-queue-staging", max_batch_size = 50, max_batch_timeout = 5, max_retries = 100 },
+	{ queue = "fallback-queue-staging", max_batch_size = 50, max_batch_timeout = 5, max_retries = 100, dead_letter_queue = "fallback-queue-staging-dlq" },
 ]
 
 containers = [

@@ -21,6 +21,10 @@ export function batchOrg(logs: HeliconeLog[]): string | undefined {
     : undefined;
 }
 export const RETRY_DELAYS_MS = [250, 1000, 3000];
+// Each POST is abandoned after this long and counts as retryable: a hung
+// connection must not use up the request's waitUntil budget before the log
+// is parked (review H7, 2026-12-09).
+export const POST_TIMEOUT_MS = 10_000;
 const GZIP_ABOVE_BYTES = 64 * 1024;
 // The platform keeps at most 5 MiB of bodies per log (log_ingest.LOG_BODY_BUDGET_BYTES).
 export const LOG_BODY_BUDGET_BYTES = 5 * 1024 * 1024;
@@ -105,7 +109,13 @@ export interface HeliconeLog {
   storage_note?: StorageNote;
 }
 
-export type PostOutcome = "delivered" | "retryable" | "permanent";
+/**
+ * "refused": the ingest refused the whole POST for its size (413) or its shape
+ * (400). Retrying the same batch cannot succeed, but a smaller batch, or each
+ * log alone, can (the fallback consumer splits it); "permanent" is any other
+ * 4xx (a wrong secret, ingest off for good), which no split fixes.
+ */
+export type PostOutcome = "delivered" | "retryable" | "refused" | "permanent";
 
 export interface IngestTarget {
   EXPERIENTIAL_INGEST_URL?: string;
@@ -144,6 +154,7 @@ export async function postLogs(
   env: IngestTarget,
   logs: HeliconeLog[],
   fetcher: typeof fetch = fetch,
+  timeoutMs: number = POST_TIMEOUT_MS,
 ): Promise<PostOutcome> {
   if (!env.EXPERIENTIAL_INGEST_URL || !env.EXPERIENTIAL_INGEST_SECRET) {
     console.error(
@@ -158,6 +169,7 @@ export async function postLogs(
       `${env.EXPERIENTIAL_INGEST_URL.replace(/\/$/, "")}${INGEST_PATH}`,
       {
         method: "POST",
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${env.EXPERIENTIAL_INGEST_SECRET}`,
@@ -187,9 +199,11 @@ export async function postLogs(
       return "retryable";
     }
     console.error(
-      `Experiential ingest refused a batch: HTTP ${response.status}`,
+      `Experiential ingest refused a batch of ${logs.length}: HTTP ${response.status}`,
     );
-    return "permanent";
+    return response.status === 413 || response.status === 400
+      ? "refused"
+      : "permanent";
   } catch (error) {
     console.error(`Experiential ingest unreachable: ${error}`);
     return "retryable";

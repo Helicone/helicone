@@ -10,18 +10,23 @@
  * key and the Helicone credential stay here).
  *
  * Delivery:
- *   1. up to 4 POSTs (0.25 s, 1 s, 3 s backoff) on a network error, 408, 429
- *      or 5xx; a 2xx is done (a per-log rejection is permanent and logged);
+ *   1. up to 4 POSTs (0.25 s, 1 s, 3 s backoff), each abandoned after 10 s, on
+ *      a timeout, network error, 408, 429 or 5xx; a 2xx is done (a per-log
+ *      rejection is permanent and logged). A 413 or 400 is retried once with
+ *      the bodies removed (storage_note "too_large"); a log refused even then
+ *      is dropped and counted (`experiential_log_dropped`);
  *   2. then the bounded local fallback: the Cloudflare Queue FALLBACK_QUEUE,
- *      whose consumer (index.ts queue()) re-posts in batches with Cloudflare's
- *      own retries and dead-letter queue. A log over the queue's 128 KB message
+ *      whose consumer (index.ts queue()) re-posts in batches of at most 8 MiB
+ *      with Cloudflare's own retries and dead-letter queue (wrangler.toml,
+ *      fallback-queue-<env>-dlq). A refused batch is split until each log is
+ *      posted alone, so one bad log never costs the others. A log over the queue's 128 KB message
  *      limit parks its JSON in REQUEST_AND_RESPONSE_QUEUE_KV for 3 days and the
  *      message carries the key. If even that fails, the metadata alone is queued
  *      (bodies dropped, storage_note "too_large"), so the request row survives.
  *
  * One log per POST on the live path: a Worker may not share a pending promise
  * across requests, so cross-request batching would risk hung requests. The
- * fallback consumer batches (up to 100 logs per POST).
+ * fallback consumer batches (up to 50 messages, 8 MiB of JSON per POST).
  */
 
 import {
@@ -38,6 +43,9 @@ import {
 export * from "@helicone-package/cost/experiential/heliconeLog";
 
 const QUEUE_MESSAGE_LIMIT = 100 * 1024;
+// The fallback consumer's POST cap (JSON characters): the platform takes 16 MiB
+// on the wire and 48 MiB inflated, and a parked log carries up to 5 MiB.
+export const DRAIN_POST_LIMIT = 8 * 1024 * 1024;
 const KV_TTL_SECONDS = 3 * 24 * 3600;
 
 export type LogSinkMode = "sqs" | "experiential" | "both";
@@ -89,7 +97,9 @@ export async function parkLog(
       return true;
     }
     if (env.REQUEST_AND_RESPONSE_QUEUE_KV) {
-      const key = `experiential-log:${log.request_id}`;
+      // The attempt is part of the key: an AI Gateway request's attempts share
+      // its request id, so a parked earlier attempt was overwritten (review M11).
+      const key = parkedKey(log);
       await env.REQUEST_AND_RESPONSE_QUEUE_KV.put(key, json, {
         expirationTtl: KV_TTL_SECONDS,
       });
@@ -118,6 +128,18 @@ export async function parkLog(
   }
 }
 
+/** The KV key of a parked log: its request and attempt. */
+export function parkedKey(log: HeliconeLog): string {
+  return `experiential-log:${log.request_id}:${log.attempt_index ?? "final"}`;
+}
+
+/** A log the ingest refused for good, counted in a line the log pipeline can alert on. */
+export function countDropped(log: HeliconeLog, reason: string): void {
+  console.error(
+    `experiential_log_dropped request_id=${log.request_id} reason=${reason}`
+  );
+}
+
 /** Deliver one finished request's log: POST with retries, else the fallback queue. */
 export async function deliverLog(
   env: IngestEnv,
@@ -125,52 +147,131 @@ export async function deliverLog(
   fetcher: typeof fetch = fetch,
   sleep: Sleep = defaultSleep
 ): Promise<PostOutcome | "parked" | "lost"> {
-  const outcome = await postWithRetry(env, [log], fetcher, sleep);
+  let outcome = await postWithRetry(env, [log], fetcher, sleep);
+  if (outcome === "refused" && log.bodies) {
+    // Too large or refused for its shape: the request row is worth keeping.
+    outcome = await postWithRetry(
+      env,
+      [withoutBodies(log, "too_large")],
+      fetcher,
+      sleep
+    );
+  }
+  if (outcome === "refused") {
+    countDropped(log, "refused");
+    return outcome;
+  }
   if (outcome !== "retryable") {
     return outcome;
   }
   return (await parkLog(env, log)) ? "parked" : "lost";
 }
 
+/** Consecutive slices of ``items`` whose measured JSON stays within ``limit`` characters (at least one each). */
+export function byJsonSize<T>(
+  items: T[],
+  limit: number,
+  measure: (item: T) => unknown = (item) => item
+): T[][] {
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  let size = 0;
+  for (const item of items) {
+    const length = JSON.stringify(measure(item)).length;
+    if (current.length > 0 && size + length > limit) {
+      chunks.push(current);
+      current = [];
+      size = 0;
+    }
+    current.push(item);
+    size += length;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
 /**
- * The fallback queue's consumer: resolve parked logs, POST them as one batch,
- * ack on delivery and retry the whole batch otherwise (Cloudflare redelivers
- * with backoff and dead-letters after max_retries).
+ * POST ``entries`` and settle each one's message; a refused POST is split in
+ * halves until each log goes alone, so only a log refused on its own is dropped.
+ */
+async function postSplitting(
+  env: IngestEnv,
+  entries: { log: HeliconeLog; message: Message<FallbackMessage> }[],
+  fetcher: typeof fetch,
+  done: (message: Message<FallbackMessage>) => void
+): Promise<void> {
+  const outcome = await postLogs(
+    env,
+    entries.map((entry) => entry.log),
+    fetcher
+  );
+  if (outcome === "refused" && entries.length > 1) {
+    const half = Math.ceil(entries.length / 2);
+    await postSplitting(env, entries.slice(0, half), fetcher, done);
+    await postSplitting(env, entries.slice(half), fetcher, done);
+    return;
+  }
+  for (const entry of entries) {
+    if (outcome === "retryable") {
+      entry.message.retry({ delaySeconds: 30 });
+      continue;
+    }
+    if (outcome === "refused" || outcome === "permanent") {
+      countDropped(entry.log, outcome);
+    }
+    done(entry.message);
+  }
+}
+
+/**
+ * The fallback queue's consumer: resolve parked logs, POST them in batches of at
+ * most ``DRAIN_POST_LIMIT`` JSON characters, ack each delivered message and
+ * retry only the ones whose POST failed (Cloudflare redelivers with backoff and,
+ * after max_retries, moves them to the dead-letter queue). A refused POST (413,
+ * 400) is split until each log goes alone; a log refused alone is dropped and
+ * counted. A parked log's KV copy is deleted once its message is settled.
  */
 export async function drainFallbackBatch(
   env: IngestEnv,
   batch: MessageBatch<FallbackMessage>,
   fetcher: typeof fetch = fetch
 ): Promise<void> {
-  const logs: HeliconeLog[] = [];
-  const refs: string[] = [];
+  const entries: { log: HeliconeLog; message: Message<FallbackMessage> }[] = [];
+  const refs = new Map<Message<FallbackMessage>, string>();
   for (const message of batch.messages) {
     const body = message.body;
     if (body?.kind === "experiential-log") {
-      logs.push(body.log);
+      entries.push({ log: body.log, message });
     } else if (body?.kind === "experiential-log-ref") {
       const stored = await env.REQUEST_AND_RESPONSE_QUEUE_KV?.get(body.key);
       if (stored) {
-        logs.push(JSON.parse(stored) as HeliconeLog);
-        refs.push(body.key);
+        entries.push({ log: JSON.parse(stored) as HeliconeLog, message });
+        refs.set(message, body.key);
       } else {
         console.error(
           `Experiential parked log ${body.request_id} expired from KV`
         );
+        message.ack();
       }
+    } else {
+      message.ack();
     }
   }
-  if (logs.length === 0) {
-    batch.ackAll();
-    return;
+  const settled: Message<FallbackMessage>[] = [];
+  const done = (message: Message<FallbackMessage>) => {
+    message.ack();
+    settled.push(message);
+  };
+  for (const chunk of byJsonSize(entries, DRAIN_POST_LIMIT, (entry) => entry.log)) {
+    await postSplitting(env, chunk, fetcher, done);
   }
-  const outcome = await postLogs(env, logs, fetcher);
-  if (outcome === "retryable") {
-    batch.retryAll({ delaySeconds: 30 });
-    return;
-  }
-  batch.ackAll();
   await Promise.all(
-    refs.map((key) => env.REQUEST_AND_RESPONSE_QUEUE_KV?.delete(key))
+    settled
+      .filter((message) => refs.has(message))
+      .map((message) =>
+        env.REQUEST_AND_RESPONSE_QUEUE_KV?.delete(refs.get(message) as string)
+      )
   );
 }

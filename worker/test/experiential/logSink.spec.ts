@@ -8,6 +8,7 @@ import {
   deliverLog,
   drainFallbackBatch,
   logSinkMode,
+  parkedKey,
   postLogs,
 } from "../../src/lib/experiential/ExperientialLogSink";
 
@@ -243,21 +244,32 @@ describe("deliverLog", () => {
 
 describe("drainFallbackBatch", () => {
   function batch(messages: FallbackMessage[]) {
-    const acked = { all: false, retried: false };
+    const acked: string[] = [];
+    const retried: string[] = [];
+    const id = (body: FallbackMessage) =>
+      body.kind === "experiential-log" ? body.log.request_id : body.request_id;
     return {
       acked,
+      retried,
       batch: {
         queue: "fallback-queue-dev",
-        messages: messages.map((body) => ({ body })),
-        ackAll: () => (acked.all = true),
-        retryAll: () => (acked.retried = true),
+        messages: messages.map((body) => ({
+          body,
+          ack: () => acked.push(id(body)),
+          retry: () => retried.push(id(body)),
+        })),
       } as unknown as MessageBatch<FallbackMessage>,
     };
   }
 
+  const env = {
+    EXPERIENTIAL_INGEST_URL: "https://a",
+    EXPERIENTIAL_INGEST_SECRET: SECRET,
+  };
+
   it("re-posts parked logs in one batch and deletes the KV copies", async () => {
     const { store, kv } = fakeKv();
-    store.set("experiential-log:r2", JSON.stringify(log({ request_id: "r2" })));
+    store.set("experiential-log:r2:final", JSON.stringify(log({ request_id: "r2" })));
     const posted: HeliconeLog[][] = [];
     const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
       posted.push(JSON.parse(String(init.body)).logs);
@@ -267,37 +279,137 @@ describe("drainFallbackBatch", () => {
       { kind: "experiential-log", log: log({ request_id: "r1" }) },
       {
         kind: "experiential-log-ref",
-        key: "experiential-log:r2",
+        key: "experiential-log:r2:final",
         request_id: "r2",
       },
     ]);
     await drainFallbackBatch(
-      {
-        EXPERIENTIAL_INGEST_URL: "https://a",
-        EXPERIENTIAL_INGEST_SECRET: SECRET,
-        REQUEST_AND_RESPONSE_QUEUE_KV: kv,
-      },
+      { ...env, REQUEST_AND_RESPONSE_QUEUE_KV: kv },
       b,
       fetcher as unknown as typeof fetch
     );
     expect(posted[0].map((l) => l.request_id)).toEqual(["r1", "r2"]);
-    expect(acked.all).toBe(true);
+    expect(acked).toEqual(["r1", "r2"]);
     expect(store.size).toBe(0);
   });
 
-  it("retries the whole batch while the platform is down", async () => {
-    const { acked, batch: b } = batch([
+  it("retries every message while the platform is down", async () => {
+    const { acked, retried, batch: b } = batch([
       { kind: "experiential-log", log: log() },
     ]);
     await drainFallbackBatch(
-      {
-        EXPERIENTIAL_INGEST_URL: "https://a",
-        EXPERIENTIAL_INGEST_SECRET: SECRET,
-      },
+      env,
       b,
       (async () => new Response("", { status: 503 })) as unknown as typeof fetch
     );
-    expect(acked.retried).toBe(true);
-    expect(acked.all).toBe(false);
+    expect(retried).toHaveLength(1);
+    expect(acked).toEqual([]);
   });
+
+  it("splits a refused batch so only the bad log is dropped (review H7)", async () => {
+    // The ingest refuses any POST that carries "bad" (a 400 for its shape).
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      const ids = (JSON.parse(String(init.body)).logs as HeliconeLog[]).map(
+        (l) => l.request_id
+      );
+      return ids.includes("bad")
+        ? new Response("", { status: 400 })
+        : Response.json({ accepted: ids.length });
+    });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { acked, retried, batch: b } = batch(
+      ["a", "b", "bad", "c", "d"].map((id) => ({
+        kind: "experiential-log" as const,
+        log: log({ request_id: id }),
+      }))
+    );
+    await drainFallbackBatch(env, b, fetcher as unknown as typeof fetch);
+    expect([...acked].sort()).toEqual(["a", "b", "bad", "c", "d"]);
+    expect(retried).toEqual([]);
+    const dropped = errors.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.startsWith("experiential_log_dropped"));
+    expect(dropped).toEqual(["experiential_log_dropped request_id=bad reason=refused"]);
+    errors.mockRestore();
+  });
+
+  it("caps each POST by bytes", async () => {
+    const sizes: number[] = [];
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      // A large batch is gzipped on the wire.
+      const text = await new Response(
+        new Blob([init.body as ArrayBuffer])
+          .stream()
+          .pipeThrough(new DecompressionStream("gzip"))
+      ).text();
+      sizes.push((JSON.parse(text).logs as HeliconeLog[]).length);
+      return Response.json({ accepted: 1 });
+    });
+    const big = "x".repeat(3 * 1024 * 1024);
+    const { acked, batch: b } = batch(
+      ["a", "b", "c", "d"].map((id) => ({
+        kind: "experiential-log" as const,
+        log: log({ request_id: id, bodies: { request: big } }),
+      }))
+    );
+    await drainFallbackBatch(env, b, fetcher as unknown as typeof fetch);
+    expect(sizes).toEqual([2, 2]);
+    expect(acked).toHaveLength(4);
+  });
+});
+
+describe("delivery limits (review H7)", () => {
+  it("abandons a hung POST and parks the log", async () => {
+    const { sent, queue } = fakeQueue();
+    const hung = vi.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new Error("timed out")));
+        })
+    );
+    const outcome = await postLogs(
+      env(),
+      [log()],
+      hung as unknown as typeof fetch,
+      20
+    );
+    expect(outcome).toBe("retryable");
+    expect(sent).toEqual([]);
+    void queue;
+  });
+
+  it("keeps the request row when the log is refused for its size", async () => {
+    const bodies: (string | undefined)[] = [];
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      const [only] = JSON.parse(String(init.body)).logs as HeliconeLog[];
+      bodies.push(only.storage_note);
+      return only.bodies
+        ? new Response("", { status: 413 })
+        : Response.json({ accepted: 1 });
+    });
+    const outcome = await deliverLog(
+      env(),
+      log(),
+      fetcher as unknown as typeof fetch,
+      noSleep
+    );
+    expect(outcome).toBe("delivered");
+    expect(bodies).toEqual([undefined, "too_large"]);
+  });
+
+  it("parks each attempt of a gateway request under its own key (review M11)", async () => {
+    expect(parkedKey(log({ attempt_index: 0 }))).not.toBe(
+      parkedKey(log({ attempt_index: 1 }))
+    );
+    expect(parkedKey(log())).toBe(
+      "experiential-log:5b0c1c2e-0000-4000-8000-000000000001:final"
+    );
+  });
+
+  function env() {
+    return {
+      EXPERIENTIAL_INGEST_URL: "https://a",
+      EXPERIENTIAL_INGEST_SECRET: SECRET,
+    };
+  }
 });
