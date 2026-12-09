@@ -151,6 +151,13 @@ export async function callProvider(props: CallProps): Promise<Response> {
   );
 
   if (
+    targetUrl.hostname.toLowerCase() === "api.perplexity.ai" &&
+    !headersWithExtra.has("x-pplx-integration")
+  ) {
+    headersWithExtra.set("X-Pplx-Integration", "helicone");
+  }
+
+  if (
     originalUrl.host.includes("localhost") ||
     originalUrl.host.includes("127.0.0.1")
   ) {

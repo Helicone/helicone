@@ -32,6 +32,7 @@ const ALLOWED_HEADERS = new Set<string>([
   "http-referer", // OpenRouter attribution
   "x-title", // OpenRouter attribution
   "x-client-name", // Cohere
+  "x-pplx-integration", // Perplexity attribution
 ]);
 
 // Header name prefixes providers and their SDKs use.
