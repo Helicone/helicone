@@ -9597,6 +9597,9 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
         },
         "input": 0.00000125,
         "output": 0.00001,
+        "serviceTierMultipliers": {
+          "priority": 2,
+        },
         "threshold": 0,
         "web_search": 0.01,
       },
