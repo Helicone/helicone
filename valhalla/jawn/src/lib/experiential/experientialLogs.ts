@@ -167,7 +167,7 @@ export async function sendExperientialLog(
   sql: OutboxSql = dbExecute as OutboxSql,
   fetcher: typeof fetch = fetch,
 ): Promise<void> {
-  const log = await buildExperientialLog(message, organizationId, bodies);
+  let log = await buildExperientialLog(message, organizationId, bodies);
   const target = ingestTarget();
   const started = Date.now();
   let outcome = await postWithRetry(
@@ -178,10 +178,12 @@ export async function sendExperientialLog(
     LIVE_DELIVERY_BUDGET_MS,
   );
   if (outcome === "refused" && log.bodies) {
-    // Refused for its size or shape (413, 400): keep the request row without bodies.
+    // Refused for its size or shape (413, 400): the row travels on without the
+    // bodies, here and in the outbox (review 1b W3).
+    log = withoutBodies(log, "too_large");
     outcome = await postWithRetry(
       target,
-      [withoutBodies(log, "too_large")],
+      [log],
       fetcher,
       undefined,
       Math.max(0, LIVE_DELIVERY_BUDGET_MS - (Date.now() - started)),
@@ -194,9 +196,10 @@ export async function sendExperientialLog(
     countDropped(log);
     return;
   }
+  // Text, not jsonb: jsonb refuses a \u0000 inside a body (review 1b W8).
   const parked = await sql(
-    `INSERT INTO public.experiential_log_outbox (organization_id, request_id, payload)
-     VALUES ($1, $2, $3::jsonb)`,
+    `INSERT INTO public.experiential_log_outbox (organization_id, request_id, payload_text)
+     VALUES ($1, $2, $3)`,
     [organizationId, log.request_id, JSON.stringify(log)],
   );
   if (parked.error !== null) {
@@ -218,6 +221,10 @@ export function outboxBackoffSeconds(attempts: number): number {
 }
 
 type OutboxRow = { id: string; payload: HeliconeLog; attempts: number };
+type ClaimedRow = { id: string; payload: string | HeliconeLog; attempts: number };
+// After this many failed deliveries a row stops being retried and is counted
+// (an operator redrives it), so a permanent refusal never retries forever (W8).
+export const OUTBOX_MAX_ATTEMPTS = 100;
 
 /**
  * One drain pass: claim due rows (a lease, SKIP LOCKED, so replicas never share
@@ -228,7 +235,7 @@ export async function drainExperientialOutbox(
   sql: OutboxSql = dbExecute as OutboxSql,
   fetcher: typeof fetch = fetch,
 ): Promise<number> {
-  const claimed = await sql<OutboxRow>(
+  const claimed = await sql<ClaimedRow>(
     `WITH due AS (
        SELECT id FROM public.experiential_log_outbox
         WHERE next_attempt_at <= now()
@@ -238,10 +245,16 @@ export async function drainExperientialOutbox(
      UPDATE public.experiential_log_outbox o
         SET next_attempt_at = now() + make_interval(secs => $2), attempts = o.attempts + 1
        FROM due WHERE o.id = due.id
-     RETURNING o.id::text AS id, o.payload, o.attempts`,
+     RETURNING o.id::text AS id, coalesce(o.payload_text, o.payload::text) AS payload, o.attempts`,
     [OUTBOX_BATCH, OUTBOX_LEASE_SECONDS],
   );
-  const rows = claimed.data ?? [];
+  const rows: OutboxRow[] = (claimed.data ?? []).map((row) => ({
+    ...row,
+    payload:
+      typeof row.payload === "string"
+        ? (JSON.parse(row.payload) as HeliconeLog)
+        : row.payload,
+  }));
   if (rows.length === 0) {
     return 0;
   }
@@ -262,6 +275,8 @@ export async function drainExperientialOutbox(
     for (const row of group) {
       if (outcome === "delivered") {
         done.push(row.id);
+      } else if (outcome === "refused" && row.payload.bodies) {
+        await settle([{ ...row, payload: withoutBodies(row.payload, "too_large") }]);
       } else if (outcome === "refused") {
         countDropped(row.payload);
         done.push(row.id);
@@ -278,6 +293,17 @@ export async function drainExperientialOutbox(
     );
   }
   for (const row of later) {
+    if (row.attempts >= OUTBOX_MAX_ATTEMPTS) {
+      console.error(
+        `experiential_log_dead request_id=${row.payload.request_id} attempts=${row.attempts}`,
+      );
+      await sql(
+        `UPDATE public.experiential_log_outbox SET next_attempt_at = 'infinity'
+          WHERE id = $1::bigint`,
+        [row.id],
+      );
+      continue;
+    }
     await sql(
       `UPDATE public.experiential_log_outbox
           SET next_attempt_at = now() + make_interval(secs => $2)

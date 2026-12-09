@@ -32,7 +32,7 @@ import { normalizeAIGatewayResponse } from "@helicone-package/llm-mapper/transfo
 import { HeliconeProducer } from "../clients/producers/HeliconeProducer";
 import { MessageData } from "../clients/producers/types";
 import { DEFAULT_UUID } from "@helicone-package/llm-mapper/types";
-import { Attempt, EscrowInfo } from "../ai-gateway/types";
+import { Attempt, AttemptFinality, EscrowInfo } from "../ai-gateway/types";
 import {
   IRequestBodyBuffer,
   ValidRequestBody,
@@ -48,6 +48,7 @@ import {
   StorageNote,
   bodiesWithinBudget,
   deliverLog,
+  utf8Bytes,
 } from "../experiential/ExperientialLogSink";
 import {
   LegacyParsedResponse,
@@ -104,6 +105,8 @@ export interface DBLoggableProps {
     escrowInfo?: EscrowInfo;
     // set for all AI Gateway requests (PTB+BYOK)
     attempt?: Attempt;
+    // set for each target of a Helicone-Fallbacks request (gateway router)
+    fallbackFinality?: AttemptFinality;
   };
   timing: {
     startTime: Date;
@@ -183,6 +186,8 @@ export function dbLoggableRequestFromProxyRequest(
     requestReferrer: proxyRequest.requestWrapper.requestReferrer ?? null,
     escrowInfo: proxyRequest.escrowInfo ?? undefined,
     attempt: proxyRequest.requestWrapper.getGatewayAttempt() ?? undefined,
+    fallbackFinality:
+      proxyRequest.requestWrapper.getFallbackFinality() ?? undefined,
   };
 }
 
@@ -811,7 +816,8 @@ export class DBLoggable {
     // An AI Gateway attempt's log waits until the gateway knows whether a later
     // attempt followed (bounded: an unknown outcome counts as final, so no
     // request is ever lost from the requests view).
-    const finality = this.request.attempt?.finality;
+    const finality =
+      this.request.attempt?.finality ?? this.request.fallbackFinality;
     const attemptFinal = finality
       ? await Promise.race([
           finality.final,
@@ -826,12 +832,25 @@ export class DBLoggable {
       Math.random() * 100_000 > facts.percentLog;
 
     const requestSize = await this.request.requestBodyBuffer.bodyLength();
-    const responseSize = facts.rawResponse.length;
+    // UTF-8 bytes, as the platform counts its 5 MiB budget (string length is
+    // UTF-16 units), and every body sent: the native request too when an
+    // OpenAI-format request is shown (review 1b low: logs of ~2.5 to 5 MB lost
+    // their bodies on the server).
+    const responseSize = utf8Bytes(facts.rawResponse);
+    const openAIRequestSize = (() => {
+      const shown = this.request.requestBodyBuffer.getOriginalOpenAIRequest();
+      return shown ? utf8Bytes(shown) : 0;
+    })();
     const withBodies =
       attemptFinal &&
       !sampledOut &&
       !facts.skipBodies &&
-      bodiesWithinBudget([requestSize, responseSize, responseSize]);
+      bodiesWithinBudget([
+        requestSize,
+        openAIRequestSize,
+        responseSize,
+        responseSize,
+      ]);
     let nativeRequest: string | null = null;
     try {
       // Read for the bodies, and for the request model of the metrics unless the

@@ -214,7 +214,8 @@ queues.producers = [
 	{ binding = "FALLBACK_QUEUE", queue = "fallback-queue-prod" },
 ]
 # The Experiential log ingest's bounded fallback (src/lib/experiential/ExperientialLogSink.ts).
-# A message that fails 100 deliveries (about 50 minutes at 30 s) moves to the
+# A message that fails 100 deliveries (about a day: 5 s doubling to 30 s, then to
+# 15 minutes) moves to the
 # dead-letter queue, never dropped: create it before the deploy
 # (`wrangler queues create fallback-queue-prod-dlq`), and redrive it by pointing a
 # consumer at it once the ingest is back. Retries back off to 15 minutes (about a

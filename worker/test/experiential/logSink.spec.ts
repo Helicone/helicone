@@ -11,6 +11,7 @@ import {
   drainRetryDelay,
   parkedKey,
   postLogs,
+  utf8Bytes,
 } from "../../src/lib/experiential/ExperientialLogSink";
 
 const SECRET = "s".repeat(40);
@@ -528,4 +529,132 @@ describe("delivery limits (review H7)", () => {
       EXPERIENTIAL_INGEST_SECRET: SECRET,
     };
   }
+});
+
+describe("review 1b worker findings", () => {
+  const target = {
+    EXPERIENTIAL_INGEST_URL: "https://a",
+    EXPERIENTIAL_INGEST_SECRET: SECRET,
+  };
+
+  function refBatch(body: FallbackMessage) {
+    const calls = { acked: 0, retried: [] as number[] };
+    return {
+      calls,
+      batch: {
+        queue: "fallback-queue-dev",
+        messages: [
+          {
+            body,
+            attempts: 1,
+            ack: () => (calls.acked += 1),
+            retry: (o?: { delaySeconds?: number }) =>
+              calls.retried.push(o?.delaySeconds ?? 0),
+          },
+        ],
+      } as unknown as MessageBatch<FallbackMessage>,
+    };
+  }
+
+  it("W1: a fresh parked reference that misses in KV is retried, not acked", async () => {
+    const { kv } = fakeKv();
+    const { calls, batch: b } = refBatch({
+      kind: "experiential-log-ref",
+      key: "experiential-log:r9:final",
+      request_id: "r9",
+      parked_at: Date.now(),
+    });
+    await drainFallbackBatch({ ...target, REQUEST_AND_RESPONSE_QUEUE_KV: kv }, b);
+    expect(calls.acked).toBe(0);
+    expect(calls.retried).toEqual([60]);
+  });
+
+  it("W1: a reference older than the KV TTL is acked and counted", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { kv } = fakeKv();
+    const { calls, batch: b } = refBatch({
+      kind: "experiential-log-ref",
+      key: "experiential-log:r9:final",
+      request_id: "r9",
+      parked_at: Date.now() - 22 * 24 * 3600 * 1000,
+    });
+    await drainFallbackBatch({ ...target, REQUEST_AND_RESPONSE_QUEUE_KV: kv }, b);
+    expect(calls.acked).toBe(1);
+    expect(errors.mock.calls.map((c) => String(c[0]))).toContain(
+      "experiential_log_dropped request_id=r9 reason=expired"
+    );
+    errors.mockRestore();
+  });
+
+  it("W2: a per-log rejection inside a 200 is counted as a drop", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    await postLogs(
+      target,
+      [log()],
+      (async () =>
+        Response.json({
+          accepted: 0,
+          rejected: [{ index: 0, error: "org_not_linked" }],
+        })) as unknown as typeof fetch
+    );
+    expect(errors.mock.calls.map((c) => String(c[0]))).toContain(
+      "experiential_log_dropped request_id=5b0c1c2e-0000-4000-8000-000000000001 reason=org_not_linked"
+    );
+    errors.mockRestore();
+  });
+
+  it("W3: a log whose bodies were refused is parked without them", async () => {
+    const { sent, queue } = fakeQueue();
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      const [only] = JSON.parse(String(init.body)).logs as HeliconeLog[];
+      // Bodies refused (400); without them the ingest is busy (503).
+      return new Response("", { status: only.bodies ? 400 : 503 });
+    });
+    const outcome = await deliverLog(
+      { ...target, FALLBACK_QUEUE: queue },
+      log(),
+      fetcher as unknown as typeof fetch,
+      noSleep
+    );
+    expect(outcome).toBe("parked");
+    const parked = sent[0] as { kind: "experiential-log"; log: HeliconeLog };
+    expect(parked.log.bodies).toBeUndefined();
+    expect(parked.log.storage_note).toBe("too_large");
+  });
+
+  it("W3: the consumer resends a log refused alone without its bodies before dropping it", async () => {
+    const posted: (HeliconeLog["bodies"] | undefined)[] = [];
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      const [only] = JSON.parse(String(init.body)).logs as HeliconeLog[];
+      posted.push(only.bodies);
+      return only.bodies
+        ? new Response("", { status: 413 })
+        : Response.json({ accepted: 1 });
+    });
+    const { calls, batch: b } = refBatch({ kind: "experiential-log", log: log() });
+    await drainFallbackBatch(target, b, fetcher as unknown as typeof fetch);
+    expect(posted).toHaveLength(2);
+    expect(posted[1]).toBeUndefined();
+    expect(calls.acked).toBe(1);
+  });
+
+  it("W4: retries reuse one encoded body", async () => {
+    const bodies = new Set<unknown>();
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      bodies.add(init.body);
+      return new Response("", { status: 503 });
+    });
+    await deliverLog(
+      target,
+      log({ bodies: { request: "x".repeat(200_000) } }),
+      fetcher as unknown as typeof fetch,
+      noSleep
+    );
+    expect(fetcher.mock.calls.length).toBeGreaterThan(1);
+    expect(bodies.size).toBe(1);
+  });
+
+  it("W6: the queue limit is measured in bytes", () => {
+    expect(utf8Bytes("日本語")).toBe(9);
+  });
 });
