@@ -35,6 +35,12 @@ const canopywaveAuthExpectations = {
   },
 };
 
+const synap402AuthExpectations = {
+  headers: {
+    Authorization: /^Bearer /,
+  },
+};
+
 describe("Alibaba Registry Tests", () => {
   beforeEach(() => {
     // Clear all mocks between tests
@@ -2966,6 +2972,84 @@ describe("Alibaba Registry Tests", () => {
               },
             ],
             finalStatus: 200,
+          },
+        }));
+    });
+
+    describe("qwen3-coder-30b-a3b-instruct with Synap402 Provider", () => {
+      it("should handle synap402 provider", () =>
+        runGatewayTest({
+          model: "qwen3-coder-30b-a3b-instruct/synap402",
+          expected: {
+            providers: [
+              {
+                url: "https://synap402.com/v1/chat/completions",
+                response: "success",
+                model: "qwen3-coder-30b",
+                data: createOpenAIMockResponse("qwen3-coder-30b"),
+                expects: synap402AuthExpectations,
+              },
+            ],
+            finalStatus: 200,
+          },
+        }));
+
+      it("should pass tools through to synap402", () =>
+        runGatewayTest({
+          model: "qwen3-coder-30b-a3b-instruct/synap402",
+          request: {
+            body: {
+              messages: [{ role: "user", content: "What's the weather?" }],
+              tools: [
+                {
+                  type: "function",
+                  function: {
+                    name: "get_weather",
+                    description: "Get current weather",
+                    parameters: {
+                      type: "object",
+                      properties: {
+                        location: { type: "string" },
+                      },
+                      required: ["location"],
+                    },
+                  },
+                },
+              ],
+              tool_choice: "auto",
+              max_tokens: 1000,
+            },
+          },
+          expected: {
+            providers: [
+              {
+                url: "https://synap402.com/v1/chat/completions",
+                response: "success",
+                model: "qwen3-coder-30b",
+                data: createOpenAIMockResponse("qwen3-coder-30b"),
+                expects: {
+                  ...synap402AuthExpectations,
+                  bodyContains: ["tools", "tool_choice", "get_weather", "max_tokens"],
+                },
+              },
+            ],
+            finalStatus: 200,
+          },
+        }));
+
+      it("should handle synap402 provider failure", () =>
+        runGatewayTest({
+          model: "qwen3-coder-30b-a3b-instruct/synap402",
+          expected: {
+            providers: [
+              {
+                url: "https://synap402.com/v1/chat/completions",
+                response: "failure",
+                statusCode: 500,
+                errorMessage: "Synap402 service unavailable",
+              },
+            ],
+            finalStatus: 500,
           },
         }));
     });

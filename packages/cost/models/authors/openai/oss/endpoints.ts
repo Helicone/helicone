@@ -152,6 +152,34 @@ export const endpoints = {
       "*": {},
     },
   },
+  "gpt-oss-20b:synap402": {
+    providerModelId: "gpt-oss-20b",
+    provider: "synap402",
+    author: "openai",
+    pricing: [
+      {
+        threshold: 0,
+        input: 0.000000017, // $0.017 per 1M input tokens
+        output: 0.000000085, // $0.085 per 1M output tokens
+      },
+    ],
+    contextLength: 131_072,
+    maxCompletionTokens: 131_072,
+    supportedParameters: [
+      "tools",
+      "tool_choice",
+      "max_tokens",
+      "temperature",
+      "top_p",
+      "stop",
+      "response_format",
+      "structured_outputs",
+    ],
+    ptbEnabled: false,
+    endpointConfigs: {
+      "*": {},
+    },
+  },
   "gpt-oss-120b:openrouter": {
     provider: "openrouter",
     author: "openai",
