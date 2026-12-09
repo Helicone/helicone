@@ -367,6 +367,34 @@ export const endpoints = {
       "*": {},
     },
   },
+  "qwen3-coder-30b-a3b-instruct:synap402": {
+    providerModelId: "qwen3-coder-30b",
+    provider: "synap402",
+    author: "alibaba",
+    pricing: [
+      {
+        threshold: 0,
+        input: 0.0000000675, // $0.0675 per 1M input tokens
+        output: 0.00000027, // $0.27 per 1M output tokens
+      },
+    ],
+    contextLength: 131_072,
+    maxCompletionTokens: 131_072,
+    supportedParameters: [
+      "tools",
+      "tool_choice",
+      "max_tokens",
+      "temperature",
+      "top_p",
+      "stop",
+      "response_format",
+      "structured_outputs",
+    ],
+    ptbEnabled: false,
+    endpointConfigs: {
+      "*": {},
+    },
+  },
 } satisfies Partial<
   Record<`${Qwen3ModelName}:${ModelProviderName}`, ModelProviderConfig>
 >;
