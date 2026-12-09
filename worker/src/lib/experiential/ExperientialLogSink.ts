@@ -18,8 +18,9 @@
  *      counted (`experiential_log_dropped`). Anything else is parked;
  *   2. then the bounded local fallback: the Cloudflare Queue FALLBACK_QUEUE,
  *      whose consumer (index.ts queue()) re-posts in batches of at most 8 MiB.
- *      A message that does not land is retried after 30 s doubling to 15 min
- *      (about a day over max_retries = 100), then moved to the dead-letter
+ *      A message that does not land is retried after 5 s doubling to 30 s for
+ *      its first 12 deliveries, then doubling to 15 min (about a day over
+ *      max_retries = 100), then moved to the dead-letter
  *      queue (wrangler.toml, fallback-queue-<env>-dlq). Only a log refused on
  *      its own (413, 400) is dropped; a 401, 403 or 404 is retried like a 5xx. A refused batch is split until each log is
  *      posted alone, so one bad log never costs the others. A log over the queue's 128 KB message
@@ -52,17 +53,32 @@ export const DRAIN_POST_LIMIT = 8 * 1024 * 1024;
 // The live path's whole POST budget, well inside waitUntil's 30 s (the request's
 // own logging work runs in the same window before this starts).
 export const LIVE_DELIVERY_BUDGET_MS = 12_000;
-// The consumer's retry delay: 30 s doubling per delivery, capped at 15 minutes,
-// so max_retries = 100 keeps retrying for about a day before the dead-letter queue.
-export const DRAIN_RETRY_BASE_SECONDS = 30;
+// The consumer's retry delay: 5 s doubling to 30 s for the first deliveries,
+// so a log parked during an outage of a few minutes lands within ~30 s of its
+// end (preview pr-903800 rerun, 2026-12-09: with 30 s doubling, a 2 minute S3
+// block left rows up to 84 s late after recovery); from the 13th delivery on
+// it doubles to 15 minutes, so max_retries = 100 still covers about a day.
+export const DRAIN_RETRY_BASE_SECONDS = 5;
+export const DRAIN_RETRY_FAST_SECONDS = 30;
+export const DRAIN_RETRY_FAST_DELIVERIES = 12;
 export const DRAIN_RETRY_MAX_SECONDS = 15 * 60;
 
 /** The redelivery delay of a message that has been delivered ``attempts`` times. */
 export function drainRetryDelay(attempts: number): number {
-  const doublings = Math.max(0, Math.min(attempts - 1, 10));
-  return Math.min(DRAIN_RETRY_MAX_SECONDS, DRAIN_RETRY_BASE_SECONDS * 2 ** doublings);
+  if (attempts <= DRAIN_RETRY_FAST_DELIVERIES) {
+    const doublings = Math.max(0, attempts - 1);
+    return Math.min(DRAIN_RETRY_FAST_SECONDS, DRAIN_RETRY_BASE_SECONDS * 2 ** doublings);
+  }
+  const doublings = Math.min(attempts - DRAIN_RETRY_FAST_DELIVERIES, 10);
+  return Math.min(DRAIN_RETRY_MAX_SECONDS, DRAIN_RETRY_FAST_SECONDS * 2 ** doublings);
 }
-const KV_TTL_SECONDS = 3 * 24 * 3600;
+// A parked large log outlives the dead-letter queue's 14-day retention plus a
+// week to redrive it (review 1b W1: a 3-day TTL acked a redriven message as
+// expired).
+export const KV_TTL_SECONDS = 21 * 24 * 3600;
+// A KV write can read as a miss for about a minute at another location: a
+// reference younger than the TTL that misses is retried, never acked.
+export const KV_MISS_RETRY_SECONDS = 60;
 
 export type LogSinkMode = "sqs" | "experiential" | "both";
 
@@ -90,7 +106,18 @@ export function experientialLogEnv(env: Env): ExperientialLogEnv {
 
 export type FallbackMessage =
   | { kind: "experiential-log"; log: HeliconeLog }
-  | { kind: "experiential-log-ref"; key: string; request_id: string };
+  | {
+      kind: "experiential-log-ref";
+      key: string;
+      request_id: string;
+      // When it was parked (ms since the epoch); older messages lack it.
+      parked_at?: number;
+    };
+
+/** UTF-8 bytes of a string (the queue's 128 KB limit is in bytes, not UTF-16 units). */
+export function utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
 
 /** Park a log in the bounded fallback (queue, with KV for a large one). */
 export async function parkLog(
@@ -105,7 +132,9 @@ export async function parkLog(
   }
   const json = JSON.stringify(log);
   try {
-    if (json.length <= QUEUE_MESSAGE_LIMIT) {
+    // Bytes, not UTF-16 units: a CJK log under the limit in units can be over it
+    // in bytes (review 1b W6).
+    if (utf8Bytes(json) <= QUEUE_MESSAGE_LIMIT) {
       await env.FALLBACK_QUEUE.send({
         kind: "experiential-log",
         log,
@@ -123,6 +152,7 @@ export async function parkLog(
         kind: "experiential-log-ref",
         key,
         request_id: log.request_id,
+        parked_at: Date.now(),
       } satisfies FallbackMessage);
       return true;
     }
@@ -176,12 +206,15 @@ export async function deliverLog(
   budgetMs: number = LIVE_DELIVERY_BUDGET_MS
 ): Promise<PostOutcome | "parked" | "lost"> {
   const started = Date.now();
-  let outcome = await postWithRetry(env, [log], fetcher, sleep, budgetMs);
-  if (outcome === "refused" && log.bodies) {
-    // Too large or refused for its shape: the request row is worth keeping.
+  let sending = log;
+  let outcome = await postWithRetry(env, [sending], fetcher, sleep, budgetMs);
+  if (outcome === "refused" && sending.bodies) {
+    // Too large or refused for its shape: the request row is worth keeping,
+    // and from here on it travels without the bodies the ingest refused.
+    sending = withoutBodies(sending, "too_large");
     outcome = await postWithRetry(
       env,
-      [withoutBodies(log, "too_large")],
+      [sending],
       fetcher,
       sleep,
       Math.max(0, budgetMs - (Date.now() - started))
@@ -191,12 +224,14 @@ export async function deliverLog(
     return outcome;
   }
   if (outcome === "refused") {
-    countDropped(log, "refused");
+    countDropped(sending, "refused");
     return outcome;
   }
   // Retryable, or any other refusal (a rotated secret, a route not yet up):
   // never dropped here, the queue retries it and dead-letters what never lands.
-  return (await parkLog(env, log)) ? "parked" : "lost";
+  // A log whose bodies were refused is parked without them (review 1b W3: the
+  // original was parked, refused again alone, and dropped whole).
+  return (await parkLog(env, sending)) ? "parked" : "lost";
 }
 
 /** Consecutive slices of ``items`` whose measured JSON stays within ``limit`` characters (at least one each). */
@@ -250,8 +285,18 @@ async function postSplitting(
       done(entry.message);
       continue;
     }
+    if (outcome === "refused" && entry.log.bodies) {
+      // Refused alone with its bodies: the row is still worth sending without them.
+      await postSplitting(
+        env,
+        [{ log: withoutBodies(entry.log, "too_large"), message: entry.message }],
+        fetcher,
+        done
+      );
+      continue;
+    }
     if (outcome === "refused") {
-      // Refused on its own (413 or 400): no retry can land it.
+      // Refused on its own even without bodies (413 or 400): no retry can land it.
       countDropped(entry.log, outcome);
       done(entry.message);
       continue;
@@ -287,10 +332,15 @@ export async function drainFallbackBatch(
       if (stored) {
         entries.push({ log: JSON.parse(stored) as HeliconeLog, message });
         refs.set(message, body.key);
+      } else if (
+        body.parked_at === undefined ||
+        Date.now() - body.parked_at < KV_TTL_SECONDS * 1000
+      ) {
+        // A fresh write not yet visible here (KV is eventually consistent):
+        // retried, never acked as gone (review 1b W1).
+        message.retry({ delaySeconds: KV_MISS_RETRY_SECONDS });
       } else {
-        console.error(
-          `Experiential parked log ${body.request_id} expired from KV`
-        );
+        countDropped({ request_id: body.request_id } as HeliconeLog, "expired");
         message.ack();
       }
     } else {

@@ -116,7 +116,11 @@ describe("sendExperientialLog", () => {
       }
       if (query.trimStart().startsWith("UPDATE")) {
         const row = rows.find((r) => r.id === Number(parameters[0]));
-        if (row) row.due = Date.now() + Number(parameters[1]) * 1000;
+        if (row) {
+          row.due = query.includes("'infinity'")
+            ? Number.POSITIVE_INFINITY
+            : Date.now() + Number(parameters[1]) * 1000;
+        }
         return { data: [], error: null };
       }
       throw new Error(`unexpected query ${query}`);
@@ -150,7 +154,34 @@ describe("sendExperientialLog", () => {
     expect(rows).toHaveLength(0);
   }, 20_000);
 
-  it("backs off from 30 s to 15 minutes", () => {
-    expect([1, 2, 3, 30].map(outboxBackoffSeconds)).toEqual([30, 60, 120, 900]);
+  it("W3: a log whose bodies were refused is parked without them", async () => {
+    const { rows, sql } = fakeOutbox();
+    const refusingBodies = (async (_url: string, init: RequestInit) => {
+      const [only] = JSON.parse(String(init.body)).logs;
+      return new Response("", { status: only.bodies ? 413 : 503 });
+    }) as unknown as typeof fetch;
+    await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, sql, refusingBodies);
+    expect(rows).toHaveLength(1);
+    const parked = rows[0].payload as { bodies?: unknown; storage_note?: string };
+    expect(parked.bodies).toBeUndefined();
+    expect(parked.storage_note).toBe("too_large");
+  }, 20_000);
+
+  it("W8: a row that keeps failing stops after the attempt cap, counted", async () => {
+    const errors = jest.spyOn(console, "error").mockImplementation(() => {});
+    const { rows, sql } = fakeOutbox();
+    await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, sql, down);
+    rows[0].attempts = 99;
+    rows[0].due = 0;
+    await drainExperientialOutbox(sql, down);
+    expect(rows[0].due).toBe(Number.POSITIVE_INFINITY);
+    expect(errors.mock.calls.map((c) => String(c[0]))).toContain(
+      "experiential_log_dead request_id=req-1 attempts=100",
+    );
+    errors.mockRestore();
+  }, 20_000);
+
+  it("retries fast first, then backs off to 15 minutes", () => {
+    expect([1, 2, 3, 4, 12, 13, 30].map(outboxBackoffSeconds)).toEqual([5, 10, 20, 30, 30, 60, 900]);
   });
 });

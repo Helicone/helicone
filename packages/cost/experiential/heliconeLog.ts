@@ -134,6 +134,17 @@ export function withoutBodies(
   return { ...rest, storage_note: note };
 }
 
+/** A batch's POST body, encoded once and reused by every retry (review 1b W4). */
+export interface EncodedLogs {
+  body: BodyInit;
+  gzip: boolean;
+}
+
+/** Encode a batch once: the JSON, gzipped when large. */
+export async function encodeLogs(logs: HeliconeLog[]): Promise<EncodedLogs> {
+  return encode(JSON.stringify({ logs }));
+}
+
 async function encode(
   payload: string,
 ): Promise<{ body: BodyInit; gzip: boolean }> {
@@ -155,6 +166,7 @@ export async function postLogs(
   logs: HeliconeLog[],
   fetcher: typeof fetch = fetch,
   timeoutMs: number = POST_TIMEOUT_MS,
+  encoded?: EncodedLogs,
 ): Promise<PostOutcome> {
   if (!env.EXPERIENTIAL_INGEST_URL || !env.EXPERIENTIAL_INGEST_SECRET) {
     console.error(
@@ -164,7 +176,7 @@ export async function postLogs(
   }
   const org = batchOrg(logs);
   try {
-    const { body, gzip } = await encode(JSON.stringify({ logs }));
+    const { body, gzip } = encoded ?? (await encodeLogs(logs));
     const response = await fetcher(
       `${env.EXPERIENTIAL_INGEST_URL.replace(/\/$/, "")}${INGEST_PATH}`,
       {
@@ -184,9 +196,10 @@ export async function postLogs(
         rejected?: { index: number; error: string }[];
       } | null;
       for (const rejection of result?.rejected ?? []) {
-        // Content-free: the index and the code only.
+        // A per-log refusal inside a 200 is a lost log, counted like every
+        // other drop (review 1b W2). Content-free: the id and the code only.
         console.error(
-          `Experiential ingest rejected log ${logs[rejection.index]?.request_id}: ${rejection.error}`,
+          `experiential_log_dropped request_id=${logs[rejection.index]?.request_id} reason=${rejection.error}`,
         );
       }
       return "delivered";
@@ -231,7 +244,8 @@ export async function postWithRetry(
   const deadline = budgetMs === undefined ? undefined : now() + budgetMs;
   const left = () =>
     deadline === undefined ? POST_TIMEOUT_MS : Math.min(POST_TIMEOUT_MS, deadline - now());
-  let outcome = await postLogs(env, logs, fetcher, left());
+  const encoded = await encodeLogs(logs);
+  let outcome = await postLogs(env, logs, fetcher, left(), encoded);
   for (const delay of RETRY_DELAYS_MS) {
     if (outcome !== "retryable") {
       return outcome;
@@ -240,7 +254,7 @@ export async function postWithRetry(
       return outcome;
     }
     await sleep(delay);
-    outcome = await postLogs(env, logs, fetcher, left());
+    outcome = await postLogs(env, logs, fetcher, left(), encoded);
   }
   return outcome;
 }

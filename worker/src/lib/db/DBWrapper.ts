@@ -3,12 +3,22 @@ import { hash } from "../..";
 import { Database } from "../../../supabase/database.types";
 import { getProviderKeyFromProxyCache } from "../RequestWrapper";
 import { AuthParams } from "../dbLogger/DBLoggable";
-import { SecureCacheEnv, getAndStoreInCache } from "../util/cache/secureCache";
+import {
+  SecureCacheEnv,
+  getAndStoreInCache,
+  getFromCache,
+  storeInCache,
+} from "../util/cache/secureCache";
 import {
   AUTH_CACHE_TTL_SECONDS,
   CACHE_KEY_PREFIXES,
 } from "../util/cache/cacheKeys";
 import { Result, err, ok } from "../util/results";
+import {
+  LOGGING_AUTH_PREFIX,
+  LOGGING_AUTH_TTL_SECONDS,
+  withLoggingFallback,
+} from "./loggingAuth";
 import { RateLimiter } from "../clients/RequestRateLimiter";
 
 export interface InternalAuthParams {
@@ -268,6 +278,27 @@ export class DBWrapper {
 
     this.authParams = authParams.data;
     return authParams;
+  }
+
+  /**
+   * The key's org for LOGGING a request that was already served, never for
+   * authorization: the live lookup, else the last org this key logged under
+   * (kept a week, rewritten at most hourly). When Helicone's Postgres or
+   * PostgREST cannot answer, the live lookup fails and the log used to be
+   * dropped while the request itself was served (verify 3 rerun, 2026-12-09:
+   * 832 of 1,440 logs lost over the 2 minutes PostgREST took to reconnect).
+   */
+  async getAuthParamsForLogging(): Promise<Result<AuthParams, string>> {
+    const fresh = await this.getAuthParams();
+    const key = `${LOGGING_AUTH_PREFIX}${(
+      await hash(JSON.stringify(this.auth))
+    ).substring(0, 32)}`;
+    return await withLoggingFallback(fresh, {
+      read: () =>
+        getFromCache({ key, env: this.secureCacheEnv, useMemoryCache: false }),
+      write: (value) =>
+        storeInCache(key, value, this.secureCacheEnv, LOGGING_AUTH_TTL_SECONDS, false),
+    });
   }
 
   async getAllRateLimitPolicies(): Promise<Result<RateLimitPolicy[], string>> {

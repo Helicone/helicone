@@ -38,7 +38,7 @@ import {
 import { Result, err, ok } from "./util/results";
 import { parseJSXObject } from "@helicone/prompts";
 import { HELICONE_API_KEY_REGEX } from "./util/apiKeyRegex";
-import { Attempt } from "./ai-gateway/types";
+import { Attempt, AttemptFinality } from "./ai-gateway/types";
 import { DataDogClient, getDataDogClient } from "./monitoring/DataDogClient";
 import {
   IRequestBodyBuffer,
@@ -741,9 +741,23 @@ export class RequestWrapper {
     await this.requestBodyBuffer.tempSetBody(body);
   }
 
+  /**
+   * The finality of the Helicone-Fallbacks target being forwarded now (gateway
+   * router): each target Helicone logged is its own attempt of one request id.
+   */
+  setFallbackFinality(finality: AttemptFinality | undefined): void {
+    this.fallbackFinality = finality;
+  }
+
+  getFallbackFinality(): AttemptFinality | undefined {
+    return this.fallbackFinality;
+  }
+
   setGatewayAttempt(attempt: Attempt): void {
     this.gatewayAttempt = attempt;
   }
+
+  private fallbackFinality: AttemptFinality | undefined;
 
   getGatewayAttempt(): Attempt | undefined {
     return this.gatewayAttempt;
