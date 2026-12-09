@@ -97,8 +97,10 @@ export class ClickhouseClientWrapper {
         values: rows.map((row) => ({ ...row, organization_id })),
         format: "JSONEachRow",
         http_headers: clickhouseOrgHeaders(organization_id),
+        // Synchronous: the table's constraint checks the organization header
+        // (Experiential ClickHouse 0097), and an async insert's flush has none.
         clickhouse_settings: {
-          async_insert: 1,
+          async_insert: 0,
           wait_end_of_query: 1,
           ...settings,
         } as ClickHouseSettings,
@@ -143,8 +145,11 @@ export class ClickhouseClientWrapper {
         // where a query processing error occurred after the response code
         // and HTTP headers were sent to the client.
         // See https://clickhouse.com/docs/en/interfaces/http/#response-buffering
+        // On Experiential's ClickHouse the three tables jawn writes check the
+        // organization header (0097), which an async insert's flush does not
+        // carry: those writes are synchronous (they are few and small).
         clickhouse_settings: {
-          async_insert: 1,
+          async_insert: this.backend === "experiential" ? 0 : 1,
           wait_end_of_query: 1,
           ...scope,
         } as ClickHouseSettings,
