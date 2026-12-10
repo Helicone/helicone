@@ -6,15 +6,15 @@
  * - ExperientialOrgHandler replaces AuthenticationHandler. The queue message
  *   carries no caller credential (the worker authenticated the caller and
  *   Experiential's ingest authenticated the worker), so the organization is
- *   the one the log was stored under, loaded through the same auth client and
- *   cache AuthenticationHandler uses after a key check.
+ *   the one the log was stored under, read by id and mapped as the auth
+ *   clients map it, cached as AuthenticationHandler caches it.
  * - MessageBodiesHandler replaces S3ReaderHandler. The raw bodies travel with
  *   the message (Helicone's raw S3 object: what the worker uploaded), so there
  *   is no S3 read; a log with no stored bodies continues with none, as
  *   S3ReaderHandler did on a missing object.
  */
-import { getHeliconeAuthClient } from "../../packages/common/auth/server/AuthClientFactory";
 import { AuthParams, OrgParams } from "../../packages/common/auth/types";
+import { dbExecute } from "../shared/db/dbExecute";
 import { PromiseGenericResult, err, ok } from "../../packages/common/result";
 import { getAndStoreInCache } from "../cache/staticMemCache";
 import { AbstractLogHandler } from "../handlers/AbstractLogHandler";
@@ -30,14 +30,40 @@ export type OrganizationLoader = (
   authParams: AuthParams
 ) => PromiseGenericResult<OrgParams>;
 
+/**
+ * The organization's OrgParams, mapped as the auth clients map them
+ * (BetterAuthWrapper / SupabaseAuthWrapper uncachedGetOrganization), but read by
+ * id alone: those join the authenticated key's user as a member, and the
+ * consumer has no user (the preview proof caught it: every message failed with
+ * an empty org id).
+ */
 async function loadOrganization(
   authParams: AuthParams
 ): PromiseGenericResult<OrgParams> {
-  const result = await getHeliconeAuthClient().getOrganization(authParams);
-  if (result.error || !result.data) {
-    return err(`Organization not found: ${result.error}`);
+  const result = await dbExecute<{
+    id: string;
+    tier: string | null;
+    percent_to_log: number | null;
+    has_onboarded: boolean | null;
+    has_integrated: boolean | null;
+    free_limit_exceeded: string | null;
+  }>(
+    `SELECT id, tier, percent_to_log, has_onboarded, has_integrated, free_limit_exceeded
+     FROM organization WHERE id = $1 AND soft_delete = false LIMIT 1`,
+    [authParams.organizationId]
+  );
+  const row = result.data?.[0];
+  if (result.error || !row) {
+    return err(`Organization not found: ${result.error ?? authParams.organizationId}`);
   }
-  return ok(result.data);
+  return ok({
+    tier: row.tier ?? "free",
+    id: row.id,
+    percentLog: row.percent_to_log ?? 100_000,
+    has_onboarded: row.has_onboarded ?? false,
+    has_integrated: row.has_integrated ?? false,
+    freeLimitExceeded: row.free_limit_exceeded ?? null,
+  });
 }
 
 export class ExperientialOrgHandler extends AbstractLogHandler {
