@@ -30,6 +30,10 @@ import {
   experientialLogsEnabled,
   startExperientialOutboxDrain,
 } from "./lib/experiential/experientialLogs";
+import {
+  experientialConsumerQueueUrl,
+  startExperientialConsumer,
+} from "./lib/experiential/experientialConsumer";
 import { IS_ON_PREM } from "./constants/IS_ON_PREM";
 import { toExpressRequest } from "./utils/expressHelpers";
 import { webSocketControlPlaneServer } from "./controlPlane/controlPlane";
@@ -294,6 +298,19 @@ if (experientialLogsEnabled()) {
   startExperientialOutboxDrain();
 }
 
+// Helicone's log consumer side effects (webhooks, PostHog, Segment, evaluators,
+// ...) for logs Experiential stored: lib/experiential/experientialConsumer.ts.
+const consumerQueueUrl = experientialConsumerQueueUrl();
+if (consumerQueueUrl !== undefined && !isExperientialClickhouse()) {
+  throw new Error(
+    "EXPERIENTIAL_CONSUMER_QUEUE_URL needs CLICKHOUSE_BACKEND=experiential"
+  );
+}
+const experientialConsumer =
+  consumerQueueUrl === undefined
+    ? undefined
+    : startExperientialConsumer(consumerQueueUrl);
+
 server.on("upgrade", async (req, socket, head) => {
   const { data: requestWrapper, error: requestWrapperErr } =
     await RequestWrapper.create(toExpressRequest(req));
@@ -354,6 +371,14 @@ async function gracefulShutdown(signal: string) {
   }
   // Idle keep-alive sockets would hold close() open: ask clients to reconnect.
   server.closeIdleConnections?.();
+  // The consumer finishes the batch it holds, for at most 25 s (an unfinished
+  // one is redelivered after its visibility timeout).
+  if (experientialConsumer) {
+    await Promise.race([
+      experientialConsumer.stop(),
+      new Promise((resolve) => setTimeout(resolve, 25_000)),
+    ]);
+  }
 
   server.close(async () => {
     console.log("HTTP server closed.");

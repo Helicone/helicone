@@ -131,15 +131,23 @@ export class LoggingHandler extends AbstractLogHandler {
   private requestStore: VersionedRequestStore;
   private s3Client: S3Client;
 
+  // On Experiential's log consumer the request row, the cache metric and the
+  // processed body object are already Experiential's store (its ingest wrote
+  // them): only the Postgres half runs (the organization's integrated flag and
+  // Prompt 2025 inputs).
+  private readonly postgresOnly: boolean;
+
   constructor(
     logStore: LogStore,
     requestStore: VersionedRequestStore,
-    s3Client: S3Client
+    s3Client: S3Client,
+    options: { postgresOnly?: boolean } = {}
   ) {
     super();
     this.logStore = logStore;
     this.requestStore = requestStore;
     this.s3Client = s3Client;
+    this.postgresOnly = options.postgresOnly === true;
     this.batchPayload = {
       responses: [],
       requests: [],
@@ -289,10 +297,11 @@ export class LoggingHandler extends AbstractLogHandler {
       }
     >
   > {
+    const skipped = Promise.resolve(ok("Experiential's store holds it"));
     const [pgResult, s3Result, chResult] = await Promise.all([
       this.logStore.insertLogBatch(this.batchPayload),
-      this.uploadToS3(),
-      this.logToClickhouse(),
+      this.postgresOnly ? skipped : this.uploadToS3(),
+      this.postgresOnly ? skipped : this.logToClickhouse(),
     ]);
 
     if (pgResult.error) {

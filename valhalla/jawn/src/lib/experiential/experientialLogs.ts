@@ -13,6 +13,7 @@ import {
   HeliconeLog,
   LOG_BODY_BUDGET_BYTES,
   StorageNote,
+  consumerMessage,
   postLogs,
   postWithRetry,
   redeliveryDelaySeconds,
@@ -27,8 +28,33 @@ import {
   processLogBodies,
 } from "../shared/bodyProcessors/processLogBodies";
 
-export function experientialLogsEnabled(): boolean {
-  return (process.env.LOG_SINK ?? "").trim().toLowerCase() === "experiential";
+/**
+ * ``LOG_SINK`` for jawn's async-log routes, as the worker reads it: "sqs" (the
+ * default: S3 upload plus queue message), "both" (that, then the same log to
+ * Experiential's ingest as a shadow; the queue path stays authoritative, so
+ * async logs follow the worker's shadow then switch steps), "experiential"
+ * (the ingest only). Anything else is refused at boot (index.ts).
+ */
+export type LogSinkMode = "sqs" | "both" | "experiential";
+
+export function logSinkMode(
+  env: NodeJS.ProcessEnv = process.env,
+): LogSinkMode {
+  const value = (env.LOG_SINK ?? "").trim().toLowerCase();
+  if (value === "" || value === "sqs") {
+    return "sqs";
+  }
+  if (value === "both" || value === "experiential") {
+    return value;
+  }
+  throw new Error(`Unknown LOG_SINK: ${value}`);
+}
+
+/** Whether async logs go to Experiential's ingest at all ("both" or "experiential"). */
+export function experientialLogsEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return logSinkMode(env) !== "sqs";
 }
 
 export class ExperientialDeliveryError extends Error {}
@@ -38,6 +64,7 @@ export async function buildExperientialLog(
   message: KafkaMessageContents,
   organizationId: string,
   bodies: { request: string; response: string },
+  forConsumer = false,
 ): Promise<HeliconeLog> {
   const { request, response } = message.log;
   const meta = message.heliconeMeta;
@@ -125,6 +152,9 @@ export async function buildExperientialLog(
           }
         : undefined,
     storage_note: storageNote,
+    // Not also on Helicone's queue: jawn's consumer on Experiential's side runs
+    // this log's side effects (webhooks, PostHog, evaluators, ...).
+    consumer_message: forConsumer ? consumerMessage(message) : undefined,
   };
 }
 
@@ -161,6 +191,11 @@ export type OutboxSql = <T>(
  * outbox (Helicone's Postgres) for the drain to retry. The SDK call fails only
  * when the log can be neither delivered nor parked. A log the ingest refuses
  * (413, 400) even without its bodies is dropped and counted.
+ *
+ * ``shadow`` (LOG_SINK=both): the same log already went to Helicone's queue,
+ * whose consumer meters it and runs its side effects; this copy only fills
+ * Experiential's store, so it is not metered here, carries no consumer
+ * message, and a failure to deliver or park is logged, never the SDK's error.
  */
 export async function sendExperientialLog(
   message: KafkaMessageContents,
@@ -169,11 +204,15 @@ export async function sendExperientialLog(
   sql: OutboxSql = dbExecute as OutboxSql,
   fetcher: typeof fetch = fetch,
   meter: (log: HeliconeLog) => Promise<unknown> = meterAsyncLogBeforeCutover,
+  options: { shadow?: boolean } = {},
 ): Promise<void> {
-  let log = await buildExperientialLog(message, organizationId, bodies);
-  // A log created before the meter cutover is jawn's to meter, whatever
-  // happens to its delivery (Experiential records it but never bills it).
-  await meter(log);
+  const shadow = options.shadow === true;
+  let log = await buildExperientialLog(message, organizationId, bodies, !shadow);
+  if (!shadow) {
+    // A log created before the meter cutover is jawn's to meter, whatever
+    // happens to its delivery (Experiential records it but never bills it).
+    await meter(log);
+  }
   const target = ingestTarget();
   const started = Date.now();
   let outcome = await postWithRetry(
@@ -209,9 +248,53 @@ export async function sendExperientialLog(
     [organizationId, log.request_id, JSON.stringify(log)],
   );
   if (parked.error !== null) {
-    throw new ExperientialDeliveryError(
-      `Experiential log ingest did not take request ${log.request_id} (${outcome}) and it could not be parked`,
-    );
+    const message = `Experiential log ingest did not take request ${log.request_id} (${outcome}) and it could not be parked`;
+    if (shadow) {
+      console.error(`experiential_log_dropped request_id=${log.request_id} reason=unparked source=jawn-shadow`);
+      return;
+    }
+    throw new ExperientialDeliveryError(message);
+  }
+}
+
+/**
+ * One async log on the route's sink: "sqs" runs ``viaQueue`` (S3 upload plus
+ * queue message) only; "experiential" posts to the ingest only; "both" starts
+ * the ingest copy as a shadow, runs the queue path, then waits for the shadow
+ * (the queue path never waits on the ingest and is the one that can fail the
+ * call, as on the worker).
+ */
+export async function routeAsyncLog(
+  mode: LogSinkMode,
+  message: KafkaMessageContents,
+  organizationId: string,
+  bodies: { request: string; response: string },
+  viaQueue: () => Promise<void>,
+  send: typeof sendExperientialLog = sendExperientialLog,
+): Promise<void> {
+  if (mode === "sqs") {
+    await viaQueue();
+    return;
+  }
+  if (mode === "experiential") {
+    await send(message, organizationId, bodies);
+    return;
+  }
+  const shadowCopy = send(
+    message,
+    organizationId,
+    bodies,
+    undefined,
+    undefined,
+    undefined,
+    { shadow: true },
+  ).catch((error) =>
+    console.error("Experiential shadow async log failed:", error),
+  );
+  try {
+    await viaQueue();
+  } finally {
+    await shadowCopy;
   }
 }
 

@@ -134,6 +134,41 @@ export interface HeliconeLog {
   size_bytes?: number;
   bodies?: HeliconeLogBodies;
   storage_note?: StorageNote;
+  // Helicone's queue message for this log, for jawn's log consumer on
+  // Experiential's side (webhooks, PostHog, Segment, online evals, the Stripe
+  // integration, prompt inputs, the free-tier check). Set only when this log
+  // is NOT also sent to Helicone's SQS (LOG_SINK=experiential), so each log's
+  // side effects run once. Never carries the caller's credential.
+  consumer_message?: ConsumerMessage;
+}
+
+/** Helicone's queue message (KafkaMessageContents) minus the caller's credentials. */
+export interface ConsumerMessage {
+  heliconeMeta: Record<string, unknown>;
+  log: {
+    request: Record<string, unknown>;
+    response: Record<string, unknown>;
+  };
+}
+
+/**
+ * The consumer copy of a queue message: ``authorization`` (the caller's Helicone
+ * key) and ``heliconeManualAccessKey`` are dropped; the consumer resolves the
+ * organization from the log instead of re-authenticating the key.
+ */
+export function consumerMessage(message: {
+  heliconeMeta: object;
+  log: { request: object; response: object };
+}): ConsumerMessage {
+  const { heliconeManualAccessKey: _manual, ...meta } =
+    message.heliconeMeta as Record<string, unknown>;
+  return {
+    heliconeMeta: meta,
+    log: {
+      request: { ...(message.log.request as Record<string, unknown>) },
+      response: { ...(message.log.response as Record<string, unknown>) },
+    },
+  };
 }
 
 /**

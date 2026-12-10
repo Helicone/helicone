@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import {
   buildExperientialLog,
   drainExperientialOutbox,
+  logSinkMode,
   outboxBackoffSeconds,
+  routeAsyncLog,
   sendExperientialLog,
 } from "../experientialLogs";
 import { KafkaMessageContents } from "../../handlers/HandlerContext";
@@ -185,5 +187,113 @@ describe("sendExperientialLog", () => {
     expect([1, 2, 3, 4, 12, 18, 19, 30].map(outboxBackoffSeconds)).toEqual([
       2, 4, 8, 10, 10, 10, 30, 900,
     ]);
+  });
+});
+
+describe("LOG_SINK for async logs (verify-3b F4)", () => {
+  it("reads sqs, both and experiential, and refuses anything else", () => {
+    expect(logSinkMode({})).toBe("sqs");
+    expect(logSinkMode({ LOG_SINK: "SQS" })).toBe("sqs");
+    expect(logSinkMode({ LOG_SINK: "both" })).toBe("both");
+    expect(logSinkMode({ LOG_SINK: " experiential " })).toBe("experiential");
+    expect(() => logSinkMode({ LOG_SINK: "kafka" })).toThrow("Unknown LOG_SINK");
+  });
+
+  function recorder() {
+    const calls: string[] = [];
+    const send = (async (
+      _message: KafkaMessageContents,
+      _org: string,
+      _bodies: unknown,
+      _sql?: unknown,
+      _fetcher?: unknown,
+      _meter?: unknown,
+      options?: { shadow?: boolean },
+    ) => {
+      calls.push(options?.shadow ? "ours-shadow" : "ours");
+    }) as unknown as typeof sendExperientialLog;
+    return { calls, send };
+  }
+
+  it("sqs: the queue path only", async () => {
+    const { calls, send } = recorder();
+    await routeAsyncLog("sqs", message(), ORG, { request: "{}", response: "{}" }, async () => {
+      calls.push("queue");
+    }, send);
+    expect(calls).toEqual(["queue"]);
+  });
+
+  it("experiential: ours only, as the log of record", async () => {
+    const { calls, send } = recorder();
+    await routeAsyncLog("experiential", message(), ORG, { request: "{}", response: "{}" }, async () => {
+      calls.push("queue");
+    }, send);
+    expect(calls).toEqual(["ours"]);
+  });
+
+  it("both: the queue path and a shadow copy; only the queue path fails the call", async () => {
+    const { calls, send } = recorder();
+    await routeAsyncLog("both", message(), ORG, { request: "{}", response: "{}" }, async () => {
+      calls.push("queue");
+    }, send);
+    expect(calls.sort()).toEqual(["ours-shadow", "queue"]);
+
+    const failingShadow = (async () => {
+      throw new Error("ingest down");
+    }) as unknown as typeof sendExperientialLog;
+    await expect(
+      routeAsyncLog("both", message(), ORG, { request: "{}", response: "{}" }, async () => {}, failingShadow),
+    ).resolves.toBeUndefined();
+    await expect(
+      routeAsyncLog("both", message(), ORG, { request: "{}", response: "{}" }, async () => {
+        throw new Error("sqs refused");
+      }, send),
+    ).rejects.toThrow("sqs refused");
+  });
+
+  it("a shadow copy is not metered, carries no consumer message and never fails the call", async () => {
+    const posted: { consumer_message?: unknown }[] = [];
+    const ok = (async (_url: string, init: { body: Uint8Array | string }) => {
+      const { gunzipSync } = await import("zlib");
+      const raw = typeof init.body === "string" ? init.body : gunzipSync(Buffer.from(init.body)).toString();
+      posted.push(...(JSON.parse(raw).logs ?? JSON.parse(raw)));
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+    const metered: string[] = [];
+    const meter = async (log: { request_id: string }) => {
+      metered.push(log.request_id);
+    };
+    const failingSql = (async () => ({ data: null, error: "down" })) as never;
+    await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, failingSql, ok, meter as never, { shadow: true });
+    expect(metered).toEqual([]);
+    expect(posted[0]?.consumer_message).toBeUndefined();
+
+    await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, failingSql, ok, meter as never);
+    expect(metered).toEqual(["req-1"]);
+    expect(posted[1]?.consumer_message).toBeDefined();
+
+    const down = (async () => new Response("", { status: 503 })) as unknown as typeof fetch;
+    await expect(
+      sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, failingSql, down, meter as never, { shadow: true }),
+    ).resolves.toBeUndefined();
+  }, 30_000);
+});
+
+describe("consumer message (verify-3b F1)", () => {
+  it("is Helicone's queue message without the caller's credentials", async () => {
+    const log = await buildExperientialLog(
+      message({ heliconeManualAccessKey: "manual-secret" } as never),
+      ORG,
+      { request: "{}", response: "{}" },
+      true,
+    );
+    const consumer = log.consumer_message!;
+    expect(consumer.log.request.id).toBe("req-1");
+    expect(consumer.heliconeMeta.posthogApiKey).toBe("phc_secret");
+    const wire = JSON.stringify(consumer);
+    expect(wire).not.toContain("sk-helicone-secret");
+    expect(wire).not.toContain("manual-secret");
+    const plain = await buildExperientialLog(message(), ORG, { request: "{}", response: "{}" });
+    expect(plain.consumer_message).toBeUndefined();
   });
 });

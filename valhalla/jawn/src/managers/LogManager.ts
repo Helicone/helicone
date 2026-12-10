@@ -32,6 +32,31 @@ import {
   Result,
 } from "../packages/common/result";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
+import { runWithClickhouseOrg } from "../lib/db/experientialClickhouse";
+import {
+  ExperientialOrgHandler,
+  MessageBodiesHandler,
+  RawBodies,
+} from "../lib/experiential/consumerHandlers";
+
+/**
+ * The chain on Experiential's log consumer (lib/experiential/experientialConsumer.ts):
+ * the queue message carries the log's organization and its raw bodies (what
+ * Helicone's raw S3 object held), and Experiential's ingest has already stored
+ * the request, so the chain runs every handler but the stores: no key
+ * re-authentication, no percent_log resampling or rate-limit row, no S3 body
+ * read or upload, no ClickHouse insert, no Stripe usage meter (Experiential's
+ * own meter bills these requests).
+ */
+export interface ExperientialConsumerOptions {
+  organizationOf: (message: KafkaMessageContents) => string;
+  bodiesOf: (message: KafkaMessageContents) => RawBodies | undefined;
+}
+
+export interface LogEntriesOutcome {
+  /** Messages whose handlers failed (redelivered by the consumer, then dead-lettered). */
+  failed: KafkaMessageContents[];
+}
 
 export interface LogMetaData {
   batchId?: string;
@@ -70,8 +95,11 @@ export class LogManager {
 
   public async processLogEntries(
     logMessages: KafkaMessageContents[],
-    logMetaData: LogMetaData
-  ): Promise<void> {
+    logMetaData: LogMetaData,
+    options: { experiential?: ExperientialConsumerOptions } = {}
+  ): Promise<LogEntriesOutcome> {
+    const experiential = options.experiential;
+    const failed = new Set<KafkaMessageContents>();
     const s3Client = new S3Client(
       process.env.S3_ACCESS_KEY || undefined,
       process.env.S3_SECRET_KEY || undefined,
@@ -80,9 +108,15 @@ export class LogManager {
       (process.env.S3_REGION as "us-west-2" | "eu-west-1") ?? "us-west-2"
     );
 
-    const authHandler = new AuthenticationHandler();
-    const rateLimitHandler = new RateLimitHandler(new RateLimitStore());
-    const s3Reader = new S3ReaderHandler(s3Client);
+    const authHandler = experiential
+      ? new ExperientialOrgHandler(experiential.organizationOf)
+      : new AuthenticationHandler();
+    const rateLimitHandler = new RateLimitHandler(new RateLimitStore(), {
+      samplingDecidedUpstream: experiential !== undefined,
+    });
+    const s3Reader = experiential
+      ? new MessageBodiesHandler(experiential.bodiesOf)
+      : new S3ReaderHandler(s3Client);
     const requestHandler = new RequestBodyHandler();
     const responseBodyHandler = new ResponseBodyHandler();
     const promptHandler = new PromptHandler();
@@ -90,7 +124,8 @@ export class LogManager {
     const loggingHandler = new LoggingHandler(
       new LogStore(),
       new VersionedRequestStore(""),
-      s3Client
+      s3Client,
+      { postgresOnly: experiential !== undefined }
     );
     // Store in S3 after logging to DB
     const posthogHandler = new PostHogHandler();
@@ -114,16 +149,23 @@ export class LogManager {
       .setNext(posthogHandler)
       .setNext(lytixHandler)
       .setNext(webhookHandler)
-      .setNext(segmentHandler)
-      .setNext(stripeLogHandler);
+      .setNext(segmentHandler);
+    if (!experiential) {
+      segmentHandler.setNext(stripeLogHandler);
+    }
 
     const globalTimingMetrics: Map<string, number> = new Map();
 
     await Promise.all(
       logMessages.map(async (logMessage) => {
         const handlerContext = new HandlerContext(logMessage);
+        // Experiential's ClickHouse reads only inside an organization scope
+        // (the free-tier count, prompt and evaluator reads).
+        const chain = () => authHandler.handle(handlerContext);
         const result = await withTimeout(
-          authHandler.handle(handlerContext),
+          experiential
+            ? runWithClickhouseOrg(experiential.organizationOf(logMessage), chain)
+            : chain(),
           60_000 * 15 // 15 minutes
         );
         const end = performance.now();
@@ -157,6 +199,13 @@ export class LogManager {
             },
           });
 
+          if (experiential) {
+            console.error(
+              `Experiential consumer: handlers failed for request ${logMessage.log.request.id}: ${result.error}`
+            );
+            failed.add(logMessage);
+            return;
+          }
           if (
             result.error ===
             "Authentication failed: Authentication failed: No API key found"
@@ -217,9 +266,22 @@ export class LogManager {
       ).catch();
     }
 
-    await this.logRateLimits(rateLimitHandler, logMetaData);
-    await this.logHandlerResults(loggingHandler, logMetaData, logMessages);
-    await this.logStripeMeter(stripeLogHandler, logMetaData);
+    if (!experiential) {
+      await this.logRateLimits(rateLimitHandler, logMetaData);
+    }
+    const logged = await this.logHandlerResults(
+      loggingHandler,
+      logMetaData,
+      logMessages,
+      experiential !== undefined
+    );
+    if (!logged) {
+      // The Postgres half failed for the whole batch: every message is redone.
+      logMessages.forEach((message) => failed.add(message));
+    }
+    if (!experiential) {
+      await this.logStripeMeter(stripeLogHandler, logMetaData);
+    }
     await this.logStripeIntegration(stripeIntegrationHandler, logMetaData);
 
     // BEST EFFORT LOGGING
@@ -227,6 +289,7 @@ export class LogManager {
     this.logLytixEvents(lytixHandler, logMetaData);
     this.logSegmentEvents(segmentHandler, logMetaData);
     this.logWebhooks(webhookHandler, logMetaData);
+    return { failed: [...failed] };
   }
 
   private async logStripeMeter(
@@ -268,11 +331,13 @@ export class LogManager {
     });
   }
 
+  /** False when the batch's results did not land (the consumer redoes the batch). */
   private async logHandlerResults(
     handler: LoggingHandler,
     logMetaData: LogMetaData,
-    logMessages: KafkaMessageContents[]
-  ): Promise<void> {
+    logMessages: KafkaMessageContents[],
+    experiential = false
+  ): Promise<boolean> {
     const start = performance.now();
     const result = await handler.handleResults();
     const end = performance.now();
@@ -305,6 +370,9 @@ export class LogManager {
           logMetaData.batchId
         }`
       );
+      if (experiential) {
+        return false;
+      }
 
       const pushToDLQ: boolean =
         (process.env.SQS_ENABLED ?? "false") === "true" || KAFKA_ENABLED;
@@ -332,6 +400,7 @@ export class LogManager {
         }
       }
     }
+    return result.error ? false : true;
   }
 
   private async logRateLimits(

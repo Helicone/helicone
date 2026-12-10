@@ -47,6 +47,7 @@ import {
   LOG_BODY_BUDGET_BYTES,
   StorageNote,
   bodiesWithinBudget,
+  consumerMessage,
   deliverLog,
   utf8Bytes,
 } from "../experiential/ExperientialLogSink";
@@ -808,6 +809,9 @@ export class DBLoggable {
       responseEndTime: Date;
       skipBodies: boolean;
       percentLog: number;
+      // This log is not also sent to Helicone's SQS: carry the queue message
+      // for jawn's log consumer on Experiential's side.
+      forConsumer: boolean;
     }
   ): Promise<void> {
     const request = message.log.request;
@@ -1018,6 +1022,9 @@ export class DBLoggable {
       size_bytes: sizeBytes,
       bodies,
       storage_note: storageNote,
+      // jawn's RateLimitHandler stops a sampled-out log before any side effect.
+      consumer_message:
+        facts.forConsumer && !sampledOut ? consumerMessage(message) : undefined,
     };
     const outcome = await deliverLog(experiential.env, log);
     if (outcome === "lost" || outcome === "permanent") {
@@ -1348,6 +1355,7 @@ export class DBLoggable {
         responseEndTime: endTime,
         skipBodies: skipS3Storage || S3_ENABLED !== "true",
         percentLog: org.data.percentLog ?? 100_000,
+        forConsumer: sinkMode === "experiential",
       });
       if (sinkMode === "experiential") {
         await delivery;
