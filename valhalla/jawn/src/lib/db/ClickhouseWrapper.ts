@@ -98,7 +98,7 @@ export class ClickhouseClientWrapper {
         format: "JSONEachRow",
         http_headers: clickhouseOrgHeaders(organization_id),
         // Synchronous: the table's constraint checks the organization header
-        // (Experiential ClickHouse 0097), and an async insert's flush has none.
+        // (Experiential ClickHouse 0106), and an async insert's flush has none.
         clickhouse_settings: {
           async_insert: 0,
           wait_end_of_query: 1,
