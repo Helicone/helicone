@@ -31,6 +31,8 @@ export interface ForwardMovement {
 
 export interface ForwardResult {
   appliedIds: string[];
+  // What each booked movement booked, in nano-USD (a closing: what the wallet takes back).
+  appliedAmountsNano: Record<string, number>;
   // Refused for good by Experiential (a dead letter); the queue moves past them.
   rejected: Array<{ id: string; reason: string }>;
   availableNano: number | null;
@@ -101,6 +103,7 @@ export async function forwardToExperiential(
   if (!base.startsWith("https://") || Buffer.byteLength(key, "utf8") < 32) {
     return {
       appliedIds: [],
+      appliedAmountsNano: {},
       rejected: [],
       availableNano: null,
       error: "Experiential billing is not configured on this worker",
@@ -128,13 +131,14 @@ export async function forwardToExperiential(
     if (!response.ok) {
       return {
         appliedIds: [],
+        appliedAmountsNano: {},
         rejected: [],
         availableNano: null,
         error: `Experiential answered ${response.status}`,
       };
     }
     const answer = (await response.json()) as {
-      applied?: Array<{ id?: unknown }>;
+      applied?: Array<{ id?: unknown; amount_nano?: unknown }>;
       rejected?: Array<{ id?: unknown; reason?: unknown }>;
       stopped_at?: unknown;
       stop_reason?: unknown;
@@ -155,10 +159,27 @@ export async function forwardToExperiential(
     const rejected = (answer.rejected ?? [])
       .filter((r): r is { id: string; reason?: unknown } => typeof r.id === "string")
       .map((r) => ({ id: r.id, reason: String(r.reason ?? "refused") }));
-    return { appliedIds, rejected, availableNano: available, error: stopped };
+    const appliedAmountsNano: Record<string, number> = {};
+    for (const a of answer.applied ?? []) {
+      if (
+        typeof a.id === "string" &&
+        typeof a.amount_nano === "number" &&
+        Number.isSafeInteger(a.amount_nano)
+      ) {
+        appliedAmountsNano[a.id] = a.amount_nano;
+      }
+    }
+    return {
+      appliedIds,
+      appliedAmountsNano,
+      rejected,
+      availableNano: available,
+      error: stopped,
+    };
   } catch (error) {
     return {
       appliedIds: [],
+      appliedAmountsNano: {},
       rejected: [],
       availableNano: null,
       error: `forward failed: ${error}`,
