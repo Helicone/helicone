@@ -1,23 +1,66 @@
 import { Result } from "../util/results";
-import { createClient } from "@clickhouse/client-web";
+import { type ClickHouseSettings, createClient } from "@clickhouse/client-web";
 import { WebClickHouseClient } from "@clickhouse/client-web/dist/client";
 import dateFormat from "dateformat";
+import {
+  ClickhouseBackend,
+  clickhouseBackend,
+  clickhouseOrg,
+  clickhouseOrgHeaders,
+  clickhouseOrgSettings,
+  compatDatabase,
+} from "./experientialClickhouse";
 
 export interface ClickhouseEnv {
   CLICKHOUSE_HOST: string;
   CLICKHOUSE_USER: string;
   CLICKHOUSE_PASSWORD: string;
+  // Unset = "helicone", today's behaviour (see experientialClickhouse.ts).
+  CLICKHOUSE_BACKEND?: string;
+  CLICKHOUSE_COMPAT_DATABASE?: string;
 }
+
+const EXPERIENTIAL_ONLY_SCOPED =
+  "CLICKHOUSE_BACKEND=experiential serves organization-scoped reads only (dbQueryForOrg)";
 
 export class ClickhouseClientWrapper {
   private clickHouseClient: WebClickHouseClient;
+  private readonly backend: ClickhouseBackend;
+  private readonly env: ClickhouseEnv;
+  private readonly database: string | undefined;
+  // Experiential: one client per organization, because this client version
+  // (0.2) sets request headers per client (additional_headers), not per query.
+  private readonly orgClients = new Map<string, WebClickHouseClient>();
 
   constructor(env: ClickhouseEnv) {
+    this.env = env;
+    this.backend = clickhouseBackend(env.CLICKHOUSE_BACKEND);
+    this.database =
+      this.backend === "experiential"
+        ? compatDatabase(env.CLICKHOUSE_COMPAT_DATABASE)
+        : undefined;
     this.clickHouseClient = createClient({
       host: env.CLICKHOUSE_HOST,
       username: env.CLICKHOUSE_USER,
       password: env.CLICKHOUSE_PASSWORD,
+      ...(this.database ? { database: this.database } : {}),
     });
+  }
+
+  private orgClient(organizationId: string): WebClickHouseClient {
+    const org = clickhouseOrg(organizationId);
+    let client = this.orgClients.get(org);
+    if (!client) {
+      client = createClient({
+        host: this.env.CLICKHOUSE_HOST,
+        username: this.env.CLICKHOUSE_USER,
+        password: this.env.CLICKHOUSE_PASSWORD,
+        database: this.database,
+        additional_headers: clickhouseOrgHeaders(org),
+      });
+      this.orgClients.set(org, client);
+    }
+    return client;
   }
 
   // TODO dead code
@@ -25,6 +68,9 @@ export class ClickhouseClientWrapper {
     table: T,
     values: ClickhouseDB["Tables"][T][]
   ): Promise<Result<string, string>> {
+    if (this.backend === "experiential") {
+      return { data: null, error: EXPERIENTIAL_ONLY_SCOPED };
+    }
     try {
       const queryResult = await this.clickHouseClient.insert({
         table: table,
@@ -51,6 +97,9 @@ export class ClickhouseClientWrapper {
 
   // TODO dead code
   async dbUpdateClickhouse(query: string): Promise<Result<string, string>> {
+    if (this.backend === "experiential") {
+      return { data: null, error: EXPERIENTIAL_ONLY_SCOPED };
+    }
     try {
       const commandResult = await this.clickHouseClient.command({
         query,
@@ -73,10 +122,18 @@ export class ClickhouseClientWrapper {
     }
   }
 
+  /**
+   * A read with no organization. Refused with CLICKHOUSE_BACKEND=experiential,
+   * where every read must name its organization (dbQueryForOrg).
+   */
   async dbQuery<T>(
     query: string,
     parameters: (number | string | boolean | Date)[]
   ): Promise<Result<T[], string>> {
+    if (this.backend === "experiential") {
+      console.error("dbQuery refused: no organization scope");
+      return { data: null, error: EXPERIENTIAL_ONLY_SCOPED };
+    }
     try {
       const query_params = paramsToValues(parameters);
 
@@ -99,6 +156,45 @@ export class ClickhouseClientWrapper {
       return {
         data: null,
         error: JSON.stringify(err),
+      };
+    }
+  }
+
+  /**
+   * A read of one organization's rows. With the helicone backend this is
+   * exactly dbQuery (the SQL filters the organization itself). With
+   * CLICKHOUSE_BACKEND=experiential the query also carries the organization
+   * as SQL_helicone_organization_id and quota_key, and as the
+   * X-Helicone-Organization-Id header, as jawn's dbQuery does; only
+   * wait_end_of_query is sent besides (the login's profile owns the caps).
+   * Without an organization it fails before anything is sent.
+   */
+  async dbQueryForOrg<T>(
+    organizationId: string,
+    query: string,
+    parameters: (number | string | boolean | Date)[]
+  ): Promise<Result<T[], string>> {
+    if (this.backend !== "experiential") {
+      return this.dbQuery<T>(query, parameters);
+    }
+    try {
+      const client = this.orgClient(organizationId);
+      const queryResult = await client.query({
+        query,
+        query_params: paramsToValues(parameters),
+        format: "JSONEachRow",
+        clickhouse_settings: {
+          wait_end_of_query: 1,
+          ...clickhouseOrgSettings(organizationId),
+        } as ClickHouseSettings,
+      });
+      return { data: await queryResult.json<T[]>(), error: null };
+    } catch (err) {
+      console.error("Error executing query: ", query);
+      console.error(err);
+      return {
+        data: null,
+        error: err instanceof Error ? err.message : JSON.stringify(err),
       };
     }
   }
