@@ -17,6 +17,7 @@ import {
   Result,
 } from "../../packages/common/result";
 import { LogStore } from "../stores/LogStore";
+import { clickhouseDb } from "../db/ClickhouseWrapper";
 import { VersionedRequestStore } from "../stores/request/VersionedRequestStore";
 import { AbstractLogHandler } from "./AbstractLogHandler";
 import {
@@ -278,6 +279,26 @@ export class LoggingHandler extends AbstractLogHandler {
       this.batchPayload.requestResponseVersionedCH.push(
         sanitizedRequestResponseVersionedCHMapped
       );
+
+      if (this.postgresOnly) {
+        // Helicone kept online evaluators' scores only in the row's scores map,
+        // which this mode does not write: they become score annotations, as
+        // jawn's own score route writes them here (ScoreStore), in the
+        // message's organization scope.
+        const scored = sanitizedRequestResponseVersionedCHMapped.scores ?? {};
+        const annotations = Object.entries(scored).map(([key, value]) => ({
+          request_id: requestMapped.id ?? "",
+          kind: "score" as const,
+          key,
+          value: String(value),
+        }));
+        if (annotations.length > 0) {
+          const written = await clickhouseDb.insertRequestAnnotations(annotations);
+          if (written.error) {
+            return err(`Failed to store online evaluator scores: ${written.error}`);
+          }
+        }
+      }
 
       return await super.handle(context);
     } catch (error: any) {
