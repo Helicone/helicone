@@ -7,6 +7,14 @@ class MockClickhouse {
   async dbQuery<T>(query: string, params: (number | string)[]) {
     return { data: [] as unknown as T[], error: null };
   }
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  async dbQueryForOrg<T>(
+    organizationId: string,
+    query: string,
+    params: (number | string)[]
+  ) {
+    return { data: [] as unknown as T[], error: null };
+  }
 }
 
 describe("AlertStore", () => {
@@ -96,7 +104,7 @@ describe("AlertStore", () => {
 
   it("getErrorRate queries clickhouse and maps data", async () => {
     const mock = vi
-      .spyOn(clickhouse, "dbQuery")
+      .spyOn(clickhouse, "dbQueryForOrg")
       .mockResolvedValue({
         data: [
           { totalCount: 100, errorCount: 10, requestCount: 100 },

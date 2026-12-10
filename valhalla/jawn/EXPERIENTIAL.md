@@ -91,6 +91,26 @@ on a pod delete). The deployment runs:
   every endpoint stops routing before jawn stops accepting) and
   `terminationGracePeriodSeconds` of at least 60 (the drain plus jawn's 30 s close).
 
+## The worker's alert and report crons (worker/)
+
+The Cloudflare worker's minute alert cron and Monday 10:00 report cron read ClickHouse
+directly (`worker/src/lib/db/AlertStore.ts`, `ReportStore.ts`). Experiential's
+ClickHouse logins admit only an IP allowlist and Cloudflare has no fixed egress, so the
+US half runs from the same worker code on Experiential's cluster. EU stays on Helicone:
+its half runs on Cloudflare against EU's ClickHouse in every mode.
+
+| Variable | Default | Values |
+|---|---|---|
+| `ALERT_REPORT_CRONS` | `here` | `here`: every cron, US and EU (today). `skip`: the Cloudflare worker during the move, everything except the US alert and US report crons. `us_only`: the instance on Experiential's cluster, only the US alert and US report crons (no Loops sync, no key refresh, no EU). |
+| `CLICKHOUSE_BACKEND` | `helicone` | `experiential` (with `us_only`): the US crons read `CLICKHOUSE_COMPAT_DATABASE` (default `helicone_compat`) and every read names its alert's or report's organization (`SQL_helicone_organization_id`, `quota_key`, header `X-Helicone-Organization-Id`, through `ClickhouseClientWrapper.dbQueryForOrg`); a read without one fails before it is sent. Never set it on the Cloudflare worker. |
+
+Cut over by starting the `us_only` instance (Supabase US, Slack/Resend settings as the
+worker, `CLICKHOUSE_*` = Experiential's read endpoint and a dashboard login), then
+setting `ALERT_REPORT_CRONS=skip` on Cloudflare. Rollback: unset both (`here`) and stop
+the instance. Every alert and report query already reads one organization; none was
+split. `worker/test/alerts/experientialCrons.spec.ts` covers the wrapper, the stores and
+the gating.
+
 ## Tests
 
 `src/lib/db/__tests__/experientialCompat.test.ts` runs jawn's own request list,

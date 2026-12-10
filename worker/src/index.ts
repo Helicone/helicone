@@ -9,6 +9,11 @@ import { AlertStore } from "./lib/db/AlertStore";
 import { ClickhouseClientWrapper } from "./lib/db/ClickhouseWrapper";
 import { AlertManager } from "./lib/managers/AlertManager";
 import { updateLoopUsers } from "./lib/managers/LoopsManager";
+import {
+  alertReportCronsMode,
+  cronJobs,
+  usCronClickhouseEnv,
+} from "./lib/experiential/alertReportCrons";
 import { RequestWrapper } from "./lib/RequestWrapper";
 import { ProviderName } from "@helicone-package/cost/providers/mappings";
 import { buildRouter } from "./routers/routerFactory";
@@ -437,124 +442,89 @@ export default {
     env: Env,
     _ctx: ExecutionContext
   ): Promise<void> {
-    const supabaseClientUS = createClient<Database>(
-      env.SUPABASE_URL,
-      env.SUPABASE_SERVICE_ROLE_KEY
-    );
-    const supabaseClientEU = createClient<Database>(
-      env.EU_SUPABASE_URL,
-      env.EU_SUPABASE_SERVICE_ROLE_KEY
-    );
-    await updateLoopUsers(env);
-    if (controller.cron === "0 * * * *") {
-      return;
-    }
-    if (controller.cron === "0 10 * * mon") {
-      const reportManagerUS = new ReportManager(
-        new ReportStore(
-          supabaseClientUS,
-          new ClickhouseClientWrapper({
-            CLICKHOUSE_HOST: env.CLICKHOUSE_HOST,
-            CLICKHOUSE_USER: env.CLICKHOUSE_USER,
-            CLICKHOUSE_PASSWORD: env.CLICKHOUSE_PASSWORD,
-          })
-        ),
-        env
+    // ALERT_REPORT_CRONS decides where the US alert and report crons run
+    // (lib/experiential/alertReportCrons.ts); unset runs everything, as before.
+    const jobs = cronJobs(controller.cron, alertReportCronsMode(env));
+    const supabaseClientUS = () =>
+      createClient<Database>(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY);
+    const supabaseClientEU = () =>
+      createClient<Database>(
+        env.EU_SUPABASE_URL,
+        env.EU_SUPABASE_SERVICE_ROLE_KEY
       );
+    // EU never takes the backend switch: it stays on Helicone's EU ClickHouse.
+    const clickhouseEU = () =>
+      new ClickhouseClientWrapper({
+        CLICKHOUSE_HOST: env.EU_CLICKHOUSE_HOST,
+        CLICKHOUSE_USER: env.EU_CLICKHOUSE_USER,
+        CLICKHOUSE_PASSWORD: env.EU_CLICKHOUSE_PASSWORD,
+      });
+    const clickhouseUS = () =>
+      new ClickhouseClientWrapper(usCronClickhouseEnv(env));
 
-      const { error: sendReportsErrUS } = await reportManagerUS.sendReports();
-
-      if (sendReportsErrUS) {
-        console.error(`Failed to check reports: ${sendReportsErrUS}`);
+    for (const job of jobs) {
+      switch (job) {
+        case "loops_users":
+          await updateLoopUsers(env);
+          break;
+        case "us_reports":
+        case "eu_reports": {
+          const us = job === "us_reports";
+          const reportManager = new ReportManager(
+            new ReportStore(
+              us ? supabaseClientUS() : supabaseClientEU(),
+              us ? clickhouseUS() : clickhouseEU()
+            ),
+            env
+          );
+          const { error: sendReportsErr } = await reportManager.sendReports();
+          if (sendReportsErr) {
+            console.error(`Failed to check reports: ${sendReportsErr}`);
+          }
+          break;
+        }
+        case "us_alerts":
+        case "eu_alerts": {
+          const us = job === "us_alerts";
+          const alertManager = new AlertManager(
+            new AlertStore(
+              us ? supabaseClientUS() : supabaseClientEU(),
+              us ? clickhouseUS() : clickhouseEU()
+            ),
+            env
+          );
+          const { error: checkAlertErr } = await alertManager.checkAlerts();
+          if (checkAlertErr) {
+            console.error(`Failed to check alerts: ${checkAlertErr}`);
+          }
+          break;
+        }
+        case "keys": {
+          const us = supabaseClientUS();
+          const eu = supabaseClientEU();
+          await Promise.all([
+            new ProviderKeysManager(
+              new ProviderKeysStore(us),
+              env
+            ).setProviderKeys(),
+            new ProviderKeysManager(
+              new ProviderKeysStore(eu),
+              env
+            ).setProviderKeys(),
+            new APIKeysManager(new APIKeysStore(us), env).setAPIKeys(),
+            new APIKeysManager(new APIKeysStore(eu), env).setAPIKeys(),
+          ]);
+          break;
+        }
+        case "unknown_cron":
+          console.error(`Unknown cron: ${controller.cron}`);
+          break;
+        default: {
+          const unreachable: never = job;
+          throw new Error(`Unhandled cron job: ${String(unreachable)}`);
+        }
       }
-      const reportManagerEU = new ReportManager(
-        new ReportStore(
-          supabaseClientEU,
-          new ClickhouseClientWrapper({
-            CLICKHOUSE_HOST: env.EU_CLICKHOUSE_HOST,
-            CLICKHOUSE_USER: env.EU_CLICKHOUSE_USER,
-            CLICKHOUSE_PASSWORD: env.EU_CLICKHOUSE_PASSWORD,
-          })
-        ),
-        env
-      );
-      const { error: sendReportsErrEU } = await reportManagerEU.sendReports();
-
-      if (sendReportsErrEU) {
-        console.error(`Failed to check reports: ${sendReportsErrEU}`);
-      }
-      return;
     }
-    if (controller.cron === "* * * * *") {
-      const alertManagerUS = new AlertManager(
-        new AlertStore(
-          supabaseClientUS,
-          new ClickhouseClientWrapper({
-            CLICKHOUSE_HOST: env.CLICKHOUSE_HOST,
-            CLICKHOUSE_USER: env.CLICKHOUSE_USER,
-            CLICKHOUSE_PASSWORD: env.CLICKHOUSE_PASSWORD,
-          })
-        ),
-        env
-      );
-
-      const { error: checkAlertErrUS } = await alertManagerUS.checkAlerts();
-
-      if (checkAlertErrUS) {
-        console.error(`Failed to check alerts: ${checkAlertErrUS}`);
-      }
-
-      const alertManagerEU = new AlertManager(
-        new AlertStore(
-          supabaseClientEU,
-          new ClickhouseClientWrapper({
-            CLICKHOUSE_HOST: env.EU_CLICKHOUSE_HOST,
-            CLICKHOUSE_USER: env.EU_CLICKHOUSE_USER,
-            CLICKHOUSE_PASSWORD: env.EU_CLICKHOUSE_PASSWORD,
-          })
-        ),
-        env
-      );
-
-      const { error: checkAlertErrEU } = await alertManagerEU.checkAlerts();
-
-      if (checkAlertErrEU) {
-        console.error(`Failed to check alerts: ${checkAlertErrEU}`);
-      }
-      return;
-    }
-    // every 5 minutes
-    if (controller.cron === "*/5 * * * *") {
-      const providerKeysManagerUS = new ProviderKeysManager(
-        new ProviderKeysStore(supabaseClientUS),
-        env
-      );
-
-      const providerKeysManagerEU = new ProviderKeysManager(
-        new ProviderKeysStore(supabaseClientEU),
-        env
-      );
-
-      const apiKeysManagerUS = new APIKeysManager(
-        new APIKeysStore(supabaseClientUS),
-        env
-      );
-
-      const apiKeysManagerEU = new APIKeysManager(
-        new APIKeysStore(supabaseClientEU),
-        env
-      );
-
-      await Promise.all([
-        providerKeysManagerUS.setProviderKeys(),
-        providerKeysManagerEU.setProviderKeys(),
-        apiKeysManagerUS.setAPIKeys(),
-        apiKeysManagerEU.setAPIKeys(),
-      ]);
-
-      return;
-    }
-    console.error(`Unknown cron: ${controller.cron}`);
   },
 };
 

@@ -36,10 +36,11 @@ export class ReportStore {
     request_created_at >= toDateTime64(now(), 3) - INTERVAL {val_1: Int64} MILLISECOND`;
 
     const { data: cost, error: costErr } =
-      await this.clickhouseClient.dbQuery<ReportMetric>(query, [
+      await this.clickhouseClient.dbQueryForOrg<ReportMetric>(
         organizationId,
-        timeWindowMs,
-      ]);
+        query,
+        [organizationId, timeWindowMs]
+      );
 
     if (costErr || !cost || cost.length === 0) {
       throw new Error(`Failed to retrieve cost: ${costErr}`);
@@ -58,10 +59,11 @@ export class ReportStore {
     WHERE organization_id = {val_0: UUID} AND request_created_at >= toDateTime64(now(), 3) - INTERVAL {val_1: Int64} MILLISECOND`;
 
     const { data: numberOfRequests, error: numberOfRequestsErr } =
-      await this.clickhouseClient.dbQuery<ReportMetric>(query, [
+      await this.clickhouseClient.dbQueryForOrg<ReportMetric>(
         organizationId,
-        timeWindowMs,
-      ]);
+        query,
+        [organizationId, timeWindowMs]
+      );
 
     if (
       numberOfRequestsErr ||
@@ -87,10 +89,11 @@ export class ReportStore {
     WHERE organization_id = {val_0: UUID} AND request_created_at >= toDateTime64(now(), 3) - INTERVAL {val_1: Int64} MILLISECOND`;
 
     const { data: errorRate, error: errorRateErr } =
-      await this.clickhouseClient.dbQuery<ReportMetric>(query, [
+      await this.clickhouseClient.dbQueryForOrg<ReportMetric>(
         organizationId,
-        timeWindowMs,
-      ]);
+        query,
+        [organizationId, timeWindowMs]
+      );
 
     if (errorRateErr || !errorRate || errorRate.length === 0) {
       throw new Error(`Failed to retrieve error rate: ${errorRateErr}`);
@@ -109,10 +112,11 @@ export class ReportStore {
     WHERE organization_id = {val_0: UUID} AND request_created_at >= toDateTime64(now(), 3) - INTERVAL {val_1: Int64} MILLISECOND`;
 
     const { data: numberOfUsers, error: numberOfUsersErr } =
-      await this.clickhouseClient.dbQuery<ReportMetric>(query, [
+      await this.clickhouseClient.dbQueryForOrg<ReportMetric>(
         organizationId,
-        timeWindowMs,
-      ]);
+        query,
+        [organizationId, timeWindowMs]
+      );
 
     if (numberOfUsersErr || !numberOfUsers || numberOfUsers.length === 0) {
       throw new Error(
@@ -139,10 +143,11 @@ export class ReportStore {
     `;
 
     const { data: numberOfSessions, error: numberOfSessionsErr } =
-      await this.clickhouseClient.dbQuery<ReportMetric>(query, [
+      await this.clickhouseClient.dbQueryForOrg<ReportMetric>(
         organizationId,
-        timeWindowMs,
-      ]);
+        query,
+        [organizationId, timeWindowMs]
+      );
 
     if (
       numberOfSessionsErr ||
@@ -184,10 +189,11 @@ export class ReportStore {
     has(properties, 'Helicone-Session-Id')`;
 
     const { data: costOfSessions, error: costOfSessionsErr } =
-      await this.clickhouseClient.dbQuery<ReportMetric>(query, [
+      await this.clickhouseClient.dbQueryForOrg<ReportMetric>(
         organizationId,
-        timeWindowMs,
-      ]);
+        query,
+        [organizationId, timeWindowMs]
+      );
 
     if (costOfSessionsErr || !costOfSessions || costOfSessions.length === 0) {
       throw new Error(
@@ -230,10 +236,11 @@ export class ReportStore {
     WHERE organization_id = {val_0: UUID} AND request_created_at >= toDateTime64(now(), 3) - INTERVAL {val_1: Int64} MILLISECOND`;
 
     const { data: numberOfThreats, error: numberOfThreatsErr } =
-      await this.clickhouseClient.dbQuery<ReportMetric>(query, [
+      await this.clickhouseClient.dbQueryForOrg<ReportMetric>(
         organizationId,
-        timeWindowMs,
-      ]);
+        query,
+        [organizationId, timeWindowMs]
+      );
 
     if (
       numberOfThreatsErr ||
