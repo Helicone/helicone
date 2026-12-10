@@ -322,13 +322,18 @@ export class Wallet extends DurableObject<Env> {
   }
 
   // Bring the alarm forward to the forwarding interval (never push it back).
+  // The alarm time this object last set (null: unknown since it started, or
+  // the alarm ran). Kept in memory so a money path schedules forwarding with
+  // one storage write and never leaves a read-then-write promise pending.
+  private alarmAt: number | null = null;
+
   private scheduleForward(): void {
     const due = Date.now() + FORWARD_INTERVAL_MS;
-    void this.ctx.storage.getAlarm().then((at) => {
-      if (at === null || at > due) {
-        return this.ctx.storage.setAlarm(due);
-      }
-    });
+    if (this.alarmAt === null || this.alarmAt > due) {
+      this.alarmAt = due;
+      // A storage write: the output gate holds the reply until it lands.
+      void this.ctx.storage.setAlarm(due);
+    }
   }
 
   // Movements not yet booked by Experiential, signed as they will book there:
@@ -1478,6 +1483,7 @@ export class Wallet extends DurableObject<Env> {
   private async scheduleAlarmAt(at: number): Promise<void> {
     const current = await this.ctx.storage.getAlarm();
     if (current === null || current > at) {
+      this.alarmAt = at;
       await this.ctx.storage.setAlarm(at);
     }
   }
@@ -1553,6 +1559,7 @@ export class Wallet extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    this.alarmAt = null;
     const orgId = await this.ctx.storage.get<string>("org_id");
     const now = Date.now();
     if (orgId && this.isHandedOff()) {
