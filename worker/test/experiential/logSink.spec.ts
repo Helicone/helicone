@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   FallbackMessage,
   HeliconeLog,
+  consumerMessage,
   deliverLog,
   drainFallbackBatch,
   logSinkMode,
@@ -12,6 +13,7 @@ import {
   parkedKey,
   postLogs,
   utf8Bytes,
+  withoutBodies,
 } from "../../src/lib/experiential/ExperientialLogSink";
 
 const SECRET = "s".repeat(40);
@@ -669,5 +671,44 @@ describe("review 1b worker findings", () => {
 
   it("W6: the queue limit is measured in bytes", () => {
     expect(utf8Bytes("日本語")).toBe(9);
+  });
+});
+
+describe("consumer message (verify-3b F1)", () => {
+  const message = {
+    authorization: "Bearer sk-helicone-caller-key",
+    heliconeMeta: {
+      omitRequestLog: false,
+      omitResponseLog: false,
+      webhookEnabled: true,
+      posthogApiKey: "phc_customer",
+      heliconeManualAccessKey: "manual-key",
+    },
+    log: {
+      request: { id: "5b0c1c2e-0000-4000-8000-000000000001" },
+      response: { id: "r", status: 200 },
+    },
+  };
+
+  it("is Helicone's queue message without the caller's credentials", () => {
+    const consumer = consumerMessage(message);
+    expect(consumer.heliconeMeta.webhookEnabled).toBe(true);
+    expect(consumer.heliconeMeta.posthogApiKey).toBe("phc_customer");
+    expect(consumer.log.request.id).toBe("5b0c1c2e-0000-4000-8000-000000000001");
+    const wire = JSON.stringify(consumer);
+    expect(wire).not.toContain("sk-helicone-caller-key");
+    expect(wire).not.toContain("manual-key");
+    expect("authorization" in consumer).toBe(false);
+  });
+
+  it("stays with a log parked without its bodies (its side effects still run)", () => {
+    const parked = withoutBodies(
+      log({ consumer_message: consumerMessage(message) }),
+      "too_large"
+    );
+    expect(parked.bodies).toBeUndefined();
+    expect(parked.consumer_message?.log.request.id).toBe(
+      "5b0c1c2e-0000-4000-8000-000000000001"
+    );
   });
 });
