@@ -4,6 +4,10 @@ import "../setup";
 import { randomUUID } from "crypto";
 import { SCALE_FACTOR } from "@worker/lib/durable-objects/Wallet";
 import {
+  CREDIT_LINE_PAUSED,
+  hasCreditLine,
+} from "@worker/lib/experiential/creditLinePause";
+import {
   movementsBody,
   movementsSignature,
   unitsString,
@@ -14,6 +18,7 @@ import {
 // later movement is queued and forwarded once, in order.
 const ORG_ID = "wallet-handoff-org";
 const CREDIT_LINE = { limit: 0, enabled: false };
+const NO_LINE = { allowNegativeBalance: false, creditLimit: 0 };
 
 function stub() {
   return env.WALLET.get(env.WALLET.idFromName(`${ORG_ID}-${randomUUID()}`));
@@ -42,7 +47,7 @@ describe("wallet handoff to Experiential", () => {
     await runInDurableObject(wallet, async (w: any) => {
       const open = w.reserveCostInEscrow(ORG_ID, "r1", 5, CREDIT_LINE);
       expect(open.error).toBeNull();
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       expect(w.reserveCostInEscrow(ORG_ID, "r2", 5, CREDIT_LINE).error).toBeNull();
       // The escrow opened before the handoff settles and is forwarded as a debit.
       w.finalizeEscrow(ORG_ID, open.data.escrowId, 2);
@@ -53,12 +58,12 @@ describe("wallet handoff to Experiential", () => {
   it("opens with the balance at the handoff (open escrows are not spent yet)", async () => {
     await runInDurableObject(wallet, async (w: any) => {
       w.reserveCostInEscrow(ORG_ID, "r1", 5, CREDIT_LINE);
-      const state = w.handoffToExperiential(ORG_ID, false).data;
+      const state = w.handoffToExperiential(ORG_ID, false, NO_LINE).data;
       expect(state.handoffBalanceUnits).toBe(10_000 * SCALE_FACTOR);
       const batch = w.nextForwardBatch(100);
       expect(batch[0]).toMatchObject({ movement_id: "opening", kind: "opening" });
       // Idempotent: a second handoff changes nothing.
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       expect(w.nextForwardBatch(100)).toHaveLength(1);
       await settle(w);
     });
@@ -66,7 +71,7 @@ describe("wallet handoff to Experiential", () => {
 
   it("queues every later movement once, coalescing debits into a closed row", async () => {
     await runInDurableObject(wallet, async (w: any) => {
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       w.directDebit(ORG_ID, 3);
       w.directDebit(ORG_ID, 4);
       w.addCredits(500, `evt_${randomUUID()}`);
@@ -93,7 +98,7 @@ describe("wallet handoff to Experiential", () => {
 
   it("caps admissions by Experiential's reported balance minus unsent debits", async () => {
     await runInDurableObject(wallet, async (w: any) => {
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       // Experiential reports 2 cents left (the org spent there too).
       w.recordForwardResult(["opening"], 2 * SCALE_FACTOR, null);
       const refused = w.reserveCostInEscrow(ORG_ID, "r1", 5, CREDIT_LINE);
@@ -105,7 +110,7 @@ describe("wallet handoff to Experiential", () => {
 
   it("forwards refunds and disputes, and a won dispute once", async () => {
     await runInDurableObject(wallet, async (w: any) => {
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       w.deductCredits(100, `re_${randomUUID()}`, ORG_ID);
       w.addDispute("dp_1", "ch_1", 200, "usd", "fraudulent", "needs_response", "evt_d1");
       w.updateDispute("dp_1", "won", "evt_d2");
@@ -123,7 +128,7 @@ describe("wallet handoff to Experiential", () => {
       w.addDispute("dp_won", "ch_1", 200, "usd", "fraudulent", "needs_response", "e1");
       w.addDispute("dp_lost", "ch_2", 300, "usd", "fraudulent", "under_review", "e2");
       w.addDispute("dp_done", "ch_3", 50, "usd", "fraudulent", "lost", "e3");
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       w.updateDispute("dp_won", "won", "e4");
       w.updateDispute("dp_won", "won", "e5");
       w.updateDispute("dp_lost", "lost", "e6");
@@ -141,7 +146,7 @@ describe("wallet handoff to Experiential", () => {
   // B6: an inquiry that closes with no chargeback gives the hold back.
   it("releases an inquiry's hold when it closes without a chargeback", async () => {
     await runInDurableObject(wallet, async (w: any) => {
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       w.addDispute("dp_inq", "ch_1", 100, "usd", "general", "warning_needs_response", "e1");
       w.updateDispute("dp_inq", "warning_closed", "e2");
       const kinds = w.nextForwardBatch(100).map((m: any) => m.kind);
@@ -153,7 +158,7 @@ describe("wallet handoff to Experiential", () => {
   // B2: open escrows count against Experiential's figure too.
   it("subtracts open escrows from Experiential's balance in the cap", async () => {
     await runInDurableObject(wallet, async (w: any) => {
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       w.recordForwardResult(["opening"], 10 * SCALE_FACTOR, null);
       expect(w.reserveCostInEscrow(ORG_ID, "r1", 4, CREDIT_LINE).error).toBeNull();
       expect(w.reserveCostInEscrow(ORG_ID, "r2", 4, CREDIT_LINE).error).toBeNull();
@@ -168,17 +173,17 @@ describe("wallet handoff to Experiential", () => {
   it("refuses a below-zero handoff without carryDebt inside the wallet", async () => {
     await runInDurableObject(wallet, async (w: any) => {
       w.directDebit(ORG_ID, 20_000);
-      const refused = w.handoffToExperiential(ORG_ID, false);
+      const refused = w.handoffToExperiential(ORG_ID, false, NO_LINE);
       expect(refused.error).toContain("below zero");
       expect(w.getWalletState(ORG_ID).migration.handoffAt).toBeNull();
-      expect(w.handoffToExperiential(ORG_ID, true).error).toBeNull();
+      expect(w.handoffToExperiential(ORG_ID, true, NO_LINE).error).toBeNull();
       await settle(w);
     });
   });
 
   it("moves past a dead letter and never sends a debit worth under half a nano", async () => {
     await runInDurableObject(wallet, async (w: any) => {
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       w.directDebit(ORG_ID, 1);
       w.addCredits(100, "evt_a");
       const batch = w.nextForwardBatch(100);
@@ -197,7 +202,7 @@ describe("wallet handoff to Experiential", () => {
   // B7: a refund after the handoff is checked against Experiential's balance.
   it("refuses a refund larger than Experiential's balance", async () => {
     await runInDurableObject(wallet, async (w: any) => {
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       // The org spent most of it on Experiential: 5 cents left there.
       w.recordForwardResult(["opening"], 5 * SCALE_FACTOR, null);
       expect(w.deductCredits(100, "re_1", ORG_ID).error).toContain("exceeds");
@@ -210,7 +215,7 @@ describe("wallet handoff to Experiential", () => {
   it("runs the due top-off check even when forwarding cannot reach Experiential", async () => {
     await runInDurableObject(wallet, async (w: any) => {
       await w.ctx.storage.put("org_id", ORG_ID);
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       await w.ctx.storage.put("topoff_due_at", Date.now() - 1);
       await w.alarm(); // this worker has no Experiential billing settings
       expect(w.getWalletState(ORG_ID).migration.lastForwardError).toContain("not configured");
@@ -224,7 +229,7 @@ describe("wallet handoff to Experiential", () => {
   // verify-3b F6: a settled purchase is spendable at once, forwarded or not.
   it("lets a customer spend a purchase that has not reached Experiential yet", async () => {
     await runInDurableObject(wallet, async (w: any) => {
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       w.recordForwardResult(["opening"], 0, null); // spent everything on Experiential
       expect(w.reserveCostInEscrow(ORG_ID, "r1", 5, CREDIT_LINE).error?.statusCode).toBe(429);
       w.addCredits(500, "evt_topup"); // $5 paid; Experiential unreachable
@@ -238,7 +243,7 @@ describe("wallet handoff to Experiential", () => {
   it("never starts another auto top-off while a purchase is unforwarded", async () => {
     await runInDurableObject(wallet, async (w: any) => {
       await w.ctx.storage.put("org_id", ORG_ID);
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       w.addCredits(500, "evt_topup");
       expect(w.topoffBlockedByPendingPurchase()).toBe(true);
       const due = Date.now() - 1;
@@ -253,7 +258,7 @@ describe("wallet handoff to Experiential", () => {
   it("undoes a handoff without losing a movement in either direction", async () => {
     await runInDurableObject(wallet, async (w: any) => {
       w.addDispute("dp_open", "ch_1", 200, "usd", "fraudulent", "needs_response", "e1");
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       // Nothing may be waiting before the undo starts.
       expect(w.prepareUndo().error).toContain("waiting");
       const all = w.nextForwardBatch(100).map((m: any) => m.movement_id);
@@ -280,12 +285,28 @@ describe("wallet handoff to Experiential", () => {
 
   it("forwards nothing while an undo is in progress", async () => {
     await runInDurableObject(wallet, async (w: any) => {
-      w.handoffToExperiential(ORG_ID, false);
+      w.handoffToExperiential(ORG_ID, false, NO_LINE);
       w.recordForwardResult(["opening"], 0, null);
       w.prepareUndo();
       w.directDebit(ORG_ID, 3);
       expect(await w.forwardMovements(ORG_ID)).toBe(true);
       expect(w.getWalletState(ORG_ID).migration.pendingMovements).toBe(1);
+      await settle(w);
+    });
+  });
+
+  // Owner decision 2026-12-10: credit-line wallets are paused, never handed off.
+  it("never hands off a wallet whose org has a credit line", async () => {
+    await runInDurableObject(wallet, async (w: any) => {
+      const refused = w.handoffToExperiential(ORG_ID, true, {
+        allowNegativeBalance: true,
+        creditLimit: 500_000,
+      });
+      expect(refused.error).toContain(CREDIT_LINE_PAUSED);
+      expect(w.getWalletState(ORG_ID).migration.handoffAt).toBeNull();
+      // It keeps running on Helicone's wallet exactly as today.
+      expect(w.reserveCostInEscrow(ORG_ID, "r1", 5, CREDIT_LINE).error).toBeNull();
+      expect(w.nextForwardBatch(100)).toHaveLength(0);
       await settle(w);
     });
   });
@@ -383,5 +404,14 @@ describe("wallet forwarder transport", () => {
     expect(result.error).toContain("503");
     const unset = await forwardToExperiential({}, "o", MOVES, down);
     expect(unset.error).toContain("not configured");
+  });
+});
+
+describe("credit-line pause rule", () => {
+  it("matches the gateway's credit line: negative balance allowed and a limit above zero", () => {
+    expect(hasCreditLine({ allowNegativeBalance: true, creditLimit: 100 })).toBe(true);
+    expect(hasCreditLine({ allowNegativeBalance: true, creditLimit: 0 })).toBe(false);
+    expect(hasCreditLine({ allowNegativeBalance: false, creditLimit: 100 })).toBe(false);
+    expect(hasCreditLine({ allowNegativeBalance: null, creditLimit: null })).toBe(false);
   });
 });
