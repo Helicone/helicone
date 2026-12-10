@@ -109,3 +109,29 @@ export type RequestAnnotation = {
   key: string;
   value: string;
 };
+
+// What a ClickHouse error may not show a customer on this deployment: the row
+// policies' expression (its settings, header function and our source label),
+// our database names and any URL (verify-2b N6).
+const INTERNAL_ERROR_TEXT =
+  /SQL_|getSetting|getClientHTTPHeader|explabs|helicone_compat|https?:\/\/|row polic|_scope\b/i;
+
+/**
+ * An HQL error as a customer sees it with CLICKHOUSE_BACKEND=experiential:
+ * ClickHouse's own message up to its context (the "while executing" and
+ * "in scope" parts quote the analysed query, row policy included), plus the
+ * error name. A message that still names something internal is replaced by a
+ * generic one; the name stays, so the customer still knows what kind of
+ * failure it was.
+ */
+export function publicHqlError(message: string): string {
+  const name = message.match(/\(([A-Z][A-Z0-9_]+)\)(?:\s*\(version [^)]*\))?\s*$/)?.[1];
+  let text = message
+    .split(/:\s*while executing|\.?\s*in scope\b|\s*\(version \d/i)[0]
+    .replace(/\s*\(([A-Z][A-Z0-9_]+)\)\s*$/, "")
+    .trim();
+  if (text === "" || INTERNAL_ERROR_TEXT.test(text)) {
+    text = "Error executing query";
+  }
+  return name && !text.includes(`(${name})`) ? `${text} (${name})` : text;
+}

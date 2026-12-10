@@ -214,6 +214,24 @@ export class ClickhouseClientWrapper {
     }
   }
 
+  /**
+   * A query over every organization's rows (the public provider-status and
+   * model-comparison pages). With CLICKHOUSE_BACKEND=experiential no query
+   * reads across organizations, so it answers as Helicone does when the query
+   * finds nothing: no rows (the callers then return Helicone's own empty
+   * metrics or its "No data found" error, never an internal message).
+   */
+  async dbQueryAcrossOrganizations<T>(
+    query: string,
+    parameters: (number | string | boolean | Date)[],
+    schema?: ZodType<T>
+  ): Promise<Result<T[], string>> {
+    if (this.backend === "experiential") {
+      return { data: [], error: null };
+    }
+    return this.dbQuery<T>(query, parameters, schema);
+  }
+
   async hqlQueryWithContext<T>({
     query,
     organizationId,

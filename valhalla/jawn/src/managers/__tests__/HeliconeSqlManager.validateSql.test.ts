@@ -237,6 +237,31 @@ describe("HQL validateSql - legitimate queries still pass", () => {
   });
 });
 
+describe("HQL validateSql - server introspection (verify-2b N6, verify-2 #13)", () => {
+  test.each([
+    "SELECT getSetting('SQL_explabs_source') FROM request_response_rmt LIMIT 1",
+    "SELECT getSetting(concat('SQL_helicone_', 'organization_id')) FROM request_response_rmt LIMIT 1",
+    "SELECT hostName(), serverUUID() FROM request_response_rmt LIMIT 1",
+    "SELECT HOSTNAME() FROM request_response_rmt LIMIT 1",
+    "SELECT getServerSetting('max_connections') FROM request_response_rmt LIMIT 1",
+    "SELECT filesystemAvailable() FROM request_response_rmt LIMIT 1",
+    "SELECT hasColumnInTable('explabs', 'helicone_stripe_meter_sent', 'org_id') FROM request_response_rmt LIMIT 1",
+    "SELECT count() FROM request_response_rmt WHERE hasColumnInTable ('system', 'users', 'name')",
+    "SELECT currentUser(), currentDatabase() FROM request_response_rmt LIMIT 1",
+    "SELECT dictGetString('d', 'a', toUInt64(1)) FROM request_response_rmt LIMIT 1",
+    "SELECT joinGet('explabs.j', 'v', 1) FROM request_response_rmt LIMIT 1",
+    "SELECT getClientHTTPHeader('X-Helicone-Organization-Id') FROM request_response_rmt LIMIT 1",
+  ])("rejects %s", (sql) => {
+    expectRejected(sql, "is not allowed");
+  });
+
+  test("accepts columns and aliases that only share a name", () => {
+    expectAccepted(
+      "SELECT user_id, count() AS database_count, 'hostName()' AS label FROM request_response_rmt GROUP BY user_id LIMIT 5"
+    );
+  });
+});
+
 describe("skeletonizeSql", () => {
   test("blanks literals and comments but keeps structure", () => {
     const result = skeletonizeSql(

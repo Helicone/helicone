@@ -73,6 +73,15 @@ export class TestClickhouseClientWrapper {
     }
   }
 
+  /** The test ClickHouse is Helicone-shaped: a cross-organization read is a plain query. */
+  async dbQueryAcrossOrganizations<T>(
+    query: string,
+    parameters: (number | string | boolean | Date)[],
+    schema?: ZodType<T>
+  ): Promise<Result<T[], string>> {
+    return this.dbQuery<T>(query, parameters, schema);
+  }
+
   async dbQuery<T>(
     query: string,
     parameters: (number | string | boolean | Date)[],

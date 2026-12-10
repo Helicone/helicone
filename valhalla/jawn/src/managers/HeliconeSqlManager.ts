@@ -3,6 +3,10 @@ import {
   ExecuteSqlResponse,
 } from "../controllers/public/heliconeSqlController";
 import { clickhouseDb } from "../lib/db/ClickhouseWrapper";
+import {
+  isExperientialClickhouse,
+  publicHqlError,
+} from "../lib/db/experientialClickhouse";
 import { AuthParams } from "../packages/common/auth/types";
 import { ok, Result, isError } from "../packages/common/result";
 import {
@@ -141,6 +145,73 @@ export const FORBIDDEN_TABLE_FUNCTIONS = [
   "paimonAzureCluster",
   "paimonHDFSCluster",
 ];
+
+/**
+ * Scalar functions that answer about the server, its settings or tables the
+ * query cannot read: none of them is analytics over request_response_rmt, and
+ * on a shared ClickHouse they disclose the deployment (hostName, serverUUID,
+ * getServerSetting, filesystem*), the session's settings (getSetting, which
+ * also reads the row policy's organization setting by a computed name,
+ * verify-2 #13) or the whole server's table and column names
+ * (hasColumnInTable, verify-2b N6). joinGet and dictGet* read other tables.
+ */
+export const FORBIDDEN_SCALAR_FUNCTIONS = [
+  "getSetting",
+  "getSettingOrDefault",
+  "getServerSetting",
+  "getMergeTreeSetting",
+  "getMacro",
+  "getClientHTTPHeader",
+  "getOSKernelVersion",
+  "getServerPort",
+  "hostName",
+  "fqdn",
+  "fullHostName",
+  "serverUUID",
+  "displayName",
+  "uptime",
+  "buildId",
+  "tcpPort",
+  "filesystemAvailable",
+  "filesystemCapacity",
+  "filesystemUnreserved",
+  "hasColumnInTable",
+  "currentUser",
+  "current_user",
+  "user",
+  "authenticatedUser",
+  "currentProfiles",
+  "enabledProfiles",
+  "defaultProfiles",
+  "currentRoles",
+  "current_role",
+  "enabledRoles",
+  "defaultRoles",
+  "currentDatabase",
+  "current_database",
+  "currentSchemas",
+  "current_schemas",
+  "database",
+  "schema",
+  "shardNum",
+  "shardCount",
+  "globalVariable",
+  "zookeeperSessionUptime",
+  "joinGet",
+  "joinGetOrNull",
+  "dictGet[A-Za-z0-9_]*",
+  "dictHas",
+  "dictIsIn",
+  "catboostEvaluate",
+  "transactionID",
+  "transactionLatestSnapshot",
+  "transactionOldestSnapshot",
+];
+
+const forbiddenScalarFunctionPattern = new RegExp(
+  `\\b(${FORBIDDEN_SCALAR_FUNCTIONS.join("|")})\\s*\\(`,
+  "i"
+);
 
 /** Databases a query may never name: only the allowlisted tables, bare. */
 const FORBIDDEN_DATABASES = [
@@ -339,6 +410,14 @@ export function validateSql(sql: string): Result<null, HqlError> {
     return hqlError(
       HqlErrorCode.INVALID_TABLE,
       `Table function '${tableFunctionMatch[1]}' is not allowed`
+    );
+  }
+
+  const scalarMatch = stripped.match(forbiddenScalarFunctionPattern);
+  if (scalarMatch) {
+    return hqlError(
+      HqlErrorCode.INVALID_STATEMENT,
+      `Function '${scalarMatch[1]}' is not allowed`
     );
   }
 
@@ -640,7 +719,10 @@ export class HeliconeSqlManager {
         withActiveSpan()?.setTag("error.type", errorCode);
         withActiveSpan()?.setTag("error.phase", "clickhouse_execution");
         withActiveSpan()?.setTag("error.message", errorString);
-        return hqlError(errorCode, errorString);
+        return hqlError(
+          errorCode,
+          isExperientialClickhouse() ? publicHqlError(errorString) : errorString
+        );
       }
 
       // Enrich results with S3 bodies if request_body or response_body columns are present
@@ -729,7 +811,10 @@ export class HeliconeSqlManager {
         withActiveSpan()?.setTag("error.type", errorCode);
         withActiveSpan()?.setTag("error.phase", "clickhouse_execution");
         withActiveSpan()?.setTag("error.message", errorString);
-        return hqlError(errorCode, errorString);
+        return hqlError(
+          errorCode,
+          isExperientialClickhouse() ? publicHqlError(errorString) : errorString
+        );
       }
 
       // For admin queries, skip S3 enrichment to avoid cross-org access issues

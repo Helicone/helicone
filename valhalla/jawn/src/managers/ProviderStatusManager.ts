@@ -226,11 +226,11 @@ export class ProviderStatusManager {
     ).join(",")})`;
 
     const [timeSeriesResult, totalResult] = await Promise.all([
-      clickhouseDb.dbQuery<TimeSeriesQueryResult>(
+      clickhouseDb.dbQueryAcrossOrganizations<TimeSeriesQueryResult>(
         this.getTimeSeriesQuery(providerList),
         []
       ),
-      clickhouseDb.dbQuery<TotalMetricsQueryResult>(
+      clickhouseDb.dbQueryAcrossOrganizations<TotalMetricsQueryResult>(
         this.getTotalMetricsQuery(providerList),
         []
       ),
@@ -290,11 +290,11 @@ export class ProviderStatusManager {
     const providerList = `'${upperProvider}'`;
 
     const [timeSeriesResult, totalResult] = await Promise.all([
-      clickhouseDb.dbQuery<TimeSeriesQueryResult>(
+      clickhouseDb.dbQueryAcrossOrganizations<TimeSeriesQueryResult>(
         this.getTimeSeriesQuery(providerList, timeFrame),
         []
       ),
-      clickhouseDb.dbQuery<TotalMetricsQueryResult>(
+      clickhouseDb.dbQueryAcrossOrganizations<TotalMetricsQueryResult>(
         this.getTotalMetricsQuery(providerList),
         []
       ),
