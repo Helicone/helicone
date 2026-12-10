@@ -335,6 +335,36 @@ export function getWalletRouter(
     }
   );
 
+  // Undo a handoff: once every movement is booked, Experiential books its
+  // balance for the org back to zero and this wallet takes exactly that back
+  // (plus whatever happened here meanwhile). Retry on a 409.
+  router.post(
+    "/admin/wallet/:orgId/migration/undo-handoff",
+    async (
+      { params: { orgId } },
+      requestWrapper: RequestWrapper,
+      env: Env,
+      _ctx: ExecutionContext
+    ) => {
+      const authError = validateAdminAuth(requestWrapper, env);
+      if (authError) return authError;
+      const walletStub = env.WALLET.get(env.WALLET.idFromName(orgId));
+      try {
+        const result = await walletStub.undoHandoff(orgId);
+        if (result.error !== null) {
+          return InternalResponse.newError(result.error, 409);
+        }
+        console.log(`Wallet handoff undone: orgId=${orgId}`);
+        return InternalResponse.successJSON(result.data);
+      } catch (e) {
+        return InternalResponse.newError(
+          e instanceof Error ? e.message : "Failed to undo the handoff",
+          500
+        );
+      }
+    }
+  );
+
   // Admin endpoint to remove entry from disallow list
   router.delete(
     "/admin/wallet/:orgId/disallow-list",

@@ -200,6 +200,71 @@ describe("wallet handoff to Experiential", () => {
     });
   });
 
+  // verify-3b F6: a settled purchase is spendable at once, forwarded or not.
+  it("lets a customer spend a purchase that has not reached Experiential yet", async () => {
+    await runInDurableObject(wallet, (w: any) => {
+      w.handoffToExperiential(ORG_ID, false);
+      w.recordForwardResult(["opening"], 0, null); // spent everything on Experiential
+      expect(w.reserveCostInEscrow(ORG_ID, "r1", 5, CREDIT_LINE).error?.statusCode).toBe(429);
+      w.addCredits(500, "evt_topup"); // $5 paid; Experiential unreachable
+      expect(w.reserveCostInEscrow(ORG_ID, "r2", 5, CREDIT_LINE).error).toBeNull();
+      // Capped by what was paid: 500 cents less the 5 held, less the 1-cent minimum reserve.
+      expect(w.reserveCostInEscrow(ORG_ID, "r3", 495, CREDIT_LINE).error?.statusCode).toBe(429);
+    });
+  });
+
+  it("never starts another auto top-off while a purchase is unforwarded", async () => {
+    await runInDurableObject(wallet, async (w: any) => {
+      await w.ctx.storage.put("org_id", ORG_ID);
+      w.handoffToExperiential(ORG_ID, false);
+      w.addCredits(500, "evt_topup");
+      expect(w.topoffBlockedByPendingPurchase()).toBe(true);
+      const due = Date.now() - 1;
+      await w.ctx.storage.put("topoff_due_at", due);
+      await w.alarm(); // forwarding fails here (no Experiential settings)
+      // The check was put off, not run: the due time moved later.
+      expect(await w.ctx.storage.get("topoff_due_at")).toBeGreaterThan(due);
+    });
+  });
+
+  it("undoes a handoff without losing a movement in either direction", async () => {
+    await runInDurableObject(wallet, (w: any) => {
+      w.addDispute("dp_open", "ch_1", 200, "usd", "fraudulent", "needs_response", "e1");
+      w.handoffToExperiential(ORG_ID, false);
+      // Nothing may be waiting before the undo starts.
+      expect(w.prepareUndo().error).toContain("waiting");
+      const all = w.nextForwardBatch(100).map((m: any) => m.movement_id);
+      w.recordForwardResult(all, 0, null);
+      const prepared = w.prepareUndo();
+      expect(prepared.error).toBeNull();
+      // Resuming returns the same undo.
+      expect(w.prepareUndo().data.undoId).toBe(prepared.data.undoId);
+      // Here, after the prepare: a 2-cent debit stays queued and is not sent.
+      w.directDebit(ORG_ID, 2);
+      expect(w.nextForwardBatch(100).length).toBeGreaterThan(0);
+      // Experiential booked the closing: $30 was left there (the org spent there too).
+      const state = w.finishUndo(ORG_ID, prepared.data.undoId, 30 * 1_000_000_000);
+      expect(state.handoffAt).toBeNull();
+      expect(state.pendingMovements).toBe(0);
+      // $30, minus the debit since, plus the dispute hold (this wallet never deducts disputes).
+      expect(w.getWalletState(ORG_ID).balance).toBe(3_000 - 2 + 200);
+      // Authoritative again: new movements are not queued.
+      w.directDebit(ORG_ID, 1);
+      expect(w.nextForwardBatch(100)).toHaveLength(0);
+    });
+  });
+
+  it("forwards nothing while an undo is in progress", async () => {
+    await runInDurableObject(wallet, async (w: any) => {
+      w.handoffToExperiential(ORG_ID, false);
+      w.recordForwardResult(["opening"], 0, null);
+      w.prepareUndo();
+      w.directDebit(ORG_ID, 3);
+      expect(await w.forwardMovements(ORG_ID)).toBe(true);
+      expect(w.getWalletState(ORG_ID).migration.pendingMovements).toBe(1);
+    });
+  });
+
   it("is a no-op for a wallet that never hands off", async () => {
     await runInDurableObject(wallet, (w: any) => {
       w.directDebit(ORG_ID, 3);
@@ -266,6 +331,7 @@ describe("wallet forwarder transport", () => {
     const result = await forwardToExperiential(ENV, "ORG-ID", MOVES, fake);
     expect(result).toEqual({
       appliedIds: ["opening"],
+      appliedAmountsNano: {},
       rejected: [],
       availableNano: 70,
       error: null,

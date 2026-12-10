@@ -92,7 +92,8 @@ export type MovementKind =
   | "purchase"
   | "refund"
   | "dispute"
-  | "dispute_won";
+  | "dispute_won"
+  | "closing";
 
 export interface PurchasedCredits {
   id: string;
@@ -228,6 +229,15 @@ export class Wallet extends DurableObject<Env> {
       -- Disputed amounts held back on Experiential's ledger (queued as a
       -- 'dispute' movement), released once ('dispute_won') when the dispute
       -- ends without the money leaving: won, warning_closed, charge_refunded.
+      -- A handoff undone (the wallet is authoritative again): one row per
+      -- undo, with the balance Experiential handed back. Kept as a record.
+      CREATE TABLE IF NOT EXISTS handoff_undos (
+        id TEXT PRIMARY KEY,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER,
+        closing_nano INTEGER,
+        adjustment_units INTEGER
+      );
       CREATE TABLE IF NOT EXISTS dispute_holds (
         dispute_id TEXT PRIMARY KEY,
         units INTEGER NOT NULL,
@@ -321,6 +331,39 @@ export class Wallet extends DurableObject<Env> {
     });
   }
 
+  // Movements not yet booked by Experiential, signed as they will book there:
+  // purchases (settled money, already in this wallet) add at once, so a
+  // customer who just topped up can spend while forwarding is down; refunds,
+  // dispute holds and debits subtract. Releases (dispute_won) wait for the
+  // booking. The opening is the remote figure itself, never counted here.
+  private pendingSignedUnits(): number {
+    return this.ctx.storage.sql
+      .exec<{ total: number }>(
+        `SELECT COALESCE(SUM(CASE kind
+           WHEN 'purchase' THEN units
+           WHEN 'debit' THEN -units
+           WHEN 'refund' THEN -units
+           WHEN 'dispute' THEN -units
+           ELSE 0 END), 0) as total
+         FROM forward_queue WHERE forwarded = 0`
+      )
+      .one().total;
+  }
+
+  private pendingPurchaseCount(): number {
+    return this.ctx.storage.sql
+      .exec<{ n: number }>(
+        "SELECT COUNT(*) as n FROM forward_queue WHERE forwarded = 0 AND kind = 'purchase'"
+      )
+      .one().n;
+  }
+
+  // Auto top-off waits while an earlier purchase has not reached Experiential:
+  // its money is real, and charging again on a stale balance double charges.
+  topoffBlockedByPendingPurchase(): boolean {
+    return this.isHandedOff() && this.pendingPurchaseCount() > 0;
+  }
+
   private pendingDebitUnits(): number {
     return this.ctx.storage.sql
       .exec<{ total: number }>(
@@ -350,7 +393,7 @@ export class Wallet extends DurableObject<Env> {
     }
     return Math.min(
       localAvailableUnits,
-      row.remote_available_units - this.pendingDebitUnits() - this.openEscrowUnits()
+      row.remote_available_units + this.pendingSignedUnits() - this.openEscrowUnits()
     );
   }
 
@@ -526,6 +569,135 @@ export class Wallet extends DurableObject<Env> {
         error
       );
     });
+  }
+
+  private undoInProgress(): boolean {
+    return (
+      this.ctx.storage.sql
+        .exec<{ n: number }>(
+          "SELECT COUNT(*) as n FROM handoff_undos WHERE finished_at IS NULL"
+        )
+        .one().n > 0
+    );
+  }
+
+  // Undoing a handoff, step 1: only once every earlier movement is booked
+  // (a debit row still under half a nano-USD is not waited for), so the
+  // closing Experiential books reflects everything this wallet sent.
+  // Idempotent: an unfinished undo is resumed.
+  prepareUndo(): Result<{ undoId: string }, string> {
+    return this.ctx.storage.transactionSync(() => {
+      if (!this.isHandedOff()) {
+        return err("This wallet is not handed off");
+      }
+      const open = this.ctx.storage.sql
+        .exec<{ id: string }>(
+          "SELECT id FROM handoff_undos WHERE finished_at IS NULL LIMIT 1"
+        )
+        .toArray()[0];
+      if (open) {
+        return ok({ undoId: open.id });
+      }
+      const waiting = this.ctx.storage.sql
+        .exec<{ n: number }>(
+          "SELECT COUNT(*) as n FROM forward_queue WHERE forwarded = 0 AND NOT (open = 1 AND units < ?)",
+          HALF_NANO_UNITS
+        )
+        .one().n;
+      if (waiting > 0) {
+        return err(
+          `${waiting} movement(s) still waiting to reach Experiential; retry once forwarding catches up`
+        );
+      }
+      const undoId = crypto.randomUUID();
+      this.ctx.storage.sql.exec(
+        "INSERT INTO handoff_undos (id, started_at) VALUES (?, ?)",
+        undoId,
+        Date.now()
+      );
+      return ok({ undoId });
+    });
+  }
+
+  // Step 2, once Experiential booked the closing and answered closingNano:
+  // this wallet's balance becomes exactly Experiential's balance at the
+  // closing, plus what happened here since (movements still queued), plus the
+  // dispute holds not released (this wallet never deducts a dispute). The
+  // difference is one credit row; then the handoff state is cleared and the
+  // wallet is authoritative again. Nothing is lost in either direction.
+  finishUndo(orgId: string, undoId: string, closingNano: number): WalletMigrationState {
+    this.ctx.storage.transactionSync(() => {
+      const credits = this.ctx.storage.sql
+        .exec<{ total: number }>(
+          "SELECT COALESCE(SUM(credits), 0) as total FROM credit_purchases"
+        )
+        .one().total;
+      const debits = this.ctx.storage.sql
+        .exec<{ total: number }>(
+          "SELECT COALESCE(SUM(debits), 0) as total FROM aggregated_debits WHERE org_id = ?",
+          orgId
+        )
+        .one().total;
+      const sinceClosing = this.ctx.storage.sql
+        .exec<{ total: number }>(
+          `SELECT COALESCE(SUM(CASE kind
+             WHEN 'purchase' THEN units
+             WHEN 'dispute_won' THEN units
+             WHEN 'debit' THEN -units
+             WHEN 'refund' THEN -units
+             WHEN 'dispute' THEN -units
+             ELSE 0 END), 0) as total
+           FROM forward_queue WHERE forwarded = 0`
+        )
+        .one().total;
+      const heldDisputes = this.ctx.storage.sql
+        .exec<{ total: number }>(
+          "SELECT COALESCE(SUM(units), 0) as total FROM dispute_holds WHERE released = 0"
+        )
+        .one().total;
+      const target = closingNano * NANO_TO_UNITS + sinceClosing + heldDisputes;
+      const adjustment = target - (credits - debits);
+      if (adjustment !== 0) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO credit_purchases (id, created_at, credits, reference_id) VALUES (?, ?, ?, ?)",
+          crypto.randomUUID(),
+          Date.now(),
+          adjustment,
+          `handoff-undo:${undoId}`
+        );
+      }
+      this.ctx.storage.sql.exec(
+        "UPDATE handoff_undos SET finished_at = ?, closing_nano = ?, adjustment_units = ? WHERE id = ?",
+        Date.now(),
+        closingNano,
+        adjustment,
+        undoId
+      );
+      this.ctx.storage.sql.exec("DELETE FROM forward_queue");
+      this.ctx.storage.sql.exec("DELETE FROM dispute_holds");
+      this.ctx.storage.sql.exec("DELETE FROM migration_state");
+    });
+    return this.getMigrationState();
+  }
+
+  // The whole undo: prepare, forward the one closing, finish. Retrying after a
+  // failure at any step is safe (the closing is idempotent per org).
+  async undoHandoff(orgId: string): Promise<Result<WalletMigrationState, string>> {
+    const prepared = this.prepareUndo();
+    if (prepared.error !== null) {
+      return err(prepared.error);
+    }
+    const closingId = `closing-${prepared.data.undoId}`;
+    const result = await forwardToExperiential(forwarderEnv(this.env), orgId, [
+      { id: closingId, kind: "closing", units: 0, occurredAtMs: Date.now() },
+    ]);
+    const closingNano = result.appliedAmountsNano[closingId];
+    if (!result.appliedIds.includes(closingId) || closingNano === undefined) {
+      return err(
+        `Experiential did not book the closing: ${result.error ?? result.rejected.map((r) => r.reason).join(", ")}`
+      );
+    }
+    return ok(this.finishUndo(orgId, prepared.data.undoId, closingNano));
   }
 
   carriesDebt(): boolean {
@@ -1348,6 +1520,12 @@ export class Wallet extends DurableObject<Env> {
   // refuses for good becomes a dead letter (logged, counted in the state) and
   // the rest keep flowing. Returns true when nothing is left to send.
   async forwardMovements(orgId: string): Promise<boolean> {
+    // While an undo is in progress nothing else leaves: the closing must be
+    // booked on exactly what was booked before it (movements queued since
+    // stay here and are counted into this wallet when the undo finishes).
+    if (this.undoInProgress()) {
+      return true;
+    }
     const batch = this.nextForwardBatch(FORWARD_BATCH);
     const result = await forwardToExperiential(
       forwarderEnv(this.env),
@@ -1397,6 +1575,15 @@ export class Wallet extends DurableObject<Env> {
     }
     if (topoffDue !== undefined && topoffDue > now) {
       await this.scheduleAlarmAt(topoffDue);
+      return;
+    }
+    if (this.topoffBlockedByPendingPurchase()) {
+      // An earlier purchase (a top-off included) has not reached Experiential
+      // yet: its money already counts here, so wait instead of charging again.
+      console.warn(`auto_topoff_waits_for_forwarding org=${orgId}`);
+      const later = now + MS_BETWEEN_ALARMS;
+      await this.ctx.storage.put(TOPOFF_DUE_KEY, later);
+      await this.scheduleAlarmAt(later);
       return;
     }
     await this.ctx.storage.delete(TOPOFF_DUE_KEY);
