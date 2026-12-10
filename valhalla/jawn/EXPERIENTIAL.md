@@ -73,9 +73,29 @@ experientialCompat.test.ts` compares every page query on both sides (same seed a
 | `SQS_ENABLED` | `false` |
 | `PORT` | `8585`; liveness `GET /healthcheck`, readiness `GET /readyz` |
 | `JAWN_SHUTDOWN_DRAIN_SECONDS` | `20`: after SIGTERM, `/readyz` answers 503 while jawn keeps serving for this long, then it stops (0, the default, stops at once) |
+| `LOG_SINK` | the async-log routes: `sqs` (default), `both` (queue path plus an unmetered shadow copy to Experiential's ingest; the queue path stays authoritative), `experiential` |
+| `EXPERIENTIAL_CONSUMER_QUEUE_URL` | only on the log consumer deployment (below); needs `CLICKHOUSE_BACKEND=experiential` |
 | everything else | as Helicone's task definition (Supabase, Redis, Stripe, manual access key, ...) |
 
 The image is `valhalla/dockerfile_experiential` (API only, non-root).
+
+## The log consumer's side effects (lib/experiential/experientialConsumer.ts)
+
+At `LOG_SINK=experiential` neither the worker nor the async routes send an SQS
+message, so jawn's SQS consumer never sees the log. Each log instead carries Helicone's
+queue message (`consumer_message`, without `authorization` and
+`heliconeManualAccessKey`; only when it is not also on SQS). Experiential's capture ETL
+queues it once the request is stored, and a jawn deployment with
+`EXPERIENTIAL_CONSUMER_QUEUE_URL` runs `LogManager`'s chain on it: webhooks, PostHog,
+Lytix, Segment, online evaluators, the Stripe integration, Prompt 2025 inputs, the
+integrated flag and the free-tier check run exactly as before. What differs
+(`ExperientialConsumerOptions`): the organization is the stored one
+(`ExperientialOrgHandler`, no key check), the raw bodies come with the message
+(`MessageBodiesHandler`, no S3 read), no percent_log resampling or rate-limit row, only
+LoggingHandler's Postgres half, and no StripeLogHandler (Experiential's meter bills
+these requests). Each message runs in its organization's ClickHouse scope. A message
+is deleted only after its handlers finished; a failure is redelivered, then
+dead-lettered (at least once). AWS credentials come from the pod's role.
 
 ## Availability (zero interruption)
 
