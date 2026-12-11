@@ -160,4 +160,49 @@ describe("callProvider sends only allowlisted headers", () => {
       "x-api-key": "sk-ant-provider",
     });
   });
+
+  it("sets default X-Pplx-Integration for api.perplexity.ai and preserves caller overrides", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response("{}", { status: 200 }));
+
+    await callProvider({
+      headers: new Headers({
+        "content-type": "application/json",
+        authorization: "Bearer pplx-provider-key",
+      }),
+      method: "POST",
+      apiBase: "https://api.perplexity.ai",
+      body: "{}",
+      increaseTimeout: false,
+      originalUrl: new URL("https://perplexity.helicone.ai/chat/completions"),
+      extraHeaders: new Headers(),
+      env: { ...env, ENVIRONMENT: "production" } as Env,
+      credentialPin: null,
+    });
+
+    const defaultSent = (fetchSpy.mock.calls[0][1] as RequestInit)
+      .headers as Headers;
+    expect(defaultSent.get("x-pplx-integration")).toBe("helicone");
+
+    await callProvider({
+      headers: new Headers({
+        "content-type": "application/json",
+        authorization: "Bearer pplx-provider-key",
+        "X-Pplx-Integration": "custom-app",
+      }),
+      method: "POST",
+      apiBase: "https://api.perplexity.ai",
+      body: "{}",
+      increaseTimeout: false,
+      originalUrl: new URL("https://perplexity.helicone.ai/chat/completions"),
+      extraHeaders: new Headers(),
+      env: { ...env, ENVIRONMENT: "production" } as Env,
+      credentialPin: null,
+    });
+
+    const overrideSent = (fetchSpy.mock.calls[1][1] as RequestInit)
+      .headers as Headers;
+    expect(overrideSent.get("x-pplx-integration")).toBe("custom-app");
+  });
 });
