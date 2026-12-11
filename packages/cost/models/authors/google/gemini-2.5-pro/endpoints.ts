@@ -20,6 +20,7 @@ export const endpoints = {
       },
       {
         threshold: 200000,
+        thresholdExclusive: true,
         input: 0.0000025,
         output: 0.000015,
       },
@@ -67,6 +68,7 @@ export const endpoints = {
       },
       {
         threshold: 200000,
+        thresholdExclusive: true,
         input: 0.0000025,
         output: 0.000015,
       },

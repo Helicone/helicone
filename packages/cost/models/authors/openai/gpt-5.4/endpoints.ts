@@ -19,6 +19,7 @@ export const endpoints = {
       },
       {
         threshold: 272000,
+        thresholdExclusive: true,
         input: 0.000005, // $5.00 per 1M tokens (2x for >272K context)
         output: 0.0000225, // $22.50 per 1M tokens (1.5x for >272K context)
       },
@@ -67,6 +68,7 @@ export const endpoints = {
       },
       {
         threshold: 272000,
+        thresholdExclusive: true,
         input: 0.000005_275, // $5.275/1M - worst-case: $5.00/1M (OpenAI) * 1.055
         output: 0.000023_7375, // $23.7375/1M - worst-case: $22.50/1M (OpenAI) * 1.055
       },
@@ -112,6 +114,7 @@ export const endpoints = {
       },
       {
         threshold: 272000,
+        thresholdExclusive: true,
         input: 0.000005, // $5.00 per 1M tokens (2x for >272K context)
         output: 0.0000225, // $22.50 per 1M tokens (1.5x for >272K context)
       },
@@ -162,6 +165,7 @@ export const endpoints = {
       },
       {
         threshold: 272000,
+        thresholdExclusive: true,
         input: 0.000005, // $5.00 per 1M tokens (2x for >272K context)
         output: 0.0000225, // $22.50 per 1M tokens (1.5x for >272K context)
       },
@@ -200,6 +204,7 @@ export const endpoints = {
       },
       {
         threshold: 272000,
+        thresholdExclusive: true,
         input: 0.000005, // $5.00 per 1M tokens (2x for >272K context)
         output: 0.0000225, // $22.50 per 1M tokens (1.5x for >272K context)
       },
@@ -248,6 +253,7 @@ export const endpoints = {
       },
       {
         threshold: 272000,
+        thresholdExclusive: true,
         input: 0.000005_275, // $5.275/1M - worst-case: $5.00/1M (OpenAI) * 1.055
         output: 0.000023_7375, // $23.7375/1M - worst-case: $22.50/1M (OpenAI) * 1.055
       },
@@ -293,6 +299,7 @@ export const endpoints = {
       },
       {
         threshold: 272000,
+        thresholdExclusive: true,
         input: 0.000005, // $5.00 per 1M tokens (2x for >272K context)
         output: 0.0000225, // $22.50 per 1M tokens (1.5x for >272K context)
       },
@@ -343,6 +350,7 @@ export const endpoints = {
       },
       {
         threshold: 272000,
+        thresholdExclusive: true,
         input: 0.000005, // $5.00 per 1M tokens (2x for >272K context)
         output: 0.0000225, // $22.50 per 1M tokens (1.5x for >272K context)
       },

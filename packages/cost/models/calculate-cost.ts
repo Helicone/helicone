@@ -102,7 +102,13 @@ function getPricingTier(
   let matchedTierIndex = 0;
   // Find the highest threshold that the value meets
   for (let i = 0; i < preprocessedPricing.length; i++) {
-    if (value >= preprocessedPricing[i].threshold) {
+    const tier = preprocessedPricing[i];
+    // Vendors disagree at the boundary: Google and OpenAI bill the higher
+    // tier only strictly above the threshold, while others include it.
+    const meets = tier.thresholdExclusive
+      ? value > tier.threshold
+      : value >= tier.threshold;
+    if (meets) {
       matchedTierIndex = i;
       // Don't break - continue to find the highest matching threshold
     }
@@ -151,6 +157,21 @@ function getThresholdValueFunction(provider: ModelProviderName): (usage: ModelUs
         }
       }
     case "xai":
+      return (usage: ModelUsage, field: CostBreakdownField) => {
+        switch (field) {
+          case "inputCost":
+          case "outputCost":
+          case "cachedInputCost":
+            return usage.input + (usage.cacheDetails?.cachedInput ?? 0);
+          default:
+            return 0;
+        }
+      }
+    case "openai":
+      // gpt-5.4's 272k tier is keyed on the whole prompt, including cached
+      // tokens. Without this case the threshold is compared against 0 and the
+      // tier never applies; keying it on `usage.input` alone would also leave
+      // cached tokens on the base rate past the boundary.
       return (usage: ModelUsage, field: CostBreakdownField) => {
         switch (field) {
           case "inputCost":
