@@ -6,6 +6,12 @@ import {
   forwardToExperiential,
   forwarderEnv,
 } from "../experiential/walletForwarder";
+import {
+  CREDIT_LINE_PAUSED,
+  CREDIT_LINE_PAUSED_MESSAGE,
+  OrgCreditLine,
+  hasCreditLine,
+} from "../experiential/creditLinePause";
 
 export const MS_BETWEEN_ALARMS = 5 * 1000 * 60; // 5 minutes
 
@@ -464,8 +470,13 @@ export class Wallet extends DurableObject<Env> {
   // off only with carryDebt, decided here in the same transaction as the read.
   handoffToExperiential(
     orgId: string,
-    carryDebt: boolean
+    carryDebt: boolean,
+    creditLine: OrgCreditLine
   ): Result<WalletMigrationState, string> {
+    // Credit-line wallets are paused (owner decision): never handed off.
+    if (hasCreditLine(creditLine) && !this.isHandedOff()) {
+      return err(`${CREDIT_LINE_PAUSED}: ${CREDIT_LINE_PAUSED_MESSAGE}`);
+    }
     void this.ctx.storage.put("org_id", orgId);
     const refused = this.ctx.storage.transactionSync((): string | null => {
       if (this.isHandedOff()) {
