@@ -9,14 +9,38 @@ import { AbstractLogHandler } from "./AbstractLogHandler";
 import { HandlerContext } from "./HandlerContext";
 import crypto from "crypto";
 import * as Sentry from "@sentry/node";
-import { validateExternalUrl } from "../../utils/ssrfGuard";
-import { stableEventUuid } from "../experiential/sideEffects";
+import { HOST_UNRESOLVED, validateExternalUrl } from "../../utils/ssrfGuard";
+import {
+  DeliveryOutcome,
+  destinationHost,
+  SideEffectReport,
+  stableEventUuid,
+} from "../experiential/sideEffects";
+
+const DEFAULT_POSTHOG_HOST = "https://app.posthog.com";
+
+/** posthog-node's flush() refusal: an HTTP status is PostHog's answer, anything else is not. */
+export function posthogDeliveryOutcome(error: unknown): DeliveryOutcome {
+  const status = (error as { name?: string; status?: unknown } | null)?.status;
+  if (
+    (error as { name?: string } | null)?.name === "PostHogFetchHttpError" &&
+    typeof status === "number"
+  ) {
+    return { status: "answered", detail: `PostHog answered ${status}` };
+  }
+  return {
+    status: "retry",
+    detail: error instanceof Error ? error.message : String(error),
+  };
+}
 
 export class PostHogHandler extends AbstractLogHandler {
   private posthogEvents: PostHogEvent[] = [];
   // Experiential's consumer (lib/experiential/sideEffects.ts): send each event
   // before handleResults resolves, under an id stable across redeliveries.
   private readonly awaitDelivery: boolean;
+  /** One per event on Experiential's consumer (lib/experiential/sideEffects.ts). */
+  public readonly reports: SideEffectReport[] = [];
 
   constructor(options: { awaitDelivery?: boolean } = {}) {
     super();
@@ -48,10 +72,26 @@ export class PostHogHandler extends AbstractLogHandler {
 
   public async handleResults(): PromiseGenericResult<string> {
     for (const event of this.posthogEvents) {
+      const report = (outcome: DeliveryOutcome) => {
+        if (this.awaitDelivery) {
+          this.reports.push({
+            effect: "posthog",
+            requestId: event.requestId ?? "",
+            destination: destinationHost(event.host ?? DEFAULT_POSTHOG_HOST),
+            outcome,
+          });
+        }
+      };
       // The host is customer-supplied: refuse internal addresses.
       if (event.host) {
         const allowed = await validateExternalUrl(event.host);
         if (allowed.error !== null) {
+          // A name that did not resolve is no verdict on the host: retried.
+          report(
+            allowed.error === HOST_UNRESOLVED
+              ? { status: "retry", detail: allowed.error }
+              : { status: "skipped", detail: allowed.error }
+          );
           continue;
         }
       }
@@ -81,14 +121,16 @@ export class PostHogHandler extends AbstractLogHandler {
         if (this.awaitDelivery) {
           try {
             await posthogClient.deliver();
+            report({ status: "delivered" });
           } catch (error) {
-            // PostHog answered (or was unreachable): a finished attempt.
-            console.error(
-              `PostHog delivery failed for request ${event.requestId}: ${error}`
-            );
+            report(posthogDeliveryOutcome(error));
           }
         }
       } catch (error: any) {
+        report({
+          status: "retry",
+          detail: error instanceof Error ? error.message : String(error),
+        });
         Sentry.captureException(new Error(JSON.stringify(error)), {
           tags: {
             type: "WebhookError",

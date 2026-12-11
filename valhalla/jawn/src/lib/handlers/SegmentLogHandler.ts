@@ -1,5 +1,8 @@
 import * as Sentry from "@sentry/node";
-import { segmentMessageId } from "../experiential/sideEffects";
+import {
+  SideEffectReport,
+  segmentMessageId,
+} from "../experiential/sideEffects";
 import {
   PromiseGenericResult,
   Result,
@@ -38,12 +41,12 @@ async function getSegmentConfig(
       ["segment", organizationId]
     );
 
-    if (
-      integrationResult.error ||
-      !integrationResult.data ||
-      integrationResult.data.length === 0
-    ) {
-      return err("No active segment integration found");
+    if (integrationResult.error) {
+      // The lookup failed: no verdict on whether Segment is configured.
+      return err(`Segment integration lookup failed: ${integrationResult.error}`);
+    }
+    if (!integrationResult.data || integrationResult.data.length === 0) {
+      return ok(null);
     }
 
     // Get the decrypted provider key
@@ -56,19 +59,13 @@ async function getSegmentConfig(
       [SEGMENT_PROVIDER_NAME, organizationId]
     );
 
-    if (
-      writeKeyResult.error ||
-      !writeKeyResult.data ||
-      writeKeyResult.data.length === 0
-    ) {
-      if (writeKeyResult.error) {
-        console.error(
-          "Error fetching segment write key:",
-          writeKeyResult.error
-        );
-      }
-
+    if (writeKeyResult.error) {
+      console.error("Error fetching segment write key:", writeKeyResult.error);
       return err("Failed to fetch segment write key");
+    }
+    if (!writeKeyResult.data || writeKeyResult.data.length === 0) {
+      // An active integration without a write key: nothing to send.
+      return ok(null);
     }
 
     const writeKey = writeKeyResult.data[0].decrypted_provider_key;
@@ -117,6 +114,8 @@ export class SegmentLogHandler extends AbstractLogHandler {
   // Experiential's consumer (lib/experiential/sideEffects.ts): an id stable
   // across redeliveries.
   private readonly stableMessageIds: boolean;
+  /** One per request on Experiential's consumer (lib/experiential/sideEffects.ts). */
+  public readonly reports: SideEffectReport[] = [];
   constructor(options: { stableMessageIds?: boolean } = {}) {
     super();
     this.stableMessageIds = options.stableMessageIds === true;
@@ -136,12 +135,25 @@ export class SegmentLogHandler extends AbstractLogHandler {
 
     if (segmentConfig.error) {
       // console.error(segmentConfig.error);
+      if (this.stableMessageIds) {
+        // Our lookup failed, not Segment: the message comes back for it.
+        this.reports.push({
+          effect: "segment",
+          requestId: context.message.log.request.id,
+          destination: "api.segment.io",
+          outcome: { status: "retry", detail: segmentConfig.error },
+        });
+      }
+      return await super.handle(context);
+    }
+    if (!segmentConfig.data) {
+      // This organization has no Segment integration.
       return await super.handle(context);
     }
 
     const segmentEvent = this.mapSegmentEvent(
       context,
-      segmentConfig.data!.writeKey
+      segmentConfig.data.writeKey
     );
 
     this.segmentEvents.push(segmentEvent);
@@ -151,17 +163,43 @@ export class SegmentLogHandler extends AbstractLogHandler {
 
   public async handleResults(): PromiseGenericResult<string> {
     for (const segmentEvent of this.segmentEvents) {
+      const requestId = segmentEvent.properties.requestId;
       try {
         const response = await sendSegmentEvent(segmentEvent);
         if (!response.ok) {
           console.error("Failed to send segment event", await response.text());
         }
+        this.report(
+          requestId,
+          response.ok
+            ? { status: "delivered" }
+            : { status: "answered", detail: `Segment answered ${response.status}` }
+        );
       } catch (error) {
         console.error(error);
+        // No answer from Segment: retried.
+        this.report(requestId, {
+          status: "retry",
+          detail: error instanceof Error ? error.message : String(error),
+        });
       }
     }
 
     return ok("Successfully handled segment logs");
+  }
+
+  private report(
+    requestId: string,
+    outcome: SideEffectReport["outcome"]
+  ): void {
+    if (this.stableMessageIds) {
+      this.reports.push({
+        effect: "segment",
+        requestId,
+        destination: "api.segment.io",
+        outcome,
+      });
+    }
   }
 
   private mapSegmentEvent(

@@ -1,5 +1,12 @@
 import * as Sentry from "@sentry/node";
-import { sendToWebhook, WebhookPayload } from "../clients/webhookSender";
+import {
+  sendToWebhookWithOutcome,
+  WebhookPayload,
+} from "../clients/webhookSender";
+import {
+  destinationHost,
+  SideEffectReport,
+} from "../experiential/sideEffects";
 import { err, ok, PromiseGenericResult } from "../../packages/common/result";
 import { WebhookStore } from "../stores/WebhookStore";
 import { AbstractLogHandler } from "./AbstractLogHandler";
@@ -15,6 +22,8 @@ export class WebhookHandler extends AbstractLogHandler {
   private webhookStore: WebhookStore;
   private s3Client: S3Client;
   private webhookPayloads: WebhookPayload[] = [];
+  /** One per send, read by Experiential's consumer (lib/experiential/sideEffects.ts). */
+  public readonly reports: SideEffectReport[] = [];
   // Experiential's consumer: the request is stored before its message is
   // queued (explabs capture ETL), so Helicone's 30 s wait for ClickHouse is
   // only delay, and a stopping pod would have to wait it out.
@@ -150,16 +159,27 @@ export class WebhookHandler extends AbstractLogHandler {
       this.webhookPayloads.map(async (webhookPayload) => {
         try {
           // Ensure we're sending the most up-to-date data
-          const result = await sendToWebhook(
+          const result = await sendToWebhookWithOutcome(
             webhookPayload.payload,
             webhookPayload.webhook,
             { waitForLogging: this.waitForLogging }
           );
-
-          if (result.error) {
-            console.error("Error sending webhook:", result.error);
-          }
+          this.reports.push({
+            effect: "webhook",
+            requestId: webhookPayload.payload.request.id,
+            destination: destinationHost(webhookPayload.webhook.destination),
+            outcome: result.outcome,
+          });
         } catch (error: any) {
+          this.reports.push({
+            effect: "webhook",
+            requestId: webhookPayload.payload.request.id,
+            destination: destinationHost(webhookPayload.webhook.destination),
+            outcome: {
+              status: "retry",
+              detail: error instanceof Error ? error.message : String(error),
+            },
+          });
           Sentry.captureException(error, {
             tags: {
               type: "WebhookError",

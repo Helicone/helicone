@@ -10,6 +10,8 @@ const record: {
   results: string[];
   hold: Map<string, Promise<void>>;
   throwIn: Set<string>;
+  // What each handler reports after its run (lib/experiential/sideEffects.ts).
+  reports: Map<string, unknown[]>;
 } = {
   built: [],
   ran: [],
@@ -17,12 +19,16 @@ const record: {
   results: [],
   hold: new Map(),
   throwIn: new Set(),
+  reports: new Map(),
 };
 
 function recorderModule(name: string) {
   return {
     [name]: class {
       private next: { handle: (c: unknown) => Promise<unknown> } | null = null;
+      get reports() {
+        return record.reports.get(name) ?? [];
+      }
       constructor(...args: unknown[]) {
         record.built.push({ name, options: args[args.length - 1] });
       }
@@ -179,6 +185,7 @@ function reset() {
   record.results = [];
   record.hold = new Map();
   record.throwIn = new Set();
+  record.reports = new Map();
 }
 
 describe("side effects on Experiential's consumer", () => {
@@ -247,5 +254,70 @@ describe("side effects on Experiential's consumer", () => {
     const options = (name: string) => record.built.find((b) => b.name === name)?.options;
     expect(options("PostHogHandler")).toEqual({ awaitDelivery: false });
     expect(options("WebhookHandler")).toEqual({ waitForLogging: true });
+  });
+
+  it("a side effect with no answer from its destination brings the message back", async () => {
+    reset();
+    const lines: string[] = [];
+    const error = jest.spyOn(console, "error").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    record.reports.set("WebhookHandler", [
+      {
+        effect: "webhook",
+        requestId: "req-i",
+        destination: "hooks.example.com",
+        outcome: { status: "retry", detail: "network_error: ECONNRESET" },
+      },
+    ]);
+    record.reports.set("PostHogHandler", [
+      { effect: "posthog", requestId: "req-i", destination: "app.posthog.com", outcome: { status: "delivered" } },
+    ]);
+    const m = message("req-i");
+    const outcome = await new LogManager().processLogEntries([m], {}, experientialOptions());
+    error.mockRestore();
+    expect(outcome.failed).toEqual([m]);
+    const logged = lines.filter((line) => line.startsWith("experiential_side_effect_undelivered"));
+    expect(logged).toHaveLength(1);
+    expect(JSON.parse(logged[0].split(" ").slice(1).join(" "))).toEqual({
+      effect: "webhook",
+      request_id: "req-i",
+      destination: "hooks.example.com",
+      status: "retry",
+      reason: "network_error: ECONNRESET",
+      retried: true,
+    });
+  });
+
+  it("a destination's own answer is finished: logged, not retried", async () => {
+    reset();
+    const lines: string[] = [];
+    const error = jest.spyOn(console, "error").mockImplementation((line: unknown) => {
+      lines.push(String(line));
+    });
+    record.reports.set("WebhookHandler", [
+      {
+        effect: "webhook",
+        requestId: "req-j",
+        destination: "hooks.example.com",
+        outcome: { status: "answered", detail: "Webhook request failed with status 500" },
+      },
+    ]);
+    record.reports.set("SegmentLogHandler", [
+      {
+        effect: "segment",
+        requestId: "req-j",
+        destination: "api.segment.io",
+        outcome: { status: "skipped", detail: "Skipping webhook due to sample rate" },
+      },
+    ]);
+    const outcome = await new LogManager().processLogEntries([message("req-j")], {}, experientialOptions());
+    error.mockRestore();
+    expect(outcome.failed).toEqual([]);
+    const logged = lines.filter((line) => line.startsWith("experiential_side_effect_undelivered"));
+    expect(logged.map((line) => JSON.parse(line.split(" ").slice(1).join(" ")).retried)).toEqual([
+      false,
+      false,
+    ]);
   });
 });

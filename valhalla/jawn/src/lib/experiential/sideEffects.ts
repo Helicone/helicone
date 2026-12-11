@@ -8,10 +8,18 @@
  * them, bounded per message, before it deletes the message; a message whose
  * side effects did not finish is not deleted and comes back (at least once).
  *
- * A destination that answered with an error (a customer's webhook endpoint,
- * an invalid PostHog key) is a finished attempt, as on Helicone, which never
- * retried any of the four: redelivering for it would fire the message's other
- * side effects again, up to the queue's maxReceiveCount times.
+ * Only a destination's own answer finishes an attempt: an HTTP status from the
+ * customer's webhook endpoint, PostHog, Lytix or Segment. A refusal (a 4xx or
+ * 5xx, an invalid PostHog key) is finished, as on Helicone, which never retried
+ * any of the four: redelivering for it would fire the message's other side
+ * effects again, up to the queue's maxReceiveCount times. Anything that failed
+ * before a destination answered (our own lookup of the organization's
+ * configuration, DNS, connect, TLS, no response in time) is ours to retry: the
+ * message is not deleted and comes back. A side effect the configuration says
+ * not to send (sample rate, property filter, a destination our SSRF policy
+ * refuses) is skipped, and finished. Every side effect that was not delivered is
+ * logged with its request id, destination host, reason and whether it is
+ * retried (experiential_side_effect_undelivered).
  *
  * A redelivered message fires its side effects again. They carry stable ids
  * so a receiver can merge the copies: the webhook body's request_id (Helicone's
@@ -82,5 +90,61 @@ export async function awaitSideEffects(
     return await Promise.race([all, timeout]);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/** What one side effect of one request came to (see the header). */
+export type DeliveryOutcome =
+  | { status: "delivered" }
+  | { status: "answered"; detail: string }
+  | { status: "skipped"; detail: string }
+  | { status: "retry"; detail: string };
+
+export type SideEffectKind = "webhook" | "posthog" | "lytix" | "segment";
+
+export interface SideEffectReport {
+  effect: SideEffectKind;
+  requestId: string;
+  /** The destination's host only (a webhook path can carry the customer's token). */
+  destination: string;
+  outcome: DeliveryOutcome;
+}
+
+/** The host of a destination URL, for logs; never its path or query. */
+export function destinationHost(url: string | undefined | null): string {
+  if (!url) {
+    return "";
+  }
+  try {
+    return new URL(url).host;
+  } catch {
+    return "(unparsable)";
+  }
+}
+
+/** True when a report asks for the message to come back. */
+export function needsRedelivery(reports: readonly SideEffectReport[]): boolean {
+  return reports.some((report) => report.outcome.status === "retry");
+}
+
+/** One line per side effect that was not delivered. */
+export function logUndelivered(
+  reports: readonly SideEffectReport[],
+  log: (line: string) => void = (line) => console.error(line)
+): void {
+  for (const report of reports) {
+    if (report.outcome.status === "delivered") {
+      continue;
+    }
+    log(
+      `experiential_side_effect_undelivered ${JSON.stringify({
+        effect: report.effect,
+        request_id: report.requestId,
+        destination: report.destination,
+        status: report.outcome.status,
+        reason: report.outcome.detail,
+        retried: report.outcome.status === "retry",
+      })}`
+    );
   }
 }

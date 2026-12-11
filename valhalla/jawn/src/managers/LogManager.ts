@@ -40,6 +40,8 @@ import {
 } from "../lib/experiential/consumerHandlers";
 import {
   awaitSideEffects,
+  logUndelivered,
+  needsRedelivery,
   sideEffectsTimeoutMs,
 } from "../lib/experiential/sideEffects";
 
@@ -143,7 +145,9 @@ export class LogManager {
     const posthogHandler = new PostHogHandler({
       awaitDelivery: experiential !== undefined,
     });
-    const lytixHandler = new LytixHandler();
+    const lytixHandler = new LytixHandler({
+      reportOutcomes: experiential !== undefined,
+    });
 
     const webhookHandler = new WebhookHandler(new WebhookStore(), {
       waitForLogging: experiential === undefined,
@@ -322,6 +326,19 @@ export class LogManager {
               ],
               sideEffectsTimeoutMs()
             );
+      // Every side effect that was not delivered, retried or not.
+      const reports = [
+        ...posthogHandler.reports,
+        ...lytixHandler.reports,
+        ...segmentHandler.reports,
+        ...webhookHandler.reports,
+      ];
+      logUndelivered(reports);
+      if (verdict.done && needsRedelivery(reports)) {
+        // A side effect got no answer from its destination: the message
+        // comes back, and the ones already delivered repeat under their ids.
+        logMessages.forEach((message) => failed.add(message));
+      }
       if (!verdict.done) {
         console.error(
           `Experiential consumer: side effects not finished (${verdict.reason}${
