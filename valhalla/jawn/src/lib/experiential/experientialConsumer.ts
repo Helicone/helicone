@@ -14,18 +14,28 @@
  * owns. This consumer runs Helicone's own chain on it, minus the stores
  * (LogManager ExperientialConsumerOptions).
  *
- * Delivery: at least once. A message is deleted only after its handlers
- * succeeded; a failure is left to SQS (redelivered after the visibility
- * timeout, dead-lettered after the queue's maxReceiveCount). A message this
- * code cannot read is never deleted, so it reaches the dead-letter queue
- * instead of vanishing. Side effects are Helicone's own and as idempotent as
- * they were on Helicone's at-least-once queue (a webhook carries the request id).
+ * Delivery: at least once. Each message runs its own chain, and it is deleted
+ * only after its handlers AND its side effects (PostHog, Lytix, Segment,
+ * webhooks: awaited and bounded, lib/experiential/sideEffects.ts) finished; a
+ * failure is left to SQS (redelivered after the visibility timeout,
+ * dead-lettered after the queue's maxReceiveCount). A message this code cannot
+ * read is never deleted, so it reaches the dead-letter queue instead of
+ * vanishing. A redelivered message fires its side effects again under the same
+ * ids (the webhook's request_id, Lytix's logId, Segment's messageId, PostHog's
+ * uuid), so receivers can merge the copies.
+ *
+ * Stopping (stop(deadline)): no new receive (the long poll is aborted), the
+ * messages in hand finish; a message whose side effects could no longer finish
+ * before the deadline does not start them and is handed back at once
+ * (visibility 0) for another replica.
  *
  * Configuration (only on the consumer deployment, CLICKHOUSE_BACKEND=experiential):
  * EXPERIENTIAL_CONSUMER_QUEUE_URL (the queue), EXPERIENTIAL_CONSUMER_REGION
- * (else AWS_REGION), AWS credentials from the default chain (EKS Pod Identity).
+ * (else AWS_REGION), EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS (150), AWS
+ * credentials from the default chain (EKS Pod Identity).
  */
 import {
+  ChangeMessageVisibilityBatchCommand,
   DeleteMessageBatchCommand,
   Message,
   ReceiveMessageCommand,
@@ -41,6 +51,7 @@ import {
   LogManager,
 } from "../../managers/LogManager";
 import { RawBodies } from "./consumerHandlers";
+import { sideEffectsTimeoutMs } from "./sideEffects";
 
 /** One queue message, as explabs/capture_etl/helicone_consumer.py writes it. */
 export interface ConsumerEnvelope {
@@ -135,8 +146,10 @@ export function toKafkaMessage(envelope: ConsumerEnvelope): KafkaMessageContents
 }
 
 export interface ConsumerDeps {
-  receive: () => Promise<Message[]>;
+  receive: (signal?: AbortSignal) => Promise<Message[]>;
   delete: (messages: Message[]) => Promise<void>;
+  /** Make messages visible again now (a stopping consumer's unfinished ones). */
+  release: (messages: Message[]) => Promise<void>;
   readObject: (bucket: string, key: string) => Promise<string>;
   process: (
     messages: KafkaMessageContents[],
@@ -150,12 +163,26 @@ export interface BatchOutcome {
   unreadable: number;
 }
 
+export interface ConsumeControl {
+  /** Aborts the receive's long poll (a stopping consumer takes nothing new). */
+  signal?: AbortSignal;
+  /** False once a message's side effects could not finish before the stop deadline. */
+  mayStartSideEffects?: () => boolean;
+  /** True while stopping: failed messages are handed back at once. */
+  stopping?: () => boolean;
+}
+
 /**
- * One receive: run the chain over every readable message and delete the ones
- * that succeeded. Unreadable or failed messages stay for redelivery.
+ * One receive: run the chain over each readable message (one chain per
+ * message, so one message's failure never repeats another's side effects)
+ * and delete the ones that finished. Unreadable or failed messages stay for
+ * redelivery.
  */
-export async function consumeOnce(deps: ConsumerDeps): Promise<BatchOutcome> {
-  const received = await deps.receive();
+export async function consumeOnce(
+  deps: ConsumerDeps,
+  control: ConsumeControl = {}
+): Promise<BatchOutcome> {
+  const received = await deps.receive(control.signal);
   const outcome: BatchOutcome = { processed: 0, failed: 0, unreadable: 0 };
   if (received.length === 0) {
     return outcome;
@@ -188,26 +215,38 @@ export async function consumeOnce(deps: ConsumerDeps): Promise<BatchOutcome> {
   if (pending.length === 0) {
     return outcome;
   }
-  const byKafka = new Map(pending.map((entry) => [entry.kafka, entry]));
-  const result = await deps.process(
-    pending.map((entry) => entry.kafka),
-    {
-      organizationOf: (message) => {
-        const entry = byKafka.get(message);
-        if (!entry) {
-          throw new Error("message not in this batch");
-        }
-        return entry.envelope.helicone_org_id;
-      },
-      bodiesOf: (message) => byKafka.get(message)?.bodies,
-    }
+  const finished = await Promise.all(
+    pending.map(async (entry) => {
+      try {
+        const result = await deps.process([entry.kafka], {
+          organizationOf: (message) => {
+            if (message !== entry.kafka) {
+              throw new Error("message not in this batch");
+            }
+            return entry.envelope.helicone_org_id;
+          },
+          bodiesOf: (message) =>
+            message === entry.kafka ? entry.bodies : undefined,
+          mayStartSideEffects: control.mayStartSideEffects,
+        });
+        return result.failed.length === 0;
+      } catch (error) {
+        console.error(
+          `experiential_consumer_failed request_id=${entry.envelope.request_id}: ${error}`
+        );
+        return false;
+      }
+    })
   );
-  const failed = new Set(result.failed);
-  const done = pending.filter((entry) => !failed.has(entry.kafka));
-  outcome.failed = pending.length - done.length;
+  const done = pending.filter((_, index) => finished[index]);
+  const left = pending.filter((_, index) => !finished[index]);
+  outcome.failed = left.length;
   outcome.processed = done.length;
   if (done.length > 0) {
     await deps.delete(done.map((entry) => entry.sqs));
+  }
+  if (left.length > 0 && control.stopping?.() === true) {
+    await deps.release(left.map((entry) => entry.sqs));
   }
   return outcome;
 }
@@ -223,16 +262,34 @@ function awsDeps(queueUrl: string, region: string | undefined): ConsumerDeps {
   const sqs = new SQSClient({ region });
   const s3 = new AwsS3Client({ region });
   return {
-    receive: async () =>
+    receive: async (signal) =>
       (
         await sqs.send(
           new ReceiveMessageCommand({
             QueueUrl: queueUrl,
             MaxNumberOfMessages: 10,
             WaitTimeSeconds: 20,
-          })
+          }),
+          { abortSignal: signal }
         )
       ).Messages ?? [],
+    release: async (messages) => {
+      try {
+        await sqs.send(
+          new ChangeMessageVisibilityBatchCommand({
+            QueueUrl: queueUrl,
+            Entries: messages.map((message, index) => ({
+              Id: String(index),
+              ReceiptHandle: message.ReceiptHandle,
+              VisibilityTimeout: 0,
+            })),
+          })
+        );
+      } catch (error) {
+        // Redelivered after the visibility timeout instead.
+        console.error("experiential_consumer_release_failed", error);
+      }
+    },
     delete: async (messages) => {
       const result = await sqs.send(
         new DeleteMessageBatchCommand({
@@ -263,35 +320,59 @@ function awsDeps(queueUrl: string, region: string | undefined): ConsumerDeps {
   };
 }
 
+export interface ExperientialConsumerHandle {
+  /**
+   * Stop: take no new message, finish the ones in hand, and start no side
+   * effects that could not finish by `deadline` (epoch ms). Resolves when the
+   * loop has ended.
+   */
+  stop: (deadline?: number) => Promise<void>;
+}
+
 /** Start the loop (one receive at a time per process; scale by replicas). */
 export function startExperientialConsumer(
   queueUrl: string,
-  env: NodeJS.ProcessEnv = process.env
-): { stop: () => Promise<void> } {
-  const deps = awsDeps(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: ConsumerDeps = awsDeps(
     queueUrl,
     env.EXPERIENTIAL_CONSUMER_REGION || env.AWS_REGION || undefined
-  );
+  )
+): ExperientialConsumerHandle {
+  const timeoutMs = sideEffectsTimeoutMs(env);
   let running = true;
+  let deadline: number | undefined;
+  const abort = new AbortController();
+  const control: ConsumeControl = {
+    signal: abort.signal,
+    mayStartSideEffects: () =>
+      deadline === undefined || Date.now() + timeoutMs <= deadline,
+    stopping: () => !running,
+  };
   const loop = (async () => {
     console.log("Starting Experiential log consumer");
     while (running) {
       try {
-        const outcome = await consumeOnce(deps);
+        const outcome = await consumeOnce(deps, control);
         if (outcome.failed > 0 || outcome.unreadable > 0) {
           console.error(
             `experiential_consumer_batch processed=${outcome.processed} failed=${outcome.failed} unreadable=${outcome.unreadable}`
           );
         }
       } catch (error) {
+        if (!running) {
+          break;
+        }
         console.error("Experiential log consumer pass failed:", error);
         await new Promise((resolve) => setTimeout(resolve, 5_000));
       }
     }
+    console.log("Experiential log consumer stopped");
   })();
   return {
-    stop: async () => {
+    stop: async (stopDeadline?: number) => {
+      deadline = stopDeadline;
       running = false;
+      abort.abort();
       await loop;
     },
   };

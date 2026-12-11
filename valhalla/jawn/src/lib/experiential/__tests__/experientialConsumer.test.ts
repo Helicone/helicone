@@ -4,6 +4,7 @@ import {
   ConsumerDeps,
   consumeOnce,
   parseConsumerEnvelope,
+  startExperientialConsumer,
   toKafkaMessage,
 } from "../experientialConsumer";
 import {
@@ -95,6 +96,7 @@ describe("consumeOnce (at least once)", () => {
       delete: async (messages) => {
         deleted.push(...messages.map((m) => m.MessageId ?? ""));
       },
+      release: async () => undefined,
       readObject: async (bucket, key) => {
         objects.push(`${bucket}/${key}`);
         return JSON.stringify({ request: "from-object", response: "{}" });
@@ -140,6 +142,121 @@ describe("consumeOnce (at least once)", () => {
     await consumeOnce(d);
     expect(objects).toEqual(["raw/helicone-consumer/x.json"]);
     expect(seen[0].request).toBe("from-object");
+  });
+});
+
+describe("side effects and stopping", () => {
+  // A queue double: receive hands out what is queued, else long-polls until
+  // aborted (as SQS's ReceiveMessage with a 20 s wait, cut by the signal).
+  function harness() {
+    const queue: Message[] = [];
+    const deleted: string[] = [];
+    const released: string[] = [];
+    const calls: { ids: string[]; mayStart: boolean | undefined }[] = [];
+    let receives = 0;
+    let gate: () => void = () => undefined;
+    const chainDone = new Promise<void>((resolve) => {
+      gate = resolve;
+    });
+    let sideEffectsDone: () => void = () => undefined;
+    const sideEffects = new Promise<void>((resolve) => {
+      sideEffectsDone = resolve;
+    });
+    const started: string[] = [];
+    const deps: ConsumerDeps = {
+      receive: (signal) => {
+        receives += 1;
+        if (queue.length > 0) {
+          return Promise.resolve(queue.splice(0, queue.length));
+        }
+        return new Promise((_, reject) => {
+          signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      },
+      delete: async (messages) => {
+        deleted.push(...messages.map((m) => m.MessageId ?? ""));
+      },
+      release: async (messages) => {
+        released.push(...messages.map((m) => m.MessageId ?? ""));
+      },
+      readObject: async () => "{}",
+      process: async (messages, options) => {
+        // The chain, then the side effects (as LogManager runs them).
+        await chainDone;
+        const mayStart = options.mayStartSideEffects?.();
+        calls.push({ ids: messages.map((m) => m.log.request.id), mayStart });
+        if (mayStart === false) {
+          return { failed: messages };
+        }
+        started.push(...messages.map((m) => m.log.request.id));
+        await sideEffects;
+        return { failed: [] };
+      },
+    };
+    return {
+      deps,
+      queue,
+      deleted,
+      released,
+      calls,
+      started,
+      receives: () => receives,
+      finishChain: () => gate(),
+      finishSideEffects: () => sideEffectsDone(),
+    };
+  }
+
+  const env = { EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS: "10" } as NodeJS.ProcessEnv;
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+  it("runs one chain per message", async () => {
+    const h = harness();
+    h.queue.push(sqs(envelope("req-a"), "ma"), sqs(envelope("req-b"), "mb"));
+    h.finishChain();
+    h.finishSideEffects();
+    await consumeOnce(h.deps);
+    expect(h.calls.map((c) => c.ids)).toEqual([["req-a"], ["req-b"]]);
+    expect(h.deleted.sort()).toEqual(["ma", "mb"]);
+  });
+
+  it("a stop takes nothing new, lets side effects in flight finish, then deletes", async () => {
+    const h = harness();
+    h.queue.push(sqs(envelope("req-c"), "mc"));
+    const consumer = startExperientialConsumer("q", env, h.deps);
+    await tick();
+    h.finishChain();
+    await tick();
+    expect(h.started).toEqual(["req-c"]);
+
+    let stopped = false;
+    const stopping = consumer.stop(Date.now() + 60_000).then(() => {
+      stopped = true;
+    });
+    await tick();
+    // The side effects are still in flight: not deleted, the loop not ended.
+    expect(h.deleted).toEqual([]);
+    expect(stopped).toBe(false);
+
+    h.finishSideEffects();
+    await stopping;
+    expect(h.deleted).toEqual(["mc"]);
+    expect(h.released).toEqual([]);
+    expect(h.receives()).toBe(1);
+  });
+
+  it("past the deadline a message starts no side effects and is handed back", async () => {
+    const h = harness();
+    h.queue.push(sqs(envelope("req-d"), "md"));
+    const consumer = startExperientialConsumer("q", env, h.deps);
+    await tick();
+    // Stop with less time left than the side effects' bound (10 s).
+    const stopping = consumer.stop(Date.now() + 5_000);
+    h.finishChain();
+    await stopping;
+    expect(h.calls).toEqual([{ ids: ["req-d"], mayStart: false }]);
+    expect(h.started).toEqual([]);
+    expect(h.deleted).toEqual([]);
+    expect(h.released).toEqual(["md"]);
   });
 });
 

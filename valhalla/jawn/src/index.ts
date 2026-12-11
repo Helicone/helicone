@@ -356,6 +356,26 @@ function shutdownDrainSeconds(): number {
 
 const SHUTDOWN_DRAIN_SECONDS = shutdownDrainSeconds();
 
+/**
+ * Seconds a stopping log consumer has to finish the messages it holds, side
+ * effects included (lib/experiential/experientialConsumer.ts): a message whose
+ * side effects could not finish in time does not start them and is handed
+ * back. 25 (the default) as before; on Experiential's consumer deployment set
+ * it above EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS, and keep the pod's
+ * termination grace above it plus 30 s (the HTTP server's close).
+ */
+function consumerDrainSeconds(): number {
+  const value = Number(process.env.EXPERIENTIAL_CONSUMER_DRAIN_SECONDS ?? "25");
+  if (!Number.isInteger(value) || value < 1 || value > 900) {
+    throw new Error(
+      "EXPERIENTIAL_CONSUMER_DRAIN_SECONDS must be an integer from 1 to 900"
+    );
+  }
+  return value;
+}
+
+const CONSUMER_DRAIN_SECONDS = consumerDrainSeconds();
+
 async function gracefulShutdown(signal: string) {
   if (draining) {
     return;
@@ -371,12 +391,14 @@ async function gracefulShutdown(signal: string) {
   }
   // Idle keep-alive sockets would hold close() open: ask clients to reconnect.
   server.closeIdleConnections?.();
-  // The consumer finishes the batch it holds, for at most 25 s (an unfinished
-  // one is redelivered after its visibility timeout).
+  // The consumer takes nothing new and finishes the messages it holds, side
+  // effects included, for at most EXPERIENTIAL_CONSUMER_DRAIN_SECONDS (an
+  // unfinished one is redelivered).
   if (experientialConsumer) {
+    const drainMs = CONSUMER_DRAIN_SECONDS * 1000;
     await Promise.race([
-      experientialConsumer.stop(),
-      new Promise((resolve) => setTimeout(resolve, 25_000)),
+      experientialConsumer.stop(Date.now() + drainMs),
+      new Promise((resolve) => setTimeout(resolve, drainMs)),
     ]);
   }
 

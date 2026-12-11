@@ -15,19 +15,34 @@ export class PosthogUserClient {
     event: string,
     properties: Record<string, any>,
     timestamp: Date,
-    distinctId: string = crypto.randomUUID()
+    distinctId: string = crypto.randomUUID(),
+    uuid?: string
   ): void {
     this.posthogClient.capture({
       distinctId: distinctId,
       event: event,
       properties: properties,
       timestamp: timestamp,
+      ...(uuid ? { uuid } : {}),
     });
+  }
+
+  /**
+   * Send what capture() queued and stop the client. Rejects when PostHog
+   * refused the batch or could not be reached (posthog-node's flush()).
+   */
+  public async deliver(): Promise<void> {
+    try {
+      await this.posthogClient.flush();
+    } finally {
+      await this.posthogClient.shutdown(1_000);
+    }
   }
 }
 
 export type PostHogEvent = {
   apiKey: string;
+  requestId?: string;
   host?: string;
   properties: HeliconeRequestResponseToPosthog;
   createdAt: Date;

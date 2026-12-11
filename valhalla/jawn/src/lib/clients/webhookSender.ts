@@ -511,7 +511,8 @@ type WebhookData = {
 
 export async function sendToWebhook(
   payload: WebhookPayload["payload"],
-  webhook: Database["public"]["Tables"]["webhooks"]["Row"]
+  webhook: Database["public"]["Tables"]["webhooks"]["Row"],
+  options: { waitForLogging?: boolean } = {}
 ): PromiseGenericResult<string> {
   try {
     const hmacKey = webhook.hmac_key ?? "";
@@ -590,7 +591,10 @@ export async function sendToWebhook(
     const hash = hmac.digest("hex");
 
     // sleep for 30 seconds before sending the webhook to allow for the request to be logged in clickhouse
-    await new Promise((resolve) => setTimeout(resolve, 30_000));
+    // (not on Experiential's consumer, whose requests are stored before it runs)
+    if (options.waitForLogging !== false) {
+      await new Promise((resolve) => setTimeout(resolve, 30_000));
+    }
 
     const delivery = await deliverWebhook(
       webhook.destination,

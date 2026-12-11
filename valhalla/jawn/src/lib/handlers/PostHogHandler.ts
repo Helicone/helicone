@@ -10,12 +10,17 @@ import { HandlerContext } from "./HandlerContext";
 import crypto from "crypto";
 import * as Sentry from "@sentry/node";
 import { validateExternalUrl } from "../../utils/ssrfGuard";
+import { stableEventUuid } from "../experiential/sideEffects";
 
 export class PostHogHandler extends AbstractLogHandler {
   private posthogEvents: PostHogEvent[] = [];
+  // Experiential's consumer (lib/experiential/sideEffects.ts): send each event
+  // before handleResults resolves, under an id stable across redeliveries.
+  private readonly awaitDelivery: boolean;
 
-  constructor() {
+  constructor(options: { awaitDelivery?: boolean } = {}) {
     super();
+    this.awaitDelivery = options.awaitDelivery === true;
   }
 
   public async handle(context: HandlerContext): PromiseGenericResult<string> {
@@ -32,6 +37,7 @@ export class PostHogHandler extends AbstractLogHandler {
 
     this.posthogEvents.push({
       apiKey: context.message.heliconeMeta.posthogApiKey,
+      requestId: context.message.log.request.id,
       host: context.message.heliconeMeta.posthogHost,
       properties: posthogProperties,
       createdAt: context.message.log.request.requestCreatedAt,
@@ -53,17 +59,35 @@ export class PostHogHandler extends AbstractLogHandler {
         const posthogClient = new PosthogUserClient(event.apiKey, event.host);
 
         // Use Helicone-User-Id as distinct_id if available, else fallback to random UUID
+        // (on Experiential's consumer the request id, so a redelivered event
+        // has the same distinct_id and uuid and PostHog merges the copies).
+        const stable = this.awaitDelivery && event.requestId !== undefined;
         const distinctId =
           event.properties.userId && event.properties.userId.trim() !== ""
             ? event.properties.userId
-            : crypto.randomUUID();
+            : stable
+              ? event.requestId!
+              : crypto.randomUUID();
 
         posthogClient.captureEvent(
           "helicone_request_response",
           event.properties,
           event.createdAt,
-          distinctId
+          distinctId,
+          stable
+            ? stableEventUuid("helicone_request_response", event.requestId!)
+            : undefined
         );
+        if (this.awaitDelivery) {
+          try {
+            await posthogClient.deliver();
+          } catch (error) {
+            // PostHog answered (or was unreachable): a finished attempt.
+            console.error(
+              `PostHog delivery failed for request ${event.requestId}: ${error}`
+            );
+          }
+        }
       } catch (error: any) {
         Sentry.captureException(new Error(JSON.stringify(error)), {
           tags: {

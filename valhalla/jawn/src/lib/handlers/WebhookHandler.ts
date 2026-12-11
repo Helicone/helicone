@@ -15,10 +15,18 @@ export class WebhookHandler extends AbstractLogHandler {
   private webhookStore: WebhookStore;
   private s3Client: S3Client;
   private webhookPayloads: WebhookPayload[] = [];
+  // Experiential's consumer: the request is stored before its message is
+  // queued (explabs capture ETL), so Helicone's 30 s wait for ClickHouse is
+  // only delay, and a stopping pod would have to wait it out.
+  private readonly waitForLogging: boolean;
 
-  constructor(webhookStore: WebhookStore) {
+  constructor(
+    webhookStore: WebhookStore,
+    options: { waitForLogging?: boolean } = {}
+  ) {
     super();
     this.webhookStore = webhookStore;
+    this.waitForLogging = options.waitForLogging !== false;
     this.s3Client = new S3Client(
       process.env.S3_ACCESS_KEY || undefined,
       process.env.S3_SECRET_KEY || undefined,
@@ -144,7 +152,8 @@ export class WebhookHandler extends AbstractLogHandler {
           // Ensure we're sending the most up-to-date data
           const result = await sendToWebhook(
             webhookPayload.payload,
-            webhookPayload.webhook
+            webhookPayload.webhook,
+            { waitForLogging: this.waitForLogging }
           );
 
           if (result.error) {

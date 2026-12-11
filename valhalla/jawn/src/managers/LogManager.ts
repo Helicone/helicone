@@ -38,6 +38,10 @@ import {
   MessageBodiesHandler,
   RawBodies,
 } from "../lib/experiential/consumerHandlers";
+import {
+  awaitSideEffects,
+  sideEffectsTimeoutMs,
+} from "../lib/experiential/sideEffects";
 
 /**
  * The chain on Experiential's log consumer (lib/experiential/experientialConsumer.ts):
@@ -51,6 +55,11 @@ import {
 export interface ExperientialConsumerOptions {
   organizationOf: (message: KafkaMessageContents) => string;
   bodiesOf: (message: KafkaMessageContents) => RawBodies | undefined;
+  /**
+   * Whether the side effects may still start (false once a stopping consumer
+   * could not finish them before it exits: the message is left for redelivery).
+   */
+  mayStartSideEffects?: () => boolean;
 }
 
 export interface LogEntriesOutcome {
@@ -128,11 +137,20 @@ export class LogManager {
       { postgresOnly: experiential !== undefined }
     );
     // Store in S3 after logging to DB
-    const posthogHandler = new PostHogHandler();
+    // On Experiential's consumer the side effects are awaited before the
+    // message is deleted, under ids stable across redeliveries
+    // (lib/experiential/sideEffects.ts). Helicone's consumer is unchanged.
+    const posthogHandler = new PostHogHandler({
+      awaitDelivery: experiential !== undefined,
+    });
     const lytixHandler = new LytixHandler();
 
-    const webhookHandler = new WebhookHandler(new WebhookStore());
-    const segmentHandler = new SegmentLogHandler();
+    const webhookHandler = new WebhookHandler(new WebhookStore(), {
+      waitForLogging: experiential === undefined,
+    });
+    const segmentHandler = new SegmentLogHandler({
+      stableMessageIds: experiential !== undefined,
+    });
     const stripeLogHandler = new StripeLogHandler();
     const stripeIntegrationHandler = new StripeIntegrationHandler();
 
@@ -283,6 +301,39 @@ export class LogManager {
       await this.logStripeMeter(stripeLogHandler, logMetaData);
     }
     await this.logStripeIntegration(stripeIntegrationHandler, logMetaData);
+
+    if (experiential) {
+      // Awaited and bounded: the consumer deletes a message only after its
+      // side effects finished. A message that failed above is redone whole,
+      // so its side effects wait for that run (none fire twice for it here).
+      if (failed.size > 0) {
+        logMessages.forEach((message) => failed.add(message));
+        return { failed: [...failed] };
+      }
+      const verdict =
+        experiential.mayStartSideEffects?.() === false
+          ? ({ done: false, reason: "draining" } as const)
+          : await awaitSideEffects(
+              [
+                () => this.logPosthogEvents(posthogHandler, logMetaData),
+                () => this.logLytixEvents(lytixHandler, logMetaData),
+                () => this.logSegmentEvents(segmentHandler, logMetaData),
+                () => this.logWebhooks(webhookHandler, logMetaData),
+              ],
+              sideEffectsTimeoutMs()
+            );
+      if (!verdict.done) {
+        console.error(
+          `Experiential consumer: side effects not finished (${verdict.reason}${
+            "detail" in verdict && verdict.detail ? `: ${verdict.detail}` : ""
+          }) for requests ${logMessages
+            .map((message) => message.log.request.id)
+            .join(",")}; left for redelivery`
+        );
+        logMessages.forEach((message) => failed.add(message));
+      }
+      return { failed: [...failed] };
+    }
 
     // BEST EFFORT LOGGING
     this.logPosthogEvents(posthogHandler, logMetaData);

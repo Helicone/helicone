@@ -1,4 +1,5 @@
 import * as Sentry from "@sentry/node";
+import { segmentMessageId } from "../experiential/sideEffects";
 import {
   PromiseGenericResult,
   Result,
@@ -90,6 +91,8 @@ async function sendSegmentEvent(segmentEvent: SegmentEvent) {
 
 interface SegmentEvent {
   event: "helicone-request";
+  // Segment drops a repeated messageId; set on Experiential's consumer only.
+  messageId?: string;
   userId: string;
   writeKey: string;
   properties: {
@@ -111,8 +114,12 @@ interface SegmentEvent {
 }
 export class SegmentLogHandler extends AbstractLogHandler {
   private segmentEvents: SegmentEvent[] = [];
-  constructor() {
+  // Experiential's consumer (lib/experiential/sideEffects.ts): an id stable
+  // across redeliveries.
+  private readonly stableMessageIds: boolean;
+  constructor(options: { stableMessageIds?: boolean } = {}) {
     super();
+    this.stableMessageIds = options.stableMessageIds === true;
   }
 
   public async handle(context: HandlerContext): PromiseGenericResult<string> {
@@ -171,6 +178,9 @@ export class SegmentLogHandler extends AbstractLogHandler {
 
     return {
       event: "helicone-request",
+      ...(this.stableMessageIds
+        ? { messageId: segmentMessageId(request.id) }
+        : {}),
       properties: {
         requestId: request.id,
         completionTokens,

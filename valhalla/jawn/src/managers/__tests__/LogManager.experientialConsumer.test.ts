@@ -1,4 +1,4 @@
-import { describe, expect, it, jest } from "@jest/globals";
+import { afterEach, describe, expect, it, jest } from "@jest/globals";
 
 // Every handler is a recorder: its name, its constructor options, the org
 // scope it ran in, and the chain order.
@@ -6,7 +6,18 @@ const record: {
   built: { name: string; options: unknown }[];
   ran: { name: string; scope: string | undefined }[];
   failFor: Set<string>;
-} = { built: [], ran: [], failFor: new Set() };
+  // handleResults: which ran, which wait on a promise, which throw.
+  results: string[];
+  hold: Map<string, Promise<void>>;
+  throwIn: Set<string>;
+} = {
+  built: [],
+  ran: [],
+  failFor: new Set(),
+  results: [],
+  hold: new Map(),
+  throwIn: new Set(),
+};
 
 function recorderModule(name: string) {
   return {
@@ -29,6 +40,14 @@ function recorderModule(name: string) {
         return this.next ? this.next.handle(context) : { data: "done", error: null };
       }
       async handleResults() {
+        record.results.push(name);
+        const hold = record.hold.get(name);
+        if (hold) {
+          await hold;
+        }
+        if (record.throwIn.has(name)) {
+          throw new Error(`${name} threw`);
+        }
         return { data: "ok", error: null };
       }
     },
@@ -122,8 +141,10 @@ describe("LogManager on Experiential's log consumer (verify-3b F1)", () => {
     const options = (name: string) => record.built.find((b2) => b2.name === name)?.options;
     expect(options("LoggingHandler")).toEqual({ postgresOnly: true });
     expect(options("RateLimitHandler")).toEqual({ samplingDecidedUpstream: true });
-    // A failed message is reported for redelivery; the other is done.
-    expect(outcome.failed).toEqual([b]);
+    // A failed message makes its batch redo whole, side effects included
+    // (the consumer sends one message per batch, so only that one comes back).
+    expect(new Set(outcome.failed)).toEqual(new Set([a, b]));
+    expect(record.results).not.toContain("WebhookHandler");
   });
 
   it("Helicone's own consumers keep the full chain", async () => {
@@ -136,5 +157,95 @@ describe("LogManager on Experiential's log consumer (verify-3b F1)", () => {
     expect(names).toContain("S3ReaderHandler");
     expect(names[names.length - 1]).toBe("StripeLogHandler");
     expect(record.built.find((b) => b.name === "LoggingHandler")?.options).toEqual({ postgresOnly: false });
+  });
+});
+
+const SIDE_EFFECTS = ["PostHogHandler", "LytixHandler", "SegmentLogHandler", "WebhookHandler"];
+
+function experientialOptions(mayStart?: () => boolean) {
+  return {
+    experiential: {
+      organizationOf: () => ORG,
+      bodiesOf: () => ({ request: "{}", response: "{}" }),
+      mayStartSideEffects: mayStart,
+    },
+  };
+}
+
+function reset() {
+  record.built = [];
+  record.ran = [];
+  record.failFor = new Set();
+  record.results = [];
+  record.hold = new Map();
+  record.throwIn = new Set();
+}
+
+describe("side effects on Experiential's consumer", () => {
+  const before = process.env.EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS;
+  afterEach(() => {
+    if (before === undefined) delete process.env.EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS;
+    else process.env.EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS = before;
+  });
+
+  it("awaits all four before the message is done, with ids stable across redeliveries", async () => {
+    reset();
+    let release: () => void = () => undefined;
+    record.hold.set("WebhookHandler", new Promise((resolve) => (release = resolve)));
+    let settled = false;
+    const run = new LogManager()
+      .processLogEntries([message("req-d")], {}, experientialOptions())
+      .then((outcome) => {
+        settled = true;
+        return outcome;
+      });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    expect(SIDE_EFFECTS.every((name) => record.results.includes(name))).toBe(true);
+    release();
+    expect((await run).failed).toEqual([]);
+    const options = (name: string) => record.built.find((b) => b.name === name)?.options;
+    expect(options("PostHogHandler")).toEqual({ awaitDelivery: true });
+    expect(options("SegmentLogHandler")).toEqual({ stableMessageIds: true });
+    expect(options("WebhookHandler")).toEqual({ waitForLogging: false });
+  });
+
+  it("leaves the message for redelivery when one does not finish in time", async () => {
+    reset();
+    process.env.EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS = "1";
+    record.hold.set("PostHogHandler", new Promise(() => undefined));
+    const m = message("req-e");
+    const outcome = await new LogManager().processLogEntries([m], {}, experientialOptions());
+    expect(outcome.failed).toEqual([m]);
+  });
+
+  it("leaves the message for redelivery when one throws", async () => {
+    reset();
+    record.throwIn.add("SegmentLogHandler");
+    const m = message("req-f");
+    const outcome = await new LogManager().processLogEntries([m], {}, experientialOptions());
+    expect(outcome.failed).toEqual([m]);
+  });
+
+  it("a draining consumer starts none and leaves the message", async () => {
+    reset();
+    const m = message("req-g");
+    const outcome = await new LogManager().processLogEntries(
+      [m],
+      {},
+      experientialOptions(() => false)
+    );
+    expect(outcome.failed).toEqual([m]);
+    expect(record.results.filter((name) => SIDE_EFFECTS.includes(name))).toEqual([]);
+  });
+
+  it("Helicone's consumer still fires them without waiting", async () => {
+    reset();
+    record.hold.set("WebhookHandler", new Promise(() => undefined));
+    const outcome = await new LogManager().processLogEntries([message("req-h")], {});
+    expect(outcome.failed).toEqual([]);
+    const options = (name: string) => record.built.find((b) => b.name === name)?.options;
+    expect(options("PostHogHandler")).toEqual({ awaitDelivery: false });
+    expect(options("WebhookHandler")).toEqual({ waitForLogging: true });
   });
 });
