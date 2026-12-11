@@ -24,6 +24,9 @@ export interface ModelUsage {
 
   web_search?: number;
 
+  // Provider processing tier when not the default (e.g. OpenAI "priority")
+  serviceTier?: string;
+
   // Direct USD cost from provider if available
   cost?: number;
 }
