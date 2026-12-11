@@ -33,7 +33,9 @@ npx supabase start -x realtime,storage-api,imgproxy,mailpit,edge-runtime,logflar
 
 ```bash
 # Start MinIO (object storage) and ClickHouse (analytics)
-docker compose up minio minio-setup clickhouse -d
+# Generate once and reuse this file when restarting.
+docker/self-host-secrets.sh init docker/.env
+docker compose -f docker/docker-compose.yml up minio minio-setup clickhouse -d
 ```
 
 ### 3. Run ClickHouse Migrations
@@ -69,14 +71,17 @@ Run each in a separate terminal:
 
 ```bash
 # Terminal 1 - Jawn (Backend API)
+set -a; . docker/.env; set +a
 cd valhalla/jawn && yarn dev
 # Runs on http://localhost:8585
 
 # Terminal 2 - Web (Frontend)
+set -a; . docker/.env; set +a
 cd web && yarn dev:local -p 3000
 # Runs on http://localhost:3000
 
 # Terminal 3 - Gateway Worker (Proxy)
+(umask 077; grep -E '^(S3_ACCESS_KEY|S3_SECRET_KEY|HELICONE_MANUAL_ACCESS_KEY)=' docker/.env > worker/.dev.vars)
 cd worker && npx wrangler dev --var WORKER_TYPE:GATEWAY_API --port 8789
 # Runs on http://localhost:8789
 ```

@@ -21,13 +21,12 @@ def create_bucket_if_not_exists(minio_client, bucket_name):
 
 def start_minio(args):
     print('Starting MinIO server...')
-    subprocess.run(f'''
-docker run -d -p {args.port}:9000 -p 9001:9001 --name {container_name} \
-  -e "MINIO_ROOT_USER={args.access_key}" \
-  -e "MINIO_ROOT_PASSWORD={args.secret_key}" \
-  -v {args.data_dir}:/data \
-  pgsty/minio:RELEASE.2026-08-04T00-00-00Z server /data --console-address ":9001"
-    ''', shell=True)
+    subprocess.run([
+        "docker", "run", "-d", "-p", f"127.0.0.1:{args.port}:9000", "-p", "127.0.0.1:9001:9001",
+        "--name", container_name, "-e", "MINIO_ROOT_USER", "-e", "MINIO_ROOT_PASSWORD",
+        "-v", f"{args.data_dir}:/data", "pgsty/minio:RELEASE.2026-08-04T00-00-00Z",
+        "server", "/data", "--console-address", ":9001",
+    ], env={**os.environ, "MINIO_ROOT_USER": args.access_key, "MINIO_ROOT_PASSWORD": args.secret_key}, check=True)
     time.sleep(5)  # Give MinIO some time to start
 
     # Initialize MinIO client
@@ -45,11 +44,9 @@ docker run -d -p {args.port}:9000 -p 9001:9001 --name {container_name} \
 
 def stop_minio(args):
     print('Stopping MinIO server...')
-    subprocess.run(f'docker stop {container_name}', shell=True)
+    subprocess.run(["docker", "stop", container_name])
     print('Removing MinIO container...')
-    subprocess.run(f'docker rm {container_name}', shell=True)
-    print('Removing MinIO data directory...')
-    subprocess.run(f'rm -rf {args.data_dir}', shell=True)
+    subprocess.run(["docker", "rm", container_name])
 
 
 def main():
@@ -64,15 +61,18 @@ def main():
     parser.add_argument('--host', default='localhost',
                         help='MinIO server host')
     parser.add_argument('--port', default='9000', help='MinIO server port')
-    parser.add_argument('--access-key', default='minioadmin',
-                        help='MinIO access key')
-    parser.add_argument('--secret-key', default='minioadmin',
-                        help='MinIO secret key')
+    parser.add_argument('--access-key', default=os.getenv('S3_ACCESS_KEY'),
+                        help='MinIO access ID (defaults to S3_ACCESS_KEY)')
+    parser.add_argument('--secret-key', default=os.getenv('S3_SECRET_KEY'),
+                        help='MinIO secret (prefer the S3_SECRET_KEY environment variable)')
     parser.add_argument('--data-dir', default=os.path.expanduser('~/minio-data'),
                         help='Local directory to store MinIO data')
 
     args = parser.parse_args()
 
+    if args.start or args.restart:
+        if not args.access_key or not args.secret_key or len(args.secret_key) < 8 or args.secret_key == "minioadmin":
+            parser.error("set an installation-specific S3_ACCESS_KEY and S3_SECRET_KEY")
     if args.start:
         start_minio(args)
 

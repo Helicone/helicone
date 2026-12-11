@@ -6,7 +6,9 @@ claude mcp add playwright npx "@playwright/mcp@latest --isolated --headless --br
 
 sudo service docker start
 sleep 5
-cd /home/ubuntu/workspaces/helicone/docker && docker compose up minio minio-setup clickhouse -d 
+cd /home/ubuntu/workspaces/helicone/docker || exit 1
+if [ ! -f .env ]; then ./self-host-secrets.sh init .env || exit 1; fi
+docker compose up minio minio-setup clickhouse -d || exit 1
 echo 'y' | npx supabase start -x realtime,storage-api,imgproxy,mailpit,edge-runtime,logflare,vector,supavisor 
 yarn install
 
@@ -23,3 +25,8 @@ deactivate
 cp web/.env.hosted.example web/.env
 
 cp valhalla/jawn/.env.hosted.example valhalla/jawn/.env
+umask 077
+grep -E '^(S3_ACCESS_KEY|S3_SECRET_KEY|HELICONE_MANUAL_ACCESS_KEY)=' docker/.env > worker/.dev.vars
+chmod 600 valhalla/jawn/.env worker/.dev.vars
+printf '\n' >> valhalla/jawn/.env
+cat worker/.dev.vars >> valhalla/jawn/.env

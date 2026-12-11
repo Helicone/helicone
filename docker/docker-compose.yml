@@ -1,6 +1,22 @@
 name: helicone-self-host
 
+x-storage-access: &storage-access ${S3_ACCESS_KEY:?Run ./self-host-secrets.sh init .env}
+x-storage-secret: &storage-secret ${S3_SECRET_KEY:?Run ./self-host-secrets.sh init .env}
+x-auth-secret: &auth-secret ${BETTER_AUTH_SECRET:?Run ./self-host-secrets.sh init .env}
+x-manual-key: &manual-key ${HELICONE_MANUAL_ACCESS_KEY:?Run ./self-host-secrets.sh init .env}
+
 services:
+  check-secrets:
+    image: pgsty/mc:RELEASE.2026-09-16T00-00-00Z
+    network_mode: none
+    volumes:
+      - ./self-host-secrets.sh:/run/helicone-secrets:ro
+    entrypoint: ["/bin/sh", "/run/helicone-secrets", "validate"]
+    environment:
+      S3_ACCESS_KEY: *storage-access
+      S3_SECRET_KEY: *storage-secret
+      BETTER_AUTH_SECRET: *auth-secret
+      HELICONE_MANUAL_ACCESS_KEY: *manual-key
   # =============================================================================
   # INFRASTRUCTURE SERVICES (Default profile - always runs)
   # =============================================================================
@@ -13,7 +29,7 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: testpassword
     ports:
-      - "54388:5432"
+      - "127.0.0.1:54388:5432"
     volumes:
       - postgres_flyway_data:/var/lib/postgresql/data
     healthcheck:
@@ -26,8 +42,8 @@ services:
     image: clickhouse/clickhouse-server:24.3.13.40
     container_name: helicone-clickhouse
     ports:
-      - "18123:8123" # HTTP interface
-      - "19000:9000" # Native interface
+      - "127.0.0.1:18123:8123" # HTTP interface
+      - "127.0.0.1:19000:9000" # Native interface
     volumes:
       - clickhouse_data:/var/lib/clickhouse
     ulimits:
@@ -53,12 +69,15 @@ services:
     # drop-in community builds (same binaries, paths, env vars and ports).
     image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     container_name: helicone-minio
+    depends_on:
+      check-secrets:
+        condition: service_completed_successfully
     ports:
-      - "9000:9000" # MinIO API port
-      - "9001:9001" # MinIO Console port
+      - "${MINIO_BIND_ADDRESS:-127.0.0.1}:9000:9000" # MinIO API port
+      - "127.0.0.1:9001:9001" # MinIO Console port
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: *storage-access
+      MINIO_ROOT_PASSWORD: *storage-secret
     volumes:
       - minio_data:/data
     command: server /data --console-address ":9001"
@@ -74,27 +93,25 @@ services:
     depends_on:
       minio:
         condition: service_healthy
-    entrypoint: >
-      /bin/sh -c "
-      /usr/bin/mc alias set localminio http://minio:9000 minioadmin minioadmin;
-      /usr/bin/mc mb --ignore-existing localminio/request-response-storage;
-      /usr/bin/mc mb --ignore-existing localminio/prompt-body-storage;
-      /usr/bin/mc mb --ignore-existing localminio/hql-store;
-      exit 0;
-      "
+    volumes:
+      - ./setup-minio.sh:/run/helicone-setup-minio:ro
+    entrypoint: ["/bin/sh", "/run/helicone-setup-minio", "http://minio:9000"]
+    environment:
+      MINIO_ROOT_USER: *storage-access
+      MINIO_ROOT_PASSWORD: *storage-secret
 
   mailhog:
     image: mailhog/mailhog
     container_name: mailhog
     ports:
-      - "1025:1025" # SMTP port
-      - "8025:8025" # Web UI port
+      - "127.0.0.1:1025:1025" # SMTP port
+      - "127.0.0.1:8025:8025" # Web UI port
 
   redis:
     image: redis:8.0.2-alpine
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     environment:
       - REDIS_PASSWORD=helicone-redis-pw
       - REDIS_PORT=6379
@@ -142,19 +159,21 @@ services:
         condition: service_healthy
       clickhouse:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+      minio-setup:
+        condition: service_completed_successfully
       migrations:
         condition: service_completed_successfully
     environment:
       PORT: ${JAWN_PORT:-8585}
+      HELICONE_WORKER_API: ${HELICONE_WORKER_API:-http://worker-helicone-api:8788}
+      HELICONE_MANUAL_ACCESS_KEY: *manual-key
       NEXT_PUBLIC_BETTER_AUTH: "true"
       S3_ENDPOINT: http://minio:9000
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
+      S3_ACCESS_KEY: *storage-access
+      S3_SECRET_KEY: *storage-secret
       S3_BUCKET_NAME: "request-response-storage"
       S3_PROMPT_BUCKET_NAME: "prompt-body-storage"
-      S3_ENDPOINT_PUBLIC: http://localhost:9000
+      S3_ENDPOINT_PUBLIC: ${S3_ENDPOINT_PUBLIC:-http://localhost:9000}
       CLICKHOUSE_CREDS: |
         {
           "CLICKHOUSE_HOST": "http://clickhouse:8123",
@@ -164,11 +183,8 @@ services:
           "CLICKHOUSE_HQL_PASSWORD": ""
         }
       VERCEL_ENV: ${VERCEL_ENV:-development}
-      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-your-secret-key}
+      BETTER_AUTH_SECRET: *auth-secret
       SUPABASE_DATABASE_URL: postgres://postgres:testpassword@db:5432/helicone_test
-      # Must match the workers' HELICONE_MANUAL_ACCESS_KEY (worker/wrangler.toml
-      # dev default). Required by /v1/log/request; override in real deployments.
-      HELICONE_MANUAL_ACCESS_KEY: ${HELICONE_MANUAL_ACCESS_KEY:-sk-helicone-rrrrrrr-xxxxxxx-vvvvvvv-wwwwwww}
 
   web:
     container_name: helicone-web
@@ -197,7 +213,7 @@ services:
       SMTP_HOST: mailhog
       SMTP_PORT: 1025
       NEXT_PUBLIC_BETTER_AUTH: "true"
-      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-your-secret-key}
+      BETTER_AUTH_SECRET: *auth-secret
       SMTP_SECURE: false
       NODE_ENV: development
 
@@ -207,6 +223,9 @@ services:
 
   jawn-dev:
     container_name: helicone-jawn-dev
+    networks:
+      default:
+        aliases: [jawn]
     build:
       context: ../
       dockerfile: valhalla/dockerfile_dev
@@ -219,19 +238,21 @@ services:
         condition: service_healthy
       clickhouse:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+      minio-setup:
+        condition: service_completed_successfully
       migrations:
         condition: service_completed_successfully
     environment:
       PORT: ${JAWN_PORT:-8585}
+      HELICONE_WORKER_API: ${HELICONE_WORKER_API:-http://worker-helicone-api:8788}
+      HELICONE_MANUAL_ACCESS_KEY: *manual-key
       NEXT_PUBLIC_BETTER_AUTH: "true"
       S3_ENDPOINT: http://minio:9000
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
+      S3_ACCESS_KEY: *storage-access
+      S3_SECRET_KEY: *storage-secret
       S3_BUCKET_NAME: "request-response-storage"
       S3_PROMPT_BUCKET_NAME: "prompt-body-storage"
-      S3_ENDPOINT_PUBLIC: http://localhost:9000
+      S3_ENDPOINT_PUBLIC: ${S3_ENDPOINT_PUBLIC:-http://localhost:9000}
       CLICKHOUSE_CREDS: |
         {
           "CLICKHOUSE_HOST": "http://clickhouse:8123",
@@ -241,7 +262,7 @@ services:
           "CLICKHOUSE_HQL_PASSWORD": ""
         }
       VERCEL_ENV: ${VERCEL_ENV:-development}
-      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-your-secret-key}
+      BETTER_AUTH_SECRET: *auth-secret
       SUPABASE_DATABASE_URL: postgres://postgres:testpassword@db:5432/helicone_test
     volumes:
       - ../valhalla:/app/valhalla
@@ -277,7 +298,7 @@ services:
       SMTP_HOST: mailhog
       SMTP_PORT: 1025
       NEXT_PUBLIC_BETTER_AUTH: "true"
-      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-your-secret-key}
+      BETTER_AUTH_SECRET: *auth-secret
       SMTP_SECURE: false
       NODE_ENV: development
     command: yarn dev:local -p 3000
@@ -289,7 +310,7 @@ services:
   worker-openai-proxy:
     image: worker-local
     build:
-      context: ../worker
+      context: ../
       dockerfile: docker/dockerfiles/dockerfile_worker
     container_name: helicone-worker-openai-proxy
     ports:
@@ -298,26 +319,28 @@ services:
     depends_on:
       clickhouse:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+      minio-setup:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
     environment:
       PORT: 8787
       WORKER_TYPE: OPENAI_PROXY
+      HELICONE_MANUAL_ACCESS_KEY: *manual-key
       WORKER_PORT: 8787
       CLICKHOUSE_HOST: http://clickhouse:8123
       VALHALLA_URL: http://jawn:${JAWN_PORT:-8585}
+      EU_VALHALLA_URL: http://jawn:${JAWN_PORT:-8585}
       S3_ENDPOINT: http://minio:9000
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
+      S3_ACCESS_KEY: *storage-access
+      S3_SECRET_KEY: *storage-secret
       S3_BUCKET_NAME: request-response-storage
       S3_PROMPT_BUCKET_NAME: prompt-body-storage
 
   worker-helicone-api:
     image: worker-local
     build:
-      context: ../worker
+      context: ../
       dockerfile: docker/dockerfiles/dockerfile_worker
     container_name: helicone-worker-api
     ports:
@@ -326,24 +349,26 @@ services:
     depends_on:
       clickhouse:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+      minio-setup:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
     environment:
       PORT: 8788
       WORKER_TYPE: HELICONE_API
+      HELICONE_MANUAL_ACCESS_KEY: *manual-key
       WORKER_PORT: 8788
       CLICKHOUSE_HOST: http://clickhouse:8123
       VALHALLA_URL: http://jawn:${JAWN_PORT:-8585}
+      EU_VALHALLA_URL: http://jawn:${JAWN_PORT:-8585}
       S3_ENDPOINT: http://minio:9000
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
+      S3_ACCESS_KEY: *storage-access
+      S3_SECRET_KEY: *storage-secret
 
   worker-gateway-api:
     image: worker-local
     build:
-      context: ../worker
+      context: ../
       dockerfile: docker/dockerfiles/dockerfile_worker
     container_name: helicone-worker-gateway
     ports:
@@ -352,25 +377,27 @@ services:
     depends_on:
       clickhouse:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+      minio-setup:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
     environment:
       PORT: 8789
       WORKER_TYPE: GATEWAY_API
+      HELICONE_MANUAL_ACCESS_KEY: *manual-key
       WORKER_PORT: 8789
       GATEWAY_TARGET: https://openrouter.ai
       CLICKHOUSE_HOST: http://clickhouse:8123
       VALHALLA_URL: http://jawn:${JAWN_PORT:-8585}
+      EU_VALHALLA_URL: http://jawn:${JAWN_PORT:-8585}
       S3_ENDPOINT: http://minio:9000
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
+      S3_ACCESS_KEY: *storage-access
+      S3_SECRET_KEY: *storage-secret
 
   worker-anthropic-proxy:
     image: worker-local
     build:
-      context: ../worker
+      context: ../
       dockerfile: docker/dockerfiles/dockerfile_worker
     container_name: helicone-worker-anthropic
     ports:
@@ -379,24 +406,26 @@ services:
     depends_on:
       clickhouse:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+      minio-setup:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
     environment:
       PORT: 8790
       WORKER_TYPE: ANTHROPIC_PROXY
+      HELICONE_MANUAL_ACCESS_KEY: *manual-key
       WORKER_PORT: 8790
       CLICKHOUSE_HOST: http://clickhouse:8123
       VALHALLA_URL: http://jawn:${JAWN_PORT:-8585}
+      EU_VALHALLA_URL: http://jawn:${JAWN_PORT:-8585}
       S3_ENDPOINT: http://minio:9000
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
+      S3_ACCESS_KEY: *storage-access
+      S3_SECRET_KEY: *storage-secret
 
   worker-generate-api:
     image: worker-local
     build:
-      context: ../worker
+      context: ../
       dockerfile: docker/dockerfiles/dockerfile_worker
     container_name: helicone-worker-generate
     ports:
@@ -405,19 +434,21 @@ services:
     depends_on:
       clickhouse:
         condition: service_healthy
-      minio:
-        condition: service_healthy
+      minio-setup:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
     environment:
       PORT: 8791
       WORKER_TYPE: GENERATE_API
+      HELICONE_MANUAL_ACCESS_KEY: *manual-key
       WORKER_PORT: 8791
       CLICKHOUSE_HOST: http://clickhouse:8123
       VALHALLA_URL: http://jawn:${JAWN_PORT:-8585}
+      EU_VALHALLA_URL: http://jawn:${JAWN_PORT:-8585}
       S3_ENDPOINT: http://minio:9000
-      S3_ACCESS_KEY: minioadmin
-      S3_SECRET_KEY: minioadmin
+      S3_ACCESS_KEY: *storage-access
+      S3_SECRET_KEY: *storage-secret
 
   # =============================================================================
   # KAFKA SERVICES (kafka profile - experimental)
@@ -428,7 +459,7 @@ services:
     hostname: zookeeper
     container_name: zookeeper
     ports:
-      - "2181:2181"
+      - "127.0.0.1:2181:2181"
     profiles: ["kafka"]
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
@@ -440,9 +471,9 @@ services:
     hostname: kafka
     container_name: kafka
     ports:
-      - "9092:9092"
-      - "29092:29092"
-      - "9999:9999"
+      - "${KAFKA_BIND_ADDRESS:-127.0.0.1}:9092:9092"
+      - "127.0.0.1:29092:29092"
+      - "127.0.0.1:9999:9999"
     profiles: ["kafka"]
     depends_on:
       - zookeeper

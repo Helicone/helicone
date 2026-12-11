@@ -6,10 +6,11 @@ import axios, { AxiosResponse } from "axios";
 import { WORKER_API_URL } from "./constants";
 import { randomUUID } from "crypto";
 
-// Admin access key from worker/wrangler.toml (local development only)
-// This matches HELICONE_MANUAL_ACCESS_KEY in the worker config
-const HELICONE_MANUAL_ACCESS_KEY =
-  "sk-helicone-rrrrrrr-xxxxxxx-vvvvvvv-wwwwwww";
+function getManualAccessKey(): string {
+  const key = process.env.HELICONE_MANUAL_ACCESS_KEY;
+  if (!key) throw new Error("Set HELICONE_MANUAL_ACCESS_KEY for wallet tests.");
+  return key;
+}
 
 export interface WalletState {
   effectiveBalance: number;
@@ -54,7 +55,7 @@ export async function addCreditsToWallet(
     },
     {
       headers: {
-        Authorization: `Bearer ${HELICONE_MANUAL_ACCESS_KEY}`,
+        Authorization: `Bearer ${getManualAccessKey()}`,
         "Content-Type": "application/json",
       },
       validateStatus: () => true,
@@ -87,7 +88,7 @@ export async function deductCreditsFromWallet(
     },
     {
       headers: {
-        Authorization: `Bearer ${HELICONE_MANUAL_ACCESS_KEY}`,
+        Authorization: `Bearer ${getManualAccessKey()}`,
         "Content-Type": "application/json",
       },
       validateStatus: () => true,
@@ -105,7 +106,7 @@ export async function getWalletState(
     `${WORKER_API_URL}/admin/wallet/${orgId}/state`,
     {
       headers: {
-        Authorization: `Bearer ${HELICONE_MANUAL_ACCESS_KEY}`,
+        Authorization: `Bearer ${getManualAccessKey()}`,
       },
       validateStatus: () => true,
     }
@@ -122,7 +123,7 @@ export async function getTotalCreditsPurchased(
     `${WORKER_API_URL}/wallet/credits/total?orgId=${orgId}`,
     {
       headers: {
-        Authorization: `Bearer ${HELICONE_MANUAL_ACCESS_KEY}`,
+        Authorization: `Bearer ${getManualAccessKey()}`,
       },
       validateStatus: () => true,
     }
