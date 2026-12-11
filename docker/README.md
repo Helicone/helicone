@@ -6,7 +6,18 @@ For the simplest self-hosted setup, use the all-in-one Docker image:
 
 ```bash
 docker pull helicone/helicone-all-in-one:latest
-docker run -d --name helicone -p 3000:3000 -p 8585:8585 -p 9080:9080 helicone/helicone-all-in-one:latest
+mkdir -p helicone-config
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD/helicone-config,dst=/config" \
+  --entrypoint /usr/local/bin/helicone-secrets \
+  helicone/helicone-all-in-one:latest init /config/secrets.env
+
+docker run -d --name helicone \
+  --env-file ./helicone-config/secrets.env \
+  -p 127.0.0.1:3000:3000 \
+  -p 127.0.0.1:8585:8585 \
+  -p 127.0.0.1:9080:9080 \
+  helicone/helicone-all-in-one:latest
 ```
 
 **Ports:**
@@ -23,9 +34,13 @@ For production deployments with custom domains, see the [official self-hosting d
 ## Running with Docker Compose
 
 ```
-cp .env.example .env
+./self-host-secrets.sh init .env
 docker compose up
 ```
+
+Host ports for the development databases, inbox and cache bind to loopback. For a remote storage reverse proxy, set `MINIO_BIND_ADDRESS` to the private interface and `S3_ENDPOINT_PUBLIC` to the HTTPS URL seen by browsers. For an external Kafka client, set `KAFKA_BIND_ADDRESS` and `DOCKER_HOST_IP` to the private listener and advertised host respectively.
+
+The generator creates an owner-only file and refuses to overwrite it. Preserve that file across restarts. If upgrading from an older image, follow the [credential rotation instructions](https://docs.helicone.ai/getting-started/self-host/docker#upgrading-an-existing-install).
 
 NOTE: To create a user go to http://localhost:54323/project/default/auth/users and add your account.
 You can use this account to sign into Helicone at localhost:3000 via your browser.
@@ -43,7 +58,7 @@ You can use this account to sign into Helicone at localhost:3000 via your browse
 
 ```
 docker build -t helicone/supabase-migration-runner -f dockerfiles/dockerfile_supabase_migration_runner ../supabase
-docker build -t helicone/worker -f dockerfiles/dockerfile_worker ../worker
+docker build -t helicone/worker -f dockerfiles/dockerfile_worker ..
 docker build -t helicone/web -f dockerfiles/dockerfile_web ../web
 docker build -t helicone/clickhouse-migration-runner -f dockerfiles/dockerfile_clickhouse_migration_runner ../clickhouse
 ```
@@ -85,6 +100,7 @@ yarn global add wrangler
 From the root of the repo,
 
 ```
+docker/self-host-secrets.sh init docker/.env
 cp .env.example .env
 cp valhalla/jawn/.env.example valhalla/jawn/.env
 ```
@@ -103,7 +119,7 @@ Start the infrastructure components via docker compose:
 
 ```
 cd docker
-docker compose -f docker-compose-local.yml --profile include-worker up -d
+docker compose --profile workers up -d
 ```
 
 ### Workers
@@ -113,6 +129,8 @@ docker compose -f docker-compose-local.yml --profile include-worker up -d
 manually from the command line with the following commands:
 
 ```
+# From the repository root, create a private local bindings file for Wrangler.
+(umask 077; grep -E '^(S3_ACCESS_KEY|S3_SECRET_KEY|HELICONE_MANUAL_ACCESS_KEY)=' docker/.env > worker/.dev.vars)
 cd worker
 yarn
 # Start OpenAI Proxy Worker
@@ -125,6 +143,7 @@ npx wrangler dev --local --var WORKER_TYPE:OPENAI_PROXY --port 8787 --test-sched
 In a new terminal, from the root of the repo:
 
 ```
+set -a; . docker/.env; set +a
 cd valhalla/jawn
 yarn && yarn dev
 ```
@@ -134,6 +153,7 @@ yarn && yarn dev
 In a new terminal, from the root of the repo:
 
 ```
+set -a; . docker/.env; set +a
 cd web
 yarn && yarn dev:local
 ```

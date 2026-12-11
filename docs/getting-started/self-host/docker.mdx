@@ -13,15 +13,22 @@ Get [Docker](https://docs.docker.com/get-docker/) and run the container:
 
 ```bash
 docker pull helicone/helicone-all-in-one:latest
+mkdir -p helicone-config
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD/helicone-config,dst=/config" \
+  --entrypoint /usr/local/bin/helicone-secrets \
+  helicone/helicone-all-in-one:latest init /config/secrets.env
+
 docker run -d \
   --name helicone \
-  -p 3000:3000 \
-  -p 8585:8585 \
-  -p 9080:9080 \
+  --env-file ./helicone-config/secrets.env \
+  -p 127.0.0.1:3000:3000 \
+  -p 127.0.0.1:8585:8585 \
+  -p 127.0.0.1:9080:9080 \
   helicone/helicone-all-in-one:latest
 ```
 
-Access the dashboard at `http://localhost:3000`.
+Open `http://localhost:3000`. Keep the generated file private and backed up. Reuse it when recreating the container.
 
 ## Example to test the Jawn service
 
@@ -37,26 +44,26 @@ curl http://localhost:8585/healthcheck
 
 ## Production Setup (Remote Server)
 
-When deploying to a remote server (EC2, VPS, etc.), configure your server's public IP or domain:
+Generate the installation secrets on your server as above. Route the three HTTPS domains through your reverse proxy to local ports 3000, 8585 and 9080 respectively. Preserve the original Host header and path on the storage route so S3 signatures remain valid.
 
 ```bash
-# Replace YOUR_IP with your server's public IP or domain
-export PUBLIC_URL="http://YOUR_IP:3000"
-export JAWN_URL="http://YOUR_IP:8585"
-export S3_URL="http://YOUR_IP:9080"
+# Replace the example domains with your own.
+export PUBLIC_URL="https://helicone.example.com"
+export JAWN_URL="https://api.helicone.example.com"
+export S3_URL="https://storage.helicone.example.com"
 
 docker run -d \
   --name helicone \
-  -p 3000:3000 \
-  -p 8585:8585 \
-  -p 9080:9080 \
+  --env-file ./helicone-config/secrets.env \
+  -p 127.0.0.1:3000:3000 \
+  -p 127.0.0.1:8585:8585 \
+  -p 127.0.0.1:9080:9080 \
   -e SITE_URL="$PUBLIC_URL" \
   -e BETTER_AUTH_URL="$PUBLIC_URL" \
-  -e BETTER_AUTH_SECRET="$(openssl rand -base64 32)" \
   -e NEXT_PUBLIC_APP_URL="$PUBLIC_URL" \
   -e NEXT_PUBLIC_HELICONE_JAWN_SERVICE="$JAWN_URL" \
   -e NEXT_PUBLIC_IS_ON_PREM=true \
-  -e S3_ENDPOINT="$S3_URL" \
+  -e S3_ENDPOINT_PUBLIC="$S3_URL" \
   helicone/helicone-all-in-one:latest
 ```
 
@@ -67,11 +74,13 @@ The container uses these environment variables (with defaults for local developm
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `NEXT_PUBLIC_HELICONE_JAWN_SERVICE` | `http://localhost:8585` | URL browsers use to reach the API. **Must be public URL for remote deployments.** |
-| `S3_ENDPOINT` | `http://localhost:9080` | URL browsers use for presigned URLs. **Must be public URL for remote deployments.** |
-| `S3_ACCESS_KEY` | `minioadmin` | MinIO access key |
-| `S3_SECRET_KEY` | `minioadmin` | MinIO secret key |
+| `S3_ENDPOINT` | `http://localhost:9080` | Internal S3 endpoint used by Jawn. |
+| `S3_ENDPOINT_PUBLIC` | Same as `S3_ENDPOINT` | Browser-reachable endpoint for presigned URLs. |
+| `S3_ACCESS_KEY`, `S3_SECRET_KEY` | Required | Storage access ID and secret used by Jawn and the bundled MinIO server. |
+| `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | Same as the S3 pair | All-in-one only. When connecting Jawn to an external S3 service, explicitly supply a separate administrator pair for the bundled MinIO server. |
 | `S3_BUCKET_NAME` | `request-response-storage` | S3 bucket for request/response bodies |
-| `BETTER_AUTH_SECRET` | `change-me-in-production` | Auth secret. **Generate a secure value for production.** |
+| `BETTER_AUTH_SECRET` | Required | Private session signing secret, at least 32 characters. |
+| `HELICONE_MANUAL_ACCESS_KEY` | Required | Private credential for internal worker-to-Jawn requests. |
 | `SITE_URL` | - | Public URL of the web dashboard |
 | `BETTER_AUTH_URL` | - | Same as SITE_URL |
 | `NEXT_PUBLIC_APP_URL` | - | Same as SITE_URL |
@@ -87,7 +96,13 @@ The container uses these environment variables (with defaults for local developm
 | 5432 | PostgreSQL | Internal (can be restricted) |
 | 8123 | ClickHouse | Internal (can be restricted) |
 
-**Important:** Ports 3000, 8585, and 9080 must be accessible from browsers accessing the dashboard.
+Remote browsers need HTTPS routes to the dashboard, Jawn and the S3 API. Keep the MinIO administrator console (9001), PostgreSQL and ClickHouse private.
+
+## Upgrading an existing install
+
+Back up the current configuration and data volumes first. If an all-in-one container stores data in its writable layer, migrate that data to persistent volumes before recreating it. Keep the existing database and MinIO volumes attached.
+
+Generate fresh values for any previously shipped credentials with `helicone-secrets init` in a new file. Keep any existing private credentials you intend to retain. Update MinIO, Jawn, web and separately managed workers together. Rotating the storage pair invalidates outstanding presigned URLs. Rotating the auth secret can sign users out and invalidate verification links. Recreate the services with the updated file. For Compose, run `docker compose up -d` with your usual profiles and the existing volumes. Verify sign-in and request-body display on your own installation.
 
 ## User Account Setup
 
@@ -133,17 +148,17 @@ the [AI Gateway](/gateway/overview), which you can deploy next to this image.
 
 ### Data Persistence
 
-Container restarts will wipe all data. For production, mount Docker volumes:
+Recreating a container can discard data in its writable layer. Attach persistent volumes when first starting a new instance:
 
 ```bash
--v helicone-postgres:/var/lib/postgresql/data \
+-v helicone-postgres:/var/lib/postgresql/17/main \
 -v helicone-clickhouse:/var/lib/clickhouse \
 -v helicone-minio:/data
 ```
 
 ### Security
 
-Port 8585 does not require authentication for proxying requests. Anyone with access can proxy LLM requests through your endpoint. Restrict access via firewall rules.
+Expose only the required browser-facing routes through your TLS proxy. Keep storage buckets private so clients need a valid presigned URL.
 
 ### HTTPS
 

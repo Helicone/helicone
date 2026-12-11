@@ -25,31 +25,37 @@ The simplest approach uses the pre-built `helicone-all-in-one` Docker image.
 
 [Install Docker](https://docs.docker.com/engine/install/)
 
-Run the container with your server's public IP:
+Create the installation secrets once. Reuse the same file when recreating the container. Point your reverse proxy at the three loopback ports below and preserve the Host and path for the storage route.
 
 ```bash
-export PUBLIC_URL="http://YOUR_IP:3000"
-export JAWN_URL="http://YOUR_IP:8585"
-export S3_URL="http://YOUR_IP:9080"
+mkdir -p helicone-config
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --mount "type=bind,src=$PWD/helicone-config,dst=/config" \
+  --entrypoint /usr/local/bin/helicone-secrets \
+  helicone/helicone-all-in-one:latest init /config/secrets.env
+
+export PUBLIC_URL="https://helicone.example.com"
+export JAWN_URL="https://api.helicone.example.com"
+export S3_URL="https://storage.helicone.example.com"
 
 docker run -d \
   --name helicone \
-  -p 3000:3000 \
-  -p 8585:8585 \
-  -p 9080:9080 \
+  --env-file ./helicone-config/secrets.env \
+  -p 127.0.0.1:3000:3000 \
+  -p 127.0.0.1:8585:8585 \
+  -p 127.0.0.1:9080:9080 \
   -e SITE_URL="$PUBLIC_URL" \
   -e BETTER_AUTH_URL="$PUBLIC_URL" \
-  -e BETTER_AUTH_SECRET="$(openssl rand -base64 32)" \
   -e NEXT_PUBLIC_APP_URL="$PUBLIC_URL" \
   -e NEXT_PUBLIC_HELICONE_JAWN_SERVICE="$JAWN_URL" \
   -e NEXT_PUBLIC_IS_ON_PREM=true \
-  -e S3_ENDPOINT="$S3_URL" \
+  -e S3_ENDPOINT_PUBLIC="$S3_URL" \
   helicone/helicone-all-in-one:latest
 ```
 
 See the [Docker guide](/getting-started/self-host/docker) for environment variables, user setup, and troubleshooting.
 
-### Adding HTTPS through a reverse proxy (optional)
+### Configuring the HTTPS reverse proxy
 
 If you want to serve Helicone through a custom domain with HTTPS, you'll need a reverse proxy. Caddy is one option that provides automatic HTTPS with Let's Encrypt certificates. You can also use nginx, Traefik, or any other reverse proxy.
 
@@ -65,8 +71,14 @@ sudo chmod +x /usr/local/bin/caddy
 
 3. Create `/etc/caddy/Caddyfile`:
 ```caddyfile
-helicone-api.yourdomain.com {
-    reverse_proxy localhost:8585
+helicone.example.com {
+    reverse_proxy 127.0.0.1:3000
+}
+api.helicone.example.com {
+    reverse_proxy 127.0.0.1:8585
+}
+storage.helicone.example.com {
+    reverse_proxy 127.0.0.1:9080
 }
 ```
 
@@ -117,9 +129,11 @@ Step 2: Run docker compose
 
 ```bash
 cd helicone/docker
-cp .env.example .env
+./self-host-secrets.sh init .env
 ./helicone-compose.sh helicone up
 ```
+
+For a TLS reverse proxy, set `S3_ENDPOINT_PUBLIC` to the browser-facing storage URL before starting Compose. By default the host storage API and console bind to loopback. A proxy on another host can use a private interface by setting `MINIO_BIND_ADDRESS`.
 
 ### Accessing via SSH tunnel
 
@@ -137,6 +151,8 @@ Test it by running this command on your localhost:
 ```bash
 ssh -N \
   -L 3000:localhost:3000 \
+  -L 8585:localhost:8585 \
+  -L 9000:localhost:9000 \
   -L 8989:localhost:8989 \
   -L 8000:localhost:8000 \
   -L 8787:localhost:8787 \

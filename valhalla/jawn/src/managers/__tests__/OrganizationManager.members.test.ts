@@ -10,6 +10,7 @@ import {
 jest.mock("../../lib/shared/db/dbExecute", () => ({
   dbExecute: jest.fn(),
 }));
+jest.mock("../../lib/cache/kvCache", () => ({ KVCache: jest.fn() }));
 const mockCreateUser = jest.fn();
 jest.mock("../../packages/common/auth/server/AuthClientFactory", () => ({
   getHeliconeAuthClient: () => ({ createUser: mockCreateUser }),

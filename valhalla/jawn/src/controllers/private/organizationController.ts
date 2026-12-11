@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Middlewares,
   Path,
   Post,
   Query,
@@ -27,9 +28,8 @@ import type {
 import { StripeManager } from "../../managers/stripe/StripeManager";
 import type { JawnAuthenticatedRequest } from "../../types/request";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
-import { Database } from "../../lib/db/database.types";
 import { RequestWrapper } from "../../lib/requestWrapper";
-import { Request as ExpressRequest } from "express";
+import type { Request as ExpressRequest, RequestHandler } from "express";
 import { getHeliconeAuthClient } from "../../packages/common/auth/server/AuthClientFactory";
 import { KVCache } from "../../lib/cache/kvCache";
 import { cacheResultCustom } from "../../utils/cacheResult";
@@ -39,9 +39,26 @@ import { authorizeOrgActor, ORG_ADMIN_ROLES } from "../../utils/orgAuthz";
 
 const kvCache = new KVCache(12 * 60 * 60 * 1000);
 
+// Sessions use each handler's membership or role checks. A key is also bound
+// to its own organization, regardless of which organizations its creator can use.
+const requireOrganizationScope: RequestHandler = (req, res, next) => {
+  const target = req.params.organizationId;
+  const { authParams } = req as JawnAuthenticatedRequest;
+  if (
+    target === undefined ||
+    authParams?.authType === "jwt" ||
+    (authParams?.authType === "bearer" && authParams.organizationId === target)
+  ) {
+    next();
+    return;
+  }
+  res.status(404).json(err("Organization not found"));
+};
+
 @Route("v1/organization")
 @Tags("Organization")
 @Security("api_key")
+@Middlewares(requireOrganizationScope)
 export class OrganizationController extends Controller {
   @Get("/")
   public async getOrganizations(@Request() req: ExpressRequest): Promise<
@@ -151,15 +168,6 @@ export class OrganizationController extends Controller {
     @Path() organizationId: string,
     @Request() request: JawnAuthenticatedRequest
   ): Promise<Result<ClientOrganization, string>> {
-    // API keys are bound to their own organization: the stored user_id on a
-    // key must not open up every other organization that user belongs to.
-    if (
-      request.authParams.authType !== "jwt" &&
-      organizationId !== request.authParams.organizationId
-    ) {
-      this.setStatus(404);
-      return err("Organization not found");
-    }
     const result = await dbExecute<ClientOrganization>(
       `SELECT ${organizationClientSelect("organization")} FROM organization
       left join organization_member on organization.id = organization_member.organization
@@ -218,7 +226,12 @@ export class OrganizationController extends Controller {
   public async acceptTerms(
     @Request() request: JawnAuthenticatedRequest
   ): Promise<Result<null, string>> {
+    if (request.authParams.authType !== "jwt") {
+      this.setStatus(403);
+      return err("Accepting terms requires a signed-in user");
+    }
     if (!request.authParams.userId) {
+      this.setStatus(401);
       return err("User not found");
     }
 
@@ -638,18 +651,18 @@ export class OrganizationController extends Controller {
   ): Promise<Result<null, string>> {
     const organizationManager = new OrganizationManager(request.authParams);
 
-    const demoOrg = await dbExecute<
-      Database["public"]["Tables"]["organization"]["Row"]
-    >(
-      `SELECT DISTINCT ON (organization.id) organization.* 
+    const { authType, organizationId, userId } = request.authParams;
+    const demoOrg = await dbExecute<{ id: string }>(
+      `SELECT DISTINCT ON (organization.id) organization.id
       FROM organization
       left join organization_member on organization.id = organization_member.organization
       WHERE tier = 'demo' 
       and coalesce((onboarding_status->>'demoDataSetup')::boolean, false) != true
       and (organization_member.member = $1 or organization.owner = $1)
+      and ($2::boolean or organization.id = $3::uuid)
       limit 1
       `,
-      [request.authParams.userId]
+      [userId, authType === "jwt", organizationId]
     );
 
     if (demoOrg.error || !demoOrg.data) {

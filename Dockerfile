@@ -114,29 +114,15 @@ RUN --mount=type=cache,target=/root/.yarn \
 
 # --------------------------------------------------------------------------------------------------------------------
 
-FROM web-stage AS minio-stage
+# The pinned indexes include Linux amd64 and arm64, matching the Compose releases.
+FROM pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372 AS minio-server
+FROM pgsty/mc:RELEASE.2026-09-16T00-00-00Z@sha256:cfc83108c3abb371f8fb84d99c1fdc88f8c237e022409b0081fb7c0a3be634dd AS minio-client
 
-# Install MinIO server and client (arch-aware)
-ARG TARGETOS
-ARG TARGETARCH
+FROM web-stage AS minio-stage
 RUN apt-get update && apt-get install -y curl ca-certificates && update-ca-certificates
-RUN set -eu; \
-    ARCH="${TARGETARCH:-amd64}"; \
-    ARCH_DIR="linux-${ARCH}"; \
-    MINIO_URL="https://dl.min.io/server/minio/release/${ARCH_DIR}/minio"; \
-    MC_URL="https://dl.min.io/client/mc/release/${ARCH_DIR}/mc"; \
-    ALT_MINIO_URL="https://dl.minio.org.cn/server/minio/release/${ARCH_DIR}/minio"; \
-    ALT_MC_URL="https://dl.minio.org.cn/client/mc/release/${ARCH_DIR}/mc"; \
-    echo "Downloading MinIO from $MINIO_URL"; \
-    (curl -fSL --retry 5 --retry-delay 3 -o /usr/local/bin/minio "$MINIO_URL" \
-      || curl -fSL --retry 5 --retry-delay 3 -o /usr/local/bin/minio "$ALT_MINIO_URL") \
-    && chmod +x /usr/local/bin/minio \
-    && echo "Downloading mc from $MC_URL" \
-    && (curl -fSL --retry 5 --retry-delay 3 -o /usr/local/bin/mc "$MC_URL" \
-      || curl -fSL --retry 5 --retry-delay 3 -o /usr/local/bin/mc "$ALT_MC_URL") \
-    && chmod +x /usr/local/bin/mc \
-    && /usr/local/bin/minio --version >/dev/null 2>&1 \
-    && /usr/local/bin/mc --version >/dev/null 2>&1
+COPY --from=minio-server /usr/bin/minio /usr/local/bin/minio
+COPY --from=minio-client /usr/bin/mc /usr/local/bin/mc
+RUN /usr/local/bin/minio --version >/dev/null && /usr/local/bin/mc --version >/dev/null
 
 # Create MinIO data directory
 RUN mkdir -p /data
@@ -148,19 +134,16 @@ ENV CLICKHOUSE_DEFAULT_USER=default
 
 ENV CLICKHOUSE_HOST=http://localhost:8123
 
-ENV MINIO_ROOT_USER=minioadmin
-ENV MINIO_ROOT_PASSWORD=minioadmin
-
-# Default environment variables for supervisord (can be overridden at runtime with -e)
-# These are read by supervisord.conf using %(ENV_VAR)s syntax
+# Runtime secrets come from the installation env file.
 ENV NEXT_PUBLIC_HELICONE_JAWN_SERVICE=http://localhost:8585
+ENV HELICONE_WORKER_API=http://localhost:8788
 ENV S3_ENDPOINT=http://localhost:9080
-ENV S3_ACCESS_KEY=minioadmin
-ENV S3_SECRET_KEY=minioadmin
 ENV S3_BUCKET_NAME=request-response-storage
 ENV S3_PROMPT_BUCKET_NAME=prompt-body-storage
-ENV BETTER_AUTH_SECRET=change-me-in-production
 
+COPY docker/self-host-secrets.sh /usr/local/bin/helicone-secrets
+COPY docker/setup-minio.sh /usr/local/bin/helicone-setup-minio
+ENTRYPOINT ["/usr/local/bin/helicone-secrets", "run"]
 CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/supervisord.conf"]
 
 # --------------------------------------------------------------------------------------------------------------------

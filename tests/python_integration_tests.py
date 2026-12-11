@@ -39,8 +39,8 @@ def get_path(organizationId, requestId):
 def fetch_from_minio(object_path):
     minioClient = Minio(
         "localhost:9000",
-        access_key="minioadmin",
-        secret_key="minioadmin",
+        access_key=os.environ["S3_ACCESS_KEY"],
+        secret_key=os.environ["S3_SECRET_KEY"],
         secure=False
     )
     # Fetch the object from MinIO
