@@ -135,3 +135,56 @@ export function publicHqlError(message: string): string {
   }
   return name && !text.includes(`(${name})`) ? `${text} (${name})` : text;
 }
+
+/**
+ * Helicone's own column metadata for request_response_rmt (its clickhouse/migrations:
+ * DEFAULT, CODEC and TTL clauses), which a view cannot carry. The HQL schema panel
+ * (GET /v1/helicone-sql/schema) shows them on this backend as Helicone's table does
+ * (verify-2b section 3); names and types already come from the view.
+ */
+export type ColumnMetadata = {
+  default_type?: string;
+  default_expression?: string;
+  codec_expression?: string;
+  ttl_expression?: string;
+  comment?: string;
+};
+
+export const HELICONE_RMT_COLUMN_METADATA: Record<string, ColumnMetadata> = {
+  completion_audio_tokens: { default_type: "DEFAULT", default_expression: "0" },
+  request_referrer: { default_type: "DEFAULT", default_expression: "''" },
+  is_passthrough_billing: { default_type: "DEFAULT", default_expression: "false" },
+  prompt_cache_write_tokens: { default_type: "DEFAULT", default_expression: "0" },
+  prompt_cache_read_tokens: { default_type: "DEFAULT", default_expression: "0" },
+  prompt_audio_tokens: { default_type: "DEFAULT", default_expression: "0" },
+  model: { codec_expression: "ZSTD(1)" },
+  ai_gateway_body_mapping: { default_type: "DEFAULT", default_expression: "''" },
+  gateway_endpoint_version: { default_type: "DEFAULT", default_expression: "''" },
+  user_id: { codec_expression: "ZSTD(1)" },
+  provider: { codec_expression: "ZSTD(1)" },
+  cache_enabled: { default_type: "DEFAULT", default_expression: "false" },
+  properties: { codec_expression: "ZSTD(1)" },
+  scores: { codec_expression: "ZSTD(1)" },
+  request_body: { default_type: "DEFAULT", default_expression: "''", ttl_expression: "toDateTime(request_created_at) + toIntervalMonth(3)" },
+  response_body: { default_type: "DEFAULT", default_expression: "''", ttl_expression: "toDateTime(request_created_at) + toIntervalMonth(3)" },
+  cost: { default_type: "DEFAULT", default_expression: "0" },
+  prompt_id: { default_type: "DEFAULT", default_expression: "''" },
+  prompt_version: { default_type: "DEFAULT", default_expression: "''" },
+  assets: { codec_expression: "ZSTD(1)" },
+  updated_at: { default_type: "DEFAULT", default_expression: "now()" },
+  storage_location: { default_type: "DEFAULT", default_expression: "'s3'" },
+  size_bytes: { default_type: "DEFAULT", default_expression: "0" },
+  reasoning_tokens: { default_type: "DEFAULT", default_expression: "0" },
+};
+
+/** A DESCRIBE row of a compat view with Helicone's metadata for that column. */
+export function withHeliconeColumnMetadata<T extends { name: string } & ColumnMetadata>(
+  table: string,
+  column: T
+): T {
+  if (table !== "request_response_rmt") {
+    return column;
+  }
+  const meta = HELICONE_RMT_COLUMN_METADATA[column.name];
+  return meta ? { ...column, ...meta } : column;
+}

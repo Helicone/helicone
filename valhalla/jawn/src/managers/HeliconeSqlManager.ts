@@ -6,6 +6,7 @@ import { clickhouseDb } from "../lib/db/ClickhouseWrapper";
 import {
   isExperientialClickhouse,
   publicHqlError,
+  withHeliconeColumnMetadata,
 } from "../lib/db/experientialClickhouse";
 import { AuthParams } from "../packages/common/auth/types";
 import { ok, Result, isError } from "../packages/common/result";
@@ -622,19 +623,23 @@ export class HeliconeSqlManager {
           throw new Error(`Failed to describe table ${table_name}: ${columns.error}`);
         }
 
+        const experiential = isExperientialClickhouse();
         return {
           table_name,
           columns:
             columns.data
-              ?.map((col: ClickHouseTableRow) => ({
-                name: col.name,
-                type: col.type,
-                default_type: col.default_type,
-                default_expression: col.default_expression,
-                comment: col.comment,
-                codec_expression: col.codec_expression,
-                ttl_expression: col.ttl_expression,
-              }))
+              ?.map((col: ClickHouseTableRow) => {
+                const row = {
+                  name: col.name,
+                  type: col.type,
+                  default_type: col.default_type,
+                  default_expression: col.default_expression,
+                  comment: col.comment,
+                  codec_expression: col.codec_expression,
+                  ttl_expression: col.ttl_expression,
+                };
+                return experiential ? withHeliconeColumnMetadata(table_name, row) : row;
+              })
               .filter((col) => col.name !== "organization_id") ?? [],
         };
       });
