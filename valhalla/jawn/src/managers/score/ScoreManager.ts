@@ -7,6 +7,10 @@ import { AuthParams } from "../../packages/common/auth/types";
 import { DelayedOperationService } from "../../lib/shared/delayedOperationService";
 import { err, ok, Result } from "../../packages/common/result";
 import { Score, ScoreStore } from "../../lib/stores/ScoreStore";
+import {
+  isExperientialClickhouse,
+  runWithClickhouseOrg,
+} from "../../lib/db/experientialClickhouse";
 import { BaseManager } from "../BaseManager";
 
 type Scores = Record<string, number | boolean | undefined>;
@@ -88,44 +92,24 @@ export class ScoreManager extends BaseManager {
     scoresMessage: HeliconeScoresMessage[],
     delayMs?: number
   ): Promise<Result<null, string>> {
-    if (!this.kafkaProducer.isQueueEnabled()) {
+    // With CLICKHOUSE_BACKEND=experiential the scores go to Experiential's
+    // store inline (ScoreStore writes the annotation rows jawn reads), whatever
+    // QUEUE_PROVIDER says: Helicone's scores queue feeds Helicone's ClickHouse,
+    // which this deployment no longer reads (and which is gone after the move).
+    if (!this.kafkaProducer.isQueueEnabled() || isExperientialClickhouse()) {
       console.log("Kafka is not enabled. Using score manager");
 
       // run it immediately once
-      this.handleScores(
-        {
-          batchId: "",
-          partition: 0,
-          lastOffset: "",
-          messageCount: 1,
-        },
-        scoresMessage
-      );
+      this.handleScoresInline(scoresMessage);
 
       // Schedule the delayed operation and register it with ShutdownService
       const timeoutId = DelayedOperationService.getTimeoutId(() => {
-        return this.handleScores(
-          {
-            batchId: "",
-            partition: 0,
-            lastOffset: "",
-            messageCount: 1,
-          },
-          scoresMessage
-        );
+        return this.handleScoresInline(scoresMessage);
       }, delayMs ?? this.getDefaultDelayMs());
 
       // Register the timeout and operation with ShutdownService
       DelayedOperationService.getInstance().addDelayedOperation(timeoutId, () =>
-        this.handleScores(
-          {
-            batchId: "",
-            partition: 0,
-            lastOffset: "",
-            messageCount: 1,
-          },
-          scoresMessage
-        )
+        this.handleScoresInline(scoresMessage)
       );
 
       return ok(null);
@@ -158,6 +142,29 @@ export class ScoreManager extends BaseManager {
     );
 
     return ok(null);
+  }
+
+  /**
+   * The inline path. On Experiential's ClickHouse every query needs the
+   * caller's organization scope: a timer keeps the request's scope, the run
+   * at shutdown (DelayedOperationService) does not, so it is bound here.
+   */
+  private handleScoresInline(
+    scoresMessage: HeliconeScoresMessage[]
+  ): Promise<void> {
+    const run = () =>
+      this.handleScores(
+        {
+          batchId: "",
+          partition: 0,
+          lastOffset: "",
+          messageCount: 1,
+        },
+        scoresMessage
+      );
+    return isExperientialClickhouse()
+      ? runWithClickhouseOrg(this.authParams.organizationId, run)
+      : run();
   }
 
   private async procesScores(
@@ -265,6 +272,13 @@ export class ScoreManager extends BaseManager {
           batchContext.batchId
         }`
       );
+
+      if (isExperientialClickhouse()) {
+        // Helicone's scores DLQ feeds Helicone's ClickHouse: nothing there
+        // would ever reach this deployment's store. The inline path's delayed
+        // run is the retry (a request scored before its log was stored).
+        return;
+      }
 
       const kafkaProducer = new HeliconeQueueProducer();
       const kafkaResult = await kafkaProducer.sendScoresMessage(
