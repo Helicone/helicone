@@ -10,6 +10,38 @@ export interface Attempt {
   priority: number;
   source: string;
   plugins?: Plugin[];
+  // Set when the attempt is forwarded to its provider (SimpleAIGateway): its
+  // order and whether it turned out to be the final attempt of the request.
+  finality?: AttemptFinality;
+}
+
+/**
+ * Whether a forwarded AI Gateway attempt was the final one of its request.
+ *
+ * Helicone logs one request_response_rmt row per forwarded attempt under one
+ * request id; Experiential keeps the final attempt as the request and earlier
+ * ones in their own table, so each log says which it is. Resolved false when the
+ * gateway forwards a later attempt, true when the gateway returns.
+ */
+export class AttemptFinality {
+  readonly index: number;
+  readonly final: Promise<boolean>;
+  private settle!: (final: boolean) => void;
+  private settled = false;
+
+  constructor(index: number) {
+    this.index = index;
+    this.final = new Promise<boolean>((resolve) => {
+      this.settle = resolve;
+    });
+  }
+
+  resolve(final: boolean): void {
+    if (!this.settled) {
+      this.settled = true;
+      this.settle(final);
+    }
+  }
 }
 
 export interface DisallowListEntry {

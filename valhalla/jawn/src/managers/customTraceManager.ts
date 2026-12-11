@@ -1,3 +1,7 @@
+import {
+  logSinkMode,
+  routeAsyncLog,
+} from "../lib/experiential/experientialLogs";
 import { HeliconeHeaders } from "../../../../shared/proxy/heliconeHeaders";
 import { HeliconeQueueProducer } from "../lib/clients/HeliconeQueueProducer";
 import type { KafkaMessageContents } from "../lib/handlers/HandlerContext";
@@ -137,13 +141,6 @@ export class CustomTraceManager {
       ? asyncLog.providerResponse.textBody
       : JSON.stringify(asyncLog.providerResponse.json);
 
-    await this.storeRawLogsS3({
-      requestId: heliconeHeaders.requestId,
-      organizationId: authParams.organizationId,
-      requestBody: requestBodyString,
-      responseBody: responseBodyString,
-    });
-
     const startTime = asyncLog.timing
       ? getTime(asyncLog.timing.startTime)
       : new Date();
@@ -183,6 +180,22 @@ export class CustomTraceManager {
       },
     };
 
-    await this.sendLogToKafka(kafkaMessage);
+    // LOG_SINK: Helicone's S3 upload plus queue message, Experiential's log
+    // ingest, or both (lib/experiential/experientialLogs.ts routeAsyncLog).
+    await routeAsyncLog(
+      logSinkMode(),
+      kafkaMessage,
+      authParams.organizationId,
+      { request: requestBodyString, response: responseBodyString },
+      async () => {
+        await this.storeRawLogsS3({
+          requestId: heliconeHeaders.requestId,
+          organizationId: authParams.organizationId,
+          requestBody: requestBodyString,
+          responseBody: responseBodyString,
+        });
+        await this.sendLogToKafka(kafkaMessage);
+      }
+    );
   }
 }

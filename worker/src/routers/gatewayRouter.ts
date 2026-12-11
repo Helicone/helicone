@@ -9,7 +9,12 @@ import {
 } from "@helicone-package/cost/providers/mappings";
 import { BaseRouter } from "./routerFactory";
 import { EscrowInfo } from "../lib/ai-gateway/types";
+import { runFallbacks } from "./fallbackAttempts";
 import { vaultKeyOverrideRejection } from "../lib/security/credentialPin";
+import {
+  LocalTargetEnv,
+  localProviderTargetAllowed,
+} from "../lib/security/localProviderTargets";
 
 function validateURL(url: string) {
   try {
@@ -23,7 +28,8 @@ function validateURL(url: string) {
 async function getProvider(
   targetBaseUrl: string | null,
   setBaseURLOverride: (url: string) => void,
-  headers: Headers
+  headers: Headers,
+  env?: LocalTargetEnv
 ): Promise<
   Result<
     {
@@ -57,7 +63,10 @@ async function getProvider(
   // The target must be an approved provider origin. This is an authorization
   // check, not a rate limit: the outbound request may carry a decrypted
   // provider key, so it must never be sent to a caller-chosen host.
-  if (!isApprovedApiBase(targetBaseUrlHost)) {
+  if (
+    !isApprovedApiBase(targetBaseUrlHost) &&
+    !localProviderTargetAllowed(env, targetBaseUrlHost)
+  ) {
     return err(
       new Response(
         `Target base url "${targetBaseUrlHost}" is not an approved provider domain. To request a new provider, contact engineering@helicone.ai`,
@@ -132,7 +141,8 @@ export const gatewayForwarder = async (
   const { data: provderResults, error } = await getProvider(
     targetProps.targetBaseUrl,
     targetProps.setBaseURLOverride,
-    requestWrapper.headers
+    requestWrapper.headers,
+    env
   );
 
   if (error) {
@@ -156,39 +166,7 @@ const fallBack = async (
   if (!fallbacks) {
     throw new Error("No fallbacks");
   }
-  for (const [i, fallback] of enumerate(fallbacks)) {
-    const {
-      "target-url": targetBaseUrl,
-      headers,
-      onCodes,
-      bodyKeyOverride,
-    } = fallback;
-    const remappedHeaders = new Headers();
-    for (const [key, value] of Object.entries(headers)) {
-      remappedHeaders.set(key, value);
-    }
-    requestWrapper.remapHeaders(remappedHeaders);
-    if (bodyKeyOverride) {
-      requestWrapper.setBodyKeyOverride(bodyKeyOverride);
-    }
-
-    const response = await forwarder(targetBaseUrl);
-    if (
-      onCodes.find((code) => {
-        if (typeof code === "number") {
-          return code === response.status;
-        } else {
-          return response.status >= code.from && response.status <= code.to;
-        }
-      }) &&
-      i !== fallbacks.length - 1
-    ) {
-      console.log(targetBaseUrl, "failed, trying next fallback");
-    } else {
-      response.headers.set("helicone-fallback-index", i.toString());
-      return response;
-    }
-  }
+  return await runFallbacks(requestWrapper, forwarder, fallbacks);
 };
 
 export const getGatewayAPIRouter = (router: BaseRouter) => {

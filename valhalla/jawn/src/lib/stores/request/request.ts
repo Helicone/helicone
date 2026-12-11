@@ -18,6 +18,7 @@ import {
 import { COST_PRECISION_MULTIPLIER } from "@helicone-package/cost/costCalc";
 import { SortDirection } from "../../shared/sorts/requests/sorts";
 import { safeJsonParse } from "../../../utils/helpers";
+import { isExperientialClickhouse } from "../../db/experientialClickhouse";
 
 export interface HeliconeRequestAsset {
   assetUrl: string;
@@ -169,19 +170,7 @@ export async function getRequestsClickhouseNoSort(
   });
 
   const sortSQL = createdAtSort === "asc" ? "ASC" : "DESC";
-  const query = `
-    WITH top_requests AS (
-      SELECT
-          request_id,
-          request_created_at
-      FROM request_response_rmt
-      WHERE (${builtFilter.filter})
-        AND request_created_at <= now() + INTERVAL 5 MINUTE
-      ORDER BY request_created_at ${sortSQL}
-      LIMIT ${limit}
-      OFFSET ${offset}
-    )
-    SELECT response_id,
+  const columns = `response_id,
       if(notEmpty(response_body), response_body, '{"helicone_message": "fetching body from signed_url... contact engineering@helicone.ai for more information"}') as response_body,
       response_created_at,
       toInt32(status) AS response_status,
@@ -213,7 +202,30 @@ export async function getRequestsClickhouseNoSort(
       prompt_id,
       prompt_version,
       updated_at,
-      storage_location
+      storage_location`;
+  const requests = isExperientialClickhouse()
+    ? await getRequestsByTopIdsExperiential(
+        orgId,
+        builtFilter,
+        columns,
+        sortSQL,
+        limit,
+        offset
+      )
+    : await dbQueryClickhouse<HeliconeRequest>(
+        `
+    WITH top_requests AS (
+      SELECT
+          request_id,
+          request_created_at
+      FROM request_response_rmt
+      WHERE (${builtFilter.filter})
+        AND request_created_at <= now() + INTERVAL 5 MINUTE
+      ORDER BY request_created_at ${sortSQL}
+      LIMIT ${limit}
+      OFFSET ${offset}
+    )
+    SELECT ${columns}
     FROM request_response_rmt
     WHERE (
       organization_id = {val_0 : String} AND
@@ -222,11 +234,9 @@ export async function getRequestsClickhouseNoSort(
       AND request_id IN (SELECT request_id FROM top_requests)
     )
     ORDER BY organization_id ${sortSQL}, toStartOfHour(request_created_at) ${sortSQL}, request_created_at ${sortSQL}
-  `;
-  const requests = await dbQueryClickhouse<HeliconeRequest>(
-    query,
-    builtFilter.argsAcc
-  );
+  `,
+        builtFilter.argsAcc
+      );
 
   const s3Client = new S3Client(
     process.env.S3_ACCESS_KEY || undefined,
@@ -239,6 +249,74 @@ export async function getRequestsClickhouseNoSort(
   const mappedRequests = await mapLLMCalls(requests.data, s3Client, orgId);
 
   return mappedRequests;
+}
+
+/**
+ * The same rows as Helicone's top_requests query, in two plain queries.
+ *
+ * Helicone's query names its top_requests CTE three times (the id set and the
+ * two time bounds), and ClickHouse expands a CTE at every reference. On
+ * Experiential's compatibility layer each expansion is the whole view stack, so
+ * one page cost about 150 sub-plans and ~250 ms of plan optimization on 26.6.
+ * Here the top rows are selected once; the second query reads exactly what
+ * Helicone's outer query reads: every row (sibling AI Gateway attempts
+ * included) of the organization with one of those ids, inside the selected
+ * rows' time span widened by 5 minutes, in the same order.
+ */
+async function getRequestsByTopIdsExperiential(
+  orgId: string,
+  builtFilter: { filter: string; argsAcc: any[] },
+  columns: string,
+  sortSQL: "ASC" | "DESC",
+  limit: number,
+  offset: number
+): Promise<Result<HeliconeRequest[], string>> {
+  const top = await dbQueryClickhouse<{
+    request_id: string;
+    created_ms: string | number;
+  }>(
+    `
+    SELECT request_id, toUnixTimestamp64Milli(request_created_at) AS created_ms
+    FROM request_response_rmt
+    WHERE (${builtFilter.filter})
+      AND request_created_at <= now() + INTERVAL 5 MINUTE
+    ORDER BY request_created_at ${sortSQL}
+    LIMIT ${limit}
+    OFFSET ${offset}
+  `,
+    builtFilter.argsAcc
+  );
+  if (top.error !== null) {
+    return err(top.error);
+  }
+  if (top.data.length === 0) {
+    // Helicone's bounds are min/max over no rows (NULL): it returns nothing.
+    return ok([]);
+  }
+  const created = top.data.map((row) => Number(row.created_ms));
+  const ids = Array.from(new Set(top.data.map((row) => row.request_id)));
+  // val_0 org, val_1/val_2 the bounds (epoch ms), val_3.. the ids.
+  const args: (string | number)[] = [
+    orgId,
+    Math.min(...created),
+    Math.max(...created),
+    ...ids,
+  ];
+  const idParams = ids.map((_, index) => `{val_${index + 3} : UUID}`).join(", ");
+  return dbQueryClickhouse<HeliconeRequest>(
+    `
+    SELECT ${columns}
+    FROM request_response_rmt
+    WHERE (
+      organization_id = {val_0 : String} AND
+      request_created_at >= fromUnixTimestamp64Milli({val_1 : Int64}) - interval '5 minute'
+      AND request_created_at <= fromUnixTimestamp64Milli({val_2 : Int64}) + interval '5 minute'
+      AND request_id IN (${idParams})
+    )
+    ORDER BY organization_id ${sortSQL}, toStartOfHour(request_created_at) ${sortSQL}, request_created_at ${sortSQL}
+  `,
+    args
+  );
 }
 
 export async function getRequestsClickhouse(
@@ -333,8 +411,14 @@ async function mapLLMCalls(
 ): Promise<Result<HeliconeRequest[], string>> {
   const promises =
     heliconeRequests?.map(async (heliconeRequest) => {
-      // Check storage location - if clickhouse, only parse JSON
-      if (heliconeRequest.storage_location === "clickhouse") {
+      // Check storage location - if clickhouse, only parse JSON. On
+      // Experiential's ClickHouse the column shows Helicone's own value, but no
+      // body is ever inline there (the body columns are ''): the body comes
+      // from Experiential's body store like any other.
+      if (
+        heliconeRequest.storage_location === "clickhouse" &&
+        !isExperientialClickhouse()
+      ) {
         // Parse JSON strings if they are strings
         if (typeof heliconeRequest.response_body === "string") {
           const parsed = safeJsonParse(heliconeRequest.response_body);

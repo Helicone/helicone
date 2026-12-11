@@ -17,19 +17,7 @@ import {
   IBodyProcessor,
   ParseOutput,
 } from "../shared/bodyProcessors/IBodyProcessor";
-import { AnthropicBodyProcessor } from "../shared/bodyProcessors/anthropicBodyProcessor";
-import { AnthropicStreamBodyProcessor } from "../shared/bodyProcessors/anthropicStreamBodyProcessor";
-import { BedrockStreamProcessor } from "../shared/bodyProcessors/bedrockStreamProcessor";
-import { GenericBodyProcessor } from "../shared/bodyProcessors/genericBodyProcessor";
-import { GoogleBodyProcessor } from "../shared/bodyProcessors/googleBodyProcessor";
-import { GoogleStreamBodyProcessor } from "../shared/bodyProcessors/googleStreamBodyProcessor";
-import { GroqStreamProcessor } from "../shared/bodyProcessors/groqStreamProcessor";
-import { LlamaBodyProcessor } from "../shared/bodyProcessors/llamaBodyProcessor";
-import { LlamaStreamBodyProcessor } from "../shared/bodyProcessors/llamaStreamBodyProcessor";
-import { OpenAIStreamProcessor } from "../shared/bodyProcessors/openAIStreamProcessor";
-import { TogetherAIStreamProcessor } from "../shared/bodyProcessors/togetherAIStreamProcessor";
-import { VercelBodyProcessor } from "../shared/bodyProcessors/vercelBodyProcessor";
-import { VercelStreamProcessor } from "../shared/bodyProcessors/vercelStreamProcessor";
+import { selectBodyProcessor } from "../shared/bodyProcessors/processLogBodies";
 import { AbstractLogHandler } from "./AbstractLogHandler";
 import { HandlerContext } from "./HandlerContext";
 
@@ -427,60 +415,7 @@ export class ResponseBodyHandler extends AbstractLogHandler {
     isAIGateway: boolean,
     model?: string
   ): IBodyProcessor {
-    if (!isStream) {
-      if (isAIGateway) {
-        return new GenericBodyProcessor();
-      }
-      if (provider === "ANTHROPIC" && responseBody) {
-        return new AnthropicBodyProcessor();
-      }
-      if (provider === "LLAMA") {
-        return new LlamaBodyProcessor();
-      }
-      if (provider === "GOOGLE") {
-        return new GoogleBodyProcessor();
-      }
-      if (provider === "VERCEL") {
-        // Check if it's actually a stream by content
-        if (
-          typeof responseBody === "string" &&
-          responseBody.includes("data: {") &&
-          responseBody.includes('"type":')
-        ) {
-          return new VercelStreamProcessor();
-        }
-        return new VercelBodyProcessor();
-      }
-    }
-
-    if (isStream) {
-      if (isAIGateway) {
-        return new OpenAIStreamProcessor();
-      }
-      if (provider === "ANTHROPIC" || model?.includes("claude")) {
-        return new AnthropicStreamBodyProcessor();
-      }
-      if (provider === "LLAMA") {
-        return new LlamaStreamBodyProcessor();
-      }
-      if (provider === "GOOGLE") {
-        return new GoogleStreamBodyProcessor();
-      }
-      if (provider === "TOGETHER") {
-        return new TogetherAIStreamProcessor();
-      }
-      if (provider === "GROQ") {
-        return new GroqStreamProcessor();
-      }
-      if (provider === "VERCEL") {
-        return new VercelStreamProcessor();
-      }
-      if (provider === "AWS" || provider === "BEDROCK") {
-        return new BedrockStreamProcessor();
-      }
-      return new OpenAIStreamProcessor();
-    }
-
-    return new GenericBodyProcessor();
+    // One choice for jawn and the worker (processLogBodies.ts).
+    return selectBodyProcessor(isStream, provider, responseBody, isAIGateway, model);
   }
 }

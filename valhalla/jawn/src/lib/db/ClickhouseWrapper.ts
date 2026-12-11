@@ -8,6 +8,33 @@ import { validateRowsWithSchema } from "./validation";
 import { Result } from "../../packages/common/result";
 import { TestClickhouseClientWrapper } from "./test/TestClickhouseWrapper";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
+import {
+  clickhouseBackend,
+  clickhouseOrgHeaders,
+  clickhouseOrgSettings,
+  ClickhouseBackend,
+  compatDatabase,
+  RequestAnnotation,
+} from "./experientialClickhouse";
+
+// On Experiential's ClickHouse (CLICKHOUSE_BACKEND=experiential) these tables
+// are written by Experiential's own pipeline or not kept at all, so jawn's REST
+// API never writes them there: the request store and its side tables come from
+// Experiential's ingest, and the legacy property tables have no reader.
+const EXPERIENTIAL_SKIPPED_INSERTS = new Set<string>([
+  "property_with_response_v1",
+  "properties_v3",
+  "jawn_http_logs",
+]);
+const EXPERIENTIAL_REFUSED_INSERTS = new Set<string>([
+  "request_response_rmt",
+  "cache_metrics",
+  "rate_limit_log_v2",
+]);
+// A hide or restore is one event row there; hidden_property_keys reads the newest.
+const EXPERIENTIAL_RENAMED_INSERTS: Record<string, string> = {
+  hidden_property_keys: "hidden_property_key_events",
+};
 
 interface ClickhouseEnv {
   CLICKHOUSE_HOST: string;
@@ -20,8 +47,13 @@ interface ClickhouseEnv {
 export class ClickhouseClientWrapper {
   private clickHouseClient: ClickHouseClient;
   private clickHouseHqlClient: ClickHouseClient;
+  private backend: ClickhouseBackend;
 
-  constructor(env: ClickhouseEnv) {
+  constructor(env: ClickhouseEnv, backend: ClickhouseBackend = clickhouseBackend()) {
+    this.backend = backend;
+    // Experiential: the compatibility database holds every object jawn names.
+    const database =
+      backend === "experiential" ? { database: compatDatabase() } : {};
     // Ensure the host contains the full URL with protocol
     // Default to https in production, http in development
     const defaultProtocol =
@@ -34,39 +66,100 @@ export class ClickhouseClientWrapper {
       host: clickhouseHost,
       username: env.CLICKHOUSE_USER,
       password: env.CLICKHOUSE_PASSWORD,
+      ...database,
     });
 
     this.clickHouseHqlClient = createClient({
       host: clickhouseHost,
       username: env.CLICKHOUSE_HQL_USER,
       password: env.CLICKHOUSE_HQL_PASSWORD,
+      ...database,
     });
+  }
+
+  /**
+   * Properties and scores added to a request after the fact, on Experiential's
+   * ClickHouse: one row per change into request_annotations, the newest of
+   * which request_response_rmt shows. Bound to the scope's organization by the
+   * table's constraint.
+   */
+  async insertRequestAnnotations(
+    rows: RequestAnnotation[]
+  ): Promise<Result<string, string>> {
+    if (this.backend !== "experiential") {
+      return { data: null, error: "Request annotations need CLICKHOUSE_BACKEND=experiential" };
+    }
+    try {
+      const settings = clickhouseOrgSettings();
+      const organization_id = settings.SQL_helicone_organization_id;
+      const queryResult = await this.clickHouseClient.insert({
+        table: "request_annotations",
+        values: rows.map((row) => ({ ...row, organization_id })),
+        format: "JSONEachRow",
+        http_headers: clickhouseOrgHeaders(organization_id),
+        // Synchronous: the table's constraint checks the organization header
+        // (Experiential ClickHouse 0106), and an async insert's flush has none.
+        clickhouse_settings: {
+          async_insert: 0,
+          wait_end_of_query: 1,
+          ...settings,
+        } as ClickHouseSettings,
+      });
+      return { data: queryResult.query_id, error: null };
+    } catch (err) {
+      console.error("insertRequestAnnotations error", err);
+      return { data: null, error: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   async dbInsertClickhouse<T extends keyof ClickhouseDB["Tables"]>(
     table: T,
     values: ClickhouseDB["Tables"][T][]
   ): Promise<Result<string, string>> {
+    let target: string = table;
+    let scope: Record<string, string> = {};
+    let headers: Record<string, string> | undefined;
+    if (this.backend === "experiential") {
+      if (EXPERIENTIAL_SKIPPED_INSERTS.has(table)) {
+        return { data: "skipped", error: null };
+      }
+      if (EXPERIENTIAL_REFUSED_INSERTS.has(table)) {
+        return {
+          data: null,
+          error: `${table} is written by Experiential's ingest, not by jawn`,
+        };
+      }
+      target = EXPERIENTIAL_RENAMED_INSERTS[table] ?? table;
+    }
     try {
+      if (this.backend === "experiential") {
+        scope = clickhouseOrgSettings();
+        headers = clickhouseOrgHeaders();
+      }
       const queryResult = await this.clickHouseClient.insert({
-        table: table,
+        table: target,
         values: values,
         format: "JSONEachRow",
+        http_headers: headers,
         // Recommended for cluster usage to avoid situations
         // where a query processing error occurred after the response code
         // and HTTP headers were sent to the client.
         // See https://clickhouse.com/docs/en/interfaces/http/#response-buffering
+        // On Experiential's ClickHouse the three tables jawn writes check the
+        // organization header (0097), which an async insert's flush does not
+        // carry: those writes are synchronous (they are few and small).
         clickhouse_settings: {
-          async_insert: 1,
+          async_insert: this.backend === "experiential" ? 0 : 1,
           wait_end_of_query: 1,
-        },
+          ...scope,
+        } as ClickHouseSettings,
       });
       return { data: queryResult.query_id, error: null };
     } catch (err) {
       console.error("dbInsertClickhouseError", err);
       return {
         data: null,
-        error: JSON.stringify(err),
+        error: err instanceof Error ? err.message : JSON.stringify(err),
       };
     }
   }
@@ -83,16 +176,25 @@ export class ClickhouseClientWrapper {
         query,
         query_params,
         format: "JSONEachRow",
+        // Experiential's row policies also read the organization from this
+        // header, which no query text can change.
+        http_headers:
+          this.backend === "experiential" ? clickhouseOrgHeaders() : undefined,
         // Recommended for cluster usage to avoid situations
         // where a query processing error occurred after the response code
         // and HTTP headers were sent to the client.
         // See https://clickhouse.com/docs/en/interfaces/http/#response-buffering
-        clickhouse_settings: {
-          wait_end_of_query: 1,
-          // Safety limits to prevent runaway queries on large organizations
-          max_execution_time: 60, // 60 second timeout (generous for complex queries)
-          max_memory_usage: "10000000000", // 10GB memory limit
-        },
+        clickhouse_settings:
+          this.backend === "experiential"
+            ? // The login's profile caps time and memory there (4 GiB, 60 s);
+              // the query names only its organization.
+              ({ wait_end_of_query: 1, ...clickhouseOrgSettings() } as ClickHouseSettings)
+            : {
+                wait_end_of_query: 1,
+                // Safety limits to prevent runaway queries on large organizations
+                max_execution_time: 60, // 60 second timeout (generous for complex queries)
+                max_memory_usage: "10000000000", // 10GB memory limit
+              },
       });
       const raw = (await queryResult.json()) as unknown;
       const validated = validateRowsWithSchema<T>(raw, schema);
@@ -110,6 +212,24 @@ export class ClickhouseClientWrapper {
         error: errorMessage,
       };
     }
+  }
+
+  /**
+   * A query over every organization's rows (the public provider-status and
+   * model-comparison pages). With CLICKHOUSE_BACKEND=experiential no query
+   * reads across organizations, so it answers as Helicone does when the query
+   * finds nothing: no rows (the callers then return Helicone's own empty
+   * metrics or its "No data found" error, never an internal message).
+   */
+  async dbQueryAcrossOrganizations<T>(
+    query: string,
+    parameters: (number | string | boolean | Date)[],
+    schema?: ZodType<T>
+  ): Promise<Result<T[], string>> {
+    if (this.backend === "experiential") {
+      return { data: [], error: null };
+    }
+    return this.dbQuery<T>(query, parameters, schema);
   }
 
   async hqlQueryWithContext<T>({
@@ -157,16 +277,33 @@ export class ClickhouseClientWrapper {
         query,
         query_params,
         format: "JSONEachRow",
-        clickhouse_settings: {
-          wait_end_of_query: 1,
-          max_execution_time: 30,
-          max_memory_usage: "4000000000",
-          max_rows_to_read: Number(1_000_000_000).toString(), // 1 billion
-          max_result_rows: "10000",
-          SQL_helicone_organization_id: organizationId,
-          readonly: "1",
-          allow_ddl: 0,
-        } as ClickHouseSettings,
+        // The organization again, where the query text cannot reach: the HQL
+        // row policies require this header to name the same organization as
+        // the setting, so a SETTINGS clause naming another one reads nothing.
+        http_headers:
+          this.backend === "experiential"
+            ? clickhouseOrgHeaders(organizationId)
+            : undefined,
+        clickhouse_settings: (this.backend === "experiential"
+          ? {
+              // The HQL login's profile pins readonly = 1 (no setting may change
+              // but the organization, no writes, no DDL) and the caps (30 s,
+              // 2 GiB, 10,000 result rows); readonly is sent too, as Helicone's
+              // own backend does.
+              wait_end_of_query: 1,
+              readonly: "1",
+              ...clickhouseOrgSettings(organizationId),
+            }
+          : {
+              wait_end_of_query: 1,
+              max_execution_time: 30,
+              max_memory_usage: "4000000000",
+              max_rows_to_read: Number(1_000_000_000).toString(), // 1 billion
+              max_result_rows: "10000",
+              SQL_helicone_organization_id: organizationId,
+              readonly: "1",
+              allow_ddl: 0,
+            }) as ClickHouseSettings,
       });
       const raw = (await queryResult.json()) as unknown;
       const validated = validateRowsWithSchema<T>(raw, schema);

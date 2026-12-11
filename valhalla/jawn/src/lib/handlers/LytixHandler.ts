@@ -2,7 +2,12 @@ import * as Sentry from "@sentry/node";
 import { PromiseGenericResult, err, ok } from "../../packages/common/result";
 import { AbstractLogHandler } from "./AbstractLogHandler";
 import { HandlerContext } from "./HandlerContext";
-import { validateExternalUrl } from "../../utils/ssrfGuard";
+import { HOST_UNRESOLVED, validateExternalUrl } from "../../utils/ssrfGuard";
+import {
+  DeliveryOutcome,
+  destinationHost,
+  SideEffectReport,
+} from "../experiential/sideEffects";
 
 interface LytixModelIO {
   lytixHost?: string;
@@ -20,8 +25,14 @@ interface LytixModelIO {
 
 export class LytixHandler extends AbstractLogHandler {
   private lytixModelIO: LytixModelIO[] = [];
-  constructor() {
+  // Experiential's consumer (lib/experiential/sideEffects.ts): every event is
+  // tried and reported; Helicone's own consumer stops at the first failure.
+  private readonly reportOutcomes: boolean;
+  /** One per event when reportOutcomes is on. */
+  public readonly reports: SideEffectReport[] = [];
+  constructor(options: { reportOutcomes?: boolean } = {}) {
     super();
+    this.reportOutcomes = options.reportOutcomes === true;
   }
 
   public async handle(context: HandlerContext): PromiseGenericResult<string> {
@@ -56,16 +67,32 @@ export class LytixHandler extends AbstractLogHandler {
 
   public async handleResults(): PromiseGenericResult<string> {
     for (const lytixModelIO of this.lytixModelIO) {
+      // send lytix logs to lytix
+      const lytixHost = lytixModelIO.lytixHost ?? "https://api.lytix.co";
+      const report = (outcome: DeliveryOutcome) => {
+        if (this.reportOutcomes) {
+          this.reports.push({
+            effect: "lytix",
+            requestId: lytixModelIO.logId,
+            destination: destinationHost(lytixHost),
+            outcome,
+          });
+        }
+      };
       try {
-        // send lytix logs to lytix
-        const lytixHost = lytixModelIO.lytixHost ?? "https://api.lytix.co";
         // The host is customer-supplied: refuse internal addresses and do not
         // follow redirects.
         const allowed = await validateExternalUrl(lytixHost);
         if (allowed.error !== null) {
+          // A name that did not resolve is no verdict on the host: retried.
+          report(
+            allowed.error === HOST_UNRESOLVED
+              ? { status: "retry", detail: allowed.error }
+              : { status: "skipped", detail: allowed.error }
+          );
           continue;
         }
-        await fetch(`${lytixHost}/v1/metrics/modelIO`, {
+        const response = await fetch(`${lytixHost}/v1/metrics/modelIO`, {
           method: "POST",
           redirect: "error",
           headers: {
@@ -83,8 +110,21 @@ export class LytixHandler extends AbstractLogHandler {
             logId: lytixModelIO.logId,
           }),
         });
+        report(
+          response.ok
+            ? { status: "delivered" }
+            : { status: "answered", detail: `Lytix answered ${response.status}` }
+        );
       } catch (error: any) {
         Sentry.captureException(error);
+        if (this.reportOutcomes) {
+          // No answer from Lytix (network, TLS, a refused redirect): retried.
+          report({
+            status: "retry",
+            detail: error instanceof Error ? error.message : String(error),
+          });
+          continue;
+        }
         return err("Failed to handle lytix logs");
       }
     }

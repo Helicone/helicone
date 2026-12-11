@@ -150,9 +150,16 @@ const resolutionCache = new Map<
 >();
 const RESOLUTION_CACHE_TTL_MS = 60 * 1000;
 
+/** The error when the host did not resolve (transient: never cached, retryable). */
+export const HOST_UNRESOLVED = "Host could not be resolved";
+
 /**
  * Full check: syntax plus DNS resolution. Every resolved address must be
  * public. Callers must also disable redirects on the actual request.
+ *
+ * A failed resolution answers HOST_UNRESOLVED and is not cached: it says
+ * nothing about the host, and caching it refused every request to that host
+ * for a minute after one DNS hiccup (a cold pod's first lookups, 2026-12).
  */
 export async function validateExternalUrl(
   rawUrl: string,
@@ -173,15 +180,16 @@ export async function validateExternalUrl(
     return cached.allowed ? ok(url) : err("Host is not allowed");
   }
 
-  let allowed = false;
+  let addresses: Array<{ address: string; family: number }>;
   try {
-    const addresses = await resolver(hostname);
-    allowed =
-      addresses.length > 0 &&
-      addresses.every((a) => !isBlockedIpAddress(a.address));
+    addresses = await resolver(hostname);
   } catch {
-    allowed = false;
+    return err(HOST_UNRESOLVED);
   }
+  if (addresses.length === 0) {
+    return err(HOST_UNRESOLVED);
+  }
+  const allowed = addresses.every((a) => !isBlockedIpAddress(a.address));
   if (resolver === defaultResolver) {
     resolutionCache.set(hostname, {
       allowed,

@@ -119,23 +119,23 @@ export class ModelComparisonManager {
       costResult,
       geoTtftResult,
     ] = await Promise.all([
-      clickhouseDb.dbQuery<ModelMetricsQueryResult>(
+      clickhouseDb.dbQueryAcrossOrganizations<ModelMetricsQueryResult>(
         this.getModelMetricsQuery(modelPlaceholders, providerPlaceholder),
         queryParams
       ),
-      clickhouseDb.dbQuery<GeographicLatencyQueryResult>(
+      clickhouseDb.dbQueryAcrossOrganizations<GeographicLatencyQueryResult>(
         this.getGeographicLatencyQuery(modelPlaceholders, providerPlaceholder),
         queryParams
       ),
-      clickhouseDb.dbQuery<TimeSeriesQueryResult>(
+      clickhouseDb.dbQueryAcrossOrganizations<TimeSeriesQueryResult>(
         this.getTimeSeriesQuery(modelPlaceholders, providerPlaceholder),
         queryParams
       ),
-      clickhouseDb.dbQuery<CostQueryResult>(
+      clickhouseDb.dbQueryAcrossOrganizations<CostQueryResult>(
         this.getCostQuery(modelPlaceholders, providerPlaceholder),
         queryParams
       ),
-      clickhouseDb.dbQuery<GeographicTtftQueryResult>(
+      clickhouseDb.dbQueryAcrossOrganizations<GeographicTtftQueryResult>(
         this.getGeographicTtftQuery(modelPlaceholders, providerPlaceholder),
         queryParams
       ),

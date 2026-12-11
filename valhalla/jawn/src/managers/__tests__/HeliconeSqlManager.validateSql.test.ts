@@ -115,6 +115,62 @@ describe("HQL validateSql - cross-tenant bypass regressions", () => {
   });
 });
 
+describe("HQL validateSql - the independent review's bypasses (verify-2)", () => {
+  test("rejects a comma join to any second source", () => {
+    for (const second of [
+      "system.tables",
+      "system.columns",
+      "explabs.requests",
+      "request_rows",
+      "helicone_org_ids",
+      "request_response_rmt",
+    ]) {
+      expectRejected(`SELECT count() FROM request_response_rmt AS a, ${second}`);
+      expectRejected(`SELECT count() FROM request_response_rmt a , ${second} b`);
+      expectRejected(`SELECT count() FROM (SELECT 1 FROM request_response_rmt) AS a, ${second}`);
+    }
+    expectRejected(
+      "SELECT count() FROM request_response_rmt FINAL, request_rows",
+      "comma joins"
+    );
+  });
+
+  test("rejects the mergeTreeAnalyzeIndexes oracle in every spelling the review ran", () => {
+    expectRejected(
+      "SELECT sum(arraySum(arrayMap(x -> x.2 - x.1, i.ranges))) FROM (SELECT 1 FROM request_response_rmt LIMIT 1) AS a, mergeTreeAnalyzeIndexes('explabs','requests', org_id = toUUID('56b9b241-6bda-4c7b-bc1d-ebfd2dee27f9')) AS i"
+    );
+    expectRejected(
+      "SELECT * FROM request_response_rmt AS a JOIN mergeTreeAnalyzeIndexes('explabs', 'requests', 1) AS i ON 1"
+    );
+    for (const fn of [
+      "mergeTreeAnalyzeIndexesUUID",
+      "mergeTreeTextIndex",
+      "primes",
+      "format",
+      "filesystem",
+      "prometheusQuery",
+      "timeSeriesSamples",
+      "paimonS3",
+    ]) {
+      expectRejected(`SELECT 1 WHERE 1 IN (SELECT 1 FROM ${fn}('x'))`);
+    }
+  });
+
+  test("rejects IN with a table instead of a list or subquery", () => {
+    expectRejected("SELECT count() FROM request_response_rmt WHERE 0 IN system.one");
+    expectRejected("SELECT count() FROM request_response_rmt WHERE request_id IN requests", "in requests");
+    expectRejected("SELECT count() FROM request_response_rmt WHERE request_id NOT IN request_rows");
+    expectRejected("SELECT count() FROM request_response_rmt WHERE request_id GLOBAL IN helicone_org_ids");
+  });
+
+  test("rejects a database named anywhere, not only after FROM", () => {
+    expectRejected("SELECT (SELECT count() FROM system.tables) FROM request_response_rmt");
+    expectRejected("SELECT system . one.dummy FROM request_response_rmt");
+    expectRejected("SELECT explabs.requests.lane FROM request_response_rmt");
+    expectRejected("SELECT 1 FROM request_response_rmt WHERE helicone_compat.x = 1");
+  });
+});
+
 describe("HQL validateSql - legitimate queries still pass", () => {
   test("accepts plain analytics queries", () => {
     expectAccepted("SELECT model, count() AS c FROM request_response_rmt GROUP BY model ORDER BY c DESC LIMIT 100");
@@ -146,6 +202,20 @@ describe("HQL validateSql - legitimate queries still pass", () => {
     );
   });
 
+  test("accepts IN lists, tuples and subqueries, and FROM after a scalar subquery", () => {
+    expectAccepted("SELECT count() FROM request_response_rmt WHERE status IN (200, 201)");
+    expectAccepted("SELECT count() FROM request_response_rmt WHERE status IN tuple(200, 201)");
+    expectAccepted(
+      "SELECT count() FROM request_response_rmt WHERE user_id IN (SELECT user_id FROM request_response_rmt WHERE status = 500)"
+    );
+    expectAccepted(
+      "SELECT model, (SELECT count() FROM request_response_rmt) AS total, count() FROM request_response_rmt GROUP BY model"
+    );
+    expectAccepted(
+      "SELECT a.model FROM request_response_rmt AS a INNER JOIN request_response_rmt AS b ON a.request_id = b.request_id WHERE a.status = 200"
+    );
+  });
+
   test("accepts SQL-standard FROM inside scalar functions", () => {
     expectAccepted("SELECT substring(model FROM 1 FOR 3) FROM request_response_rmt");
   });
@@ -164,6 +234,31 @@ describe("HQL validateSql - legitimate queries still pass", () => {
     for (const sql of examples) {
       expectAccepted(sql);
     }
+  });
+});
+
+describe("HQL validateSql - server introspection (verify-2b N6, verify-2 #13)", () => {
+  test.each([
+    "SELECT getSetting('SQL_explabs_source') FROM request_response_rmt LIMIT 1",
+    "SELECT getSetting(concat('SQL_helicone_', 'organization_id')) FROM request_response_rmt LIMIT 1",
+    "SELECT hostName(), serverUUID() FROM request_response_rmt LIMIT 1",
+    "SELECT HOSTNAME() FROM request_response_rmt LIMIT 1",
+    "SELECT getServerSetting('max_connections') FROM request_response_rmt LIMIT 1",
+    "SELECT filesystemAvailable() FROM request_response_rmt LIMIT 1",
+    "SELECT hasColumnInTable('explabs', 'helicone_stripe_meter_sent', 'org_id') FROM request_response_rmt LIMIT 1",
+    "SELECT count() FROM request_response_rmt WHERE hasColumnInTable ('system', 'users', 'name')",
+    "SELECT currentUser(), currentDatabase() FROM request_response_rmt LIMIT 1",
+    "SELECT dictGetString('d', 'a', toUInt64(1)) FROM request_response_rmt LIMIT 1",
+    "SELECT joinGet('explabs.j', 'v', 1) FROM request_response_rmt LIMIT 1",
+    "SELECT getClientHTTPHeader('X-Helicone-Organization-Id') FROM request_response_rmt LIMIT 1",
+  ])("rejects %s", (sql) => {
+    expectRejected(sql, "is not allowed");
+  });
+
+  test("accepts columns and aliases that only share a name", () => {
+    expectAccepted(
+      "SELECT user_id, count() AS database_count, 'hostName()' AS label FROM request_response_rmt GROUP BY user_id LIMIT 5"
+    );
   });
 });
 

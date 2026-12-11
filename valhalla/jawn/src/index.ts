@@ -25,6 +25,15 @@ import * as publicSwaggerDoc from "./tsoa-build/public/swagger.json";
 import { initLogs } from "./utils/injectLogs";
 import { initSentry } from "./utils/injectSentry";
 import { startConsumers, startSQSConsumers } from "./workers/consumerInterface";
+import { isExperientialClickhouse } from "./lib/db/experientialClickhouse";
+import {
+  experientialLogsEnabled,
+  startExperientialOutboxDrain,
+} from "./lib/experiential/experientialLogs";
+import {
+  experientialConsumerQueueUrl,
+  startExperientialConsumer,
+} from "./lib/experiential/experientialConsumer";
 import { IS_ON_PREM } from "./constants/IS_ON_PREM";
 import { toExpressRequest } from "./utils/expressHelpers";
 import { webSocketControlPlaneServer } from "./controlPlane/controlPlane";
@@ -120,6 +129,16 @@ app.use(bodyParser.raw({ verify: rawBodySaver, type: "*/*", limit: "10mb" }));
 
 const SQS_ENABLED = SecretManager.getSecret("SQS_ENABLED") === "true";
 
+// On Experiential's ClickHouse (lib/db/experientialClickhouse.ts) jawn is the
+// REST API only: Experiential's ingest writes every request, so a log
+// consumer here would have nothing it may write. Refuse to boot rather than
+// start consumers that fail on every message.
+if (SQS_ENABLED && isExperientialClickhouse()) {
+  throw new Error(
+    "SQS_ENABLED=true cannot run with CLICKHOUSE_BACKEND=experiential: logging is Experiential's ingest"
+  );
+}
+
 if (SQS_ENABLED) {
   console.log("Starting SQS consumers");
   startConsumers({
@@ -145,6 +164,25 @@ app.get("/healthcheck", (req, res) => {
   res.json({
     status: "healthy :)",
   });
+});
+
+// Readiness, apart from liveness (/healthcheck): a stopping replica answers 503
+// here while it still serves, so a load balancer or Kubernetes takes it out of
+// rotation before it stops accepting connections (JAWN_SHUTDOWN_DRAIN_SECONDS).
+let draining = false;
+app.get("/readyz", (req, res) => {
+  if (draining) {
+    res.status(503).json({ status: "draining" });
+    return;
+  }
+  res.json({ status: "ready" });
+});
+// While draining, every answer asks its client to reconnect (to a ready replica).
+app.use((req, res, next) => {
+  if (draining) {
+    res.setHeader("Connection", "close");
+  }
+  next();
 });
 
 initSentry(app);
@@ -255,6 +293,23 @@ const port = parseInt(process.env.PORT ?? "8585");
 const server = app.listen(port, "0.0.0.0", () => {
   console.log(`Server is running on http://localhost:${port}`);
 });
+if (experientialLogsEnabled()) {
+  // Logs the ingest could not take are parked in Postgres and retried here.
+  startExperientialOutboxDrain();
+}
+
+// Helicone's log consumer side effects (webhooks, PostHog, Segment, evaluators,
+// ...) for logs Experiential stored: lib/experiential/experientialConsumer.ts.
+const consumerQueueUrl = experientialConsumerQueueUrl();
+if (consumerQueueUrl !== undefined && !isExperientialClickhouse()) {
+  throw new Error(
+    "EXPERIENTIAL_CONSUMER_QUEUE_URL needs CLICKHOUSE_BACKEND=experiential"
+  );
+}
+const experientialConsumer =
+  consumerQueueUrl === undefined
+    ? undefined
+    : startExperientialConsumer(consumerQueueUrl);
 
 server.on("upgrade", async (req, socket, head) => {
   const { data: requestWrapper, error: requestWrapperErr } =
@@ -283,8 +338,69 @@ server.headersTimeout = 66 * 1000;
 
 // This shuts down the server and all delayed operations with delay only locally, on AWS it will be killed by the OS with no delay
 // Please wait few minutes before terminating the original task on AWS
+/**
+ * Seconds a stopping replica keeps serving after it turned not-ready, so the
+ * endpoints that still route to it (Kubernetes removes a pod asynchronously)
+ * drain instead of meeting a refused connection. 0 (the default) stops at once,
+ * as before. On Experiential's cluster, set above the readiness probe's period
+ * times its failure threshold, and keep the pod's termination grace above it
+ * plus 30 s.
+ */
+function shutdownDrainSeconds(): number {
+  const value = Number(process.env.JAWN_SHUTDOWN_DRAIN_SECONDS ?? "0");
+  if (!Number.isFinite(value) || value < 0 || value > 300) {
+    throw new Error("JAWN_SHUTDOWN_DRAIN_SECONDS must be between 0 and 300");
+  }
+  return value;
+}
+
+const SHUTDOWN_DRAIN_SECONDS = shutdownDrainSeconds();
+
+/**
+ * Seconds a stopping log consumer has to finish the messages it holds, side
+ * effects included (lib/experiential/experientialConsumer.ts): a message whose
+ * side effects could not finish in time does not start them and is handed
+ * back. 25 (the default) as before; on Experiential's consumer deployment set
+ * it above EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS, and keep the pod's
+ * termination grace above it plus 30 s (the HTTP server's close).
+ */
+function consumerDrainSeconds(): number {
+  const value = Number(process.env.EXPERIENTIAL_CONSUMER_DRAIN_SECONDS ?? "25");
+  if (!Number.isInteger(value) || value < 1 || value > 900) {
+    throw new Error(
+      "EXPERIENTIAL_CONSUMER_DRAIN_SECONDS must be an integer from 1 to 900"
+    );
+  }
+  return value;
+}
+
+const CONSUMER_DRAIN_SECONDS = consumerDrainSeconds();
+
 async function gracefulShutdown(signal: string) {
-  console.log(`Received ${signal}. Starting graceful shutdown...`);
+  if (draining) {
+    return;
+  }
+  draining = true;
+  console.log(
+    `Received ${signal}. Not ready; serving for ${SHUTDOWN_DRAIN_SECONDS}s before shutting down...`
+  );
+  if (SHUTDOWN_DRAIN_SECONDS > 0) {
+    await new Promise((resolve) =>
+      setTimeout(resolve, SHUTDOWN_DRAIN_SECONDS * 1000)
+    );
+  }
+  // Idle keep-alive sockets would hold close() open: ask clients to reconnect.
+  server.closeIdleConnections?.();
+  // The consumer takes nothing new and finishes the messages it holds, side
+  // effects included, for at most EXPERIENTIAL_CONSUMER_DRAIN_SECONDS (an
+  // unfinished one is redelivered).
+  if (experientialConsumer) {
+    const drainMs = CONSUMER_DRAIN_SECONDS * 1000;
+    await Promise.race([
+      experientialConsumer.stop(Date.now() + drainMs),
+      new Promise((resolve) => setTimeout(resolve, drainMs)),
+    ]);
+  }
 
   server.close(async () => {
     console.log("HTTP server closed.");

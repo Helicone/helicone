@@ -5,6 +5,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { ClickhouseDB, RequestResponseRMT } from "../ClickhouseWrapper";
 import { Result } from "../../../packages/common/result";
+import { RequestAnnotation } from "../experientialClickhouse";
 
 interface ClickhouseEnv {
   CLICKHOUSE_HOST: string;
@@ -37,6 +38,14 @@ export class TestClickhouseClientWrapper {
     });
   }
 
+  // The test server is Helicone's own schema: annotations exist only on
+  // Experiential's ClickHouse (ClickhouseClientWrapper, experiential mode).
+  async insertRequestAnnotations(
+    _rows: RequestAnnotation[]
+  ): Promise<Result<string, string>> {
+    return { data: null, error: "Request annotations need CLICKHOUSE_BACKEND=experiential" };
+  }
+
   async dbInsertClickhouse<T extends keyof ClickhouseDB["Tables"]>(
     table: T,
     values: ClickhouseDB["Tables"][T][]
@@ -62,6 +71,15 @@ export class TestClickhouseClientWrapper {
         error: JSON.stringify(err),
       };
     }
+  }
+
+  /** The test ClickHouse is Helicone-shaped: a cross-organization read is a plain query. */
+  async dbQueryAcrossOrganizations<T>(
+    query: string,
+    parameters: (number | string | boolean | Date)[],
+    schema?: ZodType<T>
+  ): Promise<Result<T[], string>> {
+    return this.dbQuery<T>(query, parameters, schema);
   }
 
   async dbQuery<T>(

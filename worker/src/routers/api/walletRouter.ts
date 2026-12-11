@@ -1,3 +1,11 @@
+import { createClient } from "@supabase/supabase-js";
+import { Database } from "../../../supabase/database.types";
+import {
+  CREDIT_LINE_PAUSED,
+  CREDIT_LINE_PAUSED_MESSAGE,
+  OrgCreditLine,
+  hasCreditLine,
+} from "../../lib/experiential/creditLinePause";
 import crypto, { timingSafeEqual } from "crypto";
 import { OpenAPIRouterType } from "@cloudflare/itty-router-openapi";
 import { Route } from "itty-router";
@@ -40,6 +48,46 @@ function validateAdminAuth(
   }
 
   return null; // Authentication successful
+}
+
+// The credit-line pause (owner decision): a 409 with a stable code the bulk
+// tooling reads.
+function creditLinePausedResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      error: CREDIT_LINE_PAUSED_MESSAGE,
+      code: CREDIT_LINE_PAUSED,
+    }),
+    { status: 409, headers: { "content-type": "application/json" } }
+  );
+}
+
+// The organization's credit line from Helicone's Postgres, the row the AI
+// gateway admits against. Null when it cannot be read (never handed off then).
+export async function readOrgCreditLine(
+  env: Env,
+  orgId: string
+): Promise<OrgCreditLine | null> {
+  try {
+    const supabase = createClient<Database>(
+      env.SUPABASE_URL,
+      env.SUPABASE_SERVICE_ROLE_KEY
+    );
+    const { data, error } = await supabase
+      .from("organization")
+      .select("allow_negative_balance, credit_limit")
+      .eq("id", orgId)
+      .single();
+    if (error || !data) {
+      return null;
+    }
+    return {
+      allowNegativeBalance: data.allow_negative_balance,
+      creditLimit: data.credit_limit,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function getWalletRouter(
@@ -294,6 +342,118 @@ export function getWalletRouter(
         console.error(`Error modifying wallet balance for org ${orgId}:`, e);
         return InternalResponse.newError(
           e instanceof Error ? e.message : "Failed to modify wallet balance",
+          500
+        );
+      }
+    }
+  );
+
+  // The handoff to Experiential, with no interruption: from now on the wallet
+  // keeps serving and forwards every money movement (the balance first) to
+  // Experiential's credit ledger. Idempotent. A wallet below zero (a credit
+  // line) hands off only with carryDebt, an owner decision per org.
+  // Read-only: whether this wallet may be handed off (the bulk tooling and
+  // the verify tool list paused credit-line wallets from this).
+  router.get(
+    "/admin/wallet/:orgId/migration/eligibility",
+    async (
+      { params: { orgId } },
+      requestWrapper: RequestWrapper,
+      env: Env,
+      _ctx: ExecutionContext
+    ) => {
+      const authError = validateAdminAuth(requestWrapper, env);
+      if (authError) return authError;
+      const creditLine = await readOrgCreditLine(env, orgId);
+      if (creditLine === null) {
+        return InternalResponse.newError(
+          "Could not read the organization's credit line",
+          503
+        );
+      }
+      const paused = hasCreditLine(creditLine);
+      return InternalResponse.successJSON({
+        eligible: !paused,
+        code: paused ? CREDIT_LINE_PAUSED : null,
+        allowNegativeBalance: creditLine.allowNegativeBalance,
+        creditLimit: creditLine.creditLimit,
+      });
+    }
+  );
+
+  router.post(
+    "/admin/wallet/:orgId/migration/handoff",
+    async (
+      { params: { orgId } },
+      requestWrapper: RequestWrapper,
+      env: Env,
+      _ctx: ExecutionContext
+    ) => {
+      const authError = validateAdminAuth(requestWrapper, env);
+      if (authError) return authError;
+      const data = await requestWrapper.unsafeGetJson<{ carryDebt?: boolean }>();
+      const carryDebt = data?.carryDebt === true;
+      const creditLine = await readOrgCreditLine(env, orgId);
+      if (creditLine === null) {
+        return InternalResponse.newError(
+          "Could not read the organization's credit line; nothing was handed off",
+          503
+        );
+      }
+      if (hasCreditLine(creditLine)) {
+        return creditLinePausedResponse();
+      }
+      const walletStub = env.WALLET.get(env.WALLET.idFromName(orgId));
+      try {
+        // The below-zero rule is decided inside the wallet's own transaction
+        // (and the credit-line pause again, so no caller can skip it).
+        const result = await walletStub.handoffToExperiential(
+          orgId,
+          carryDebt,
+          creditLine
+        );
+        if (result.error !== null) {
+          if (result.error.startsWith(CREDIT_LINE_PAUSED)) {
+            return creditLinePausedResponse();
+          }
+          return InternalResponse.newError(result.error, 409);
+        }
+        const migration = result.data;
+        console.log(`Wallet handed off to Experiential: orgId=${orgId}`);
+        return InternalResponse.successJSON(migration);
+      } catch (e) {
+        return InternalResponse.newError(
+          e instanceof Error ? e.message : "Failed to hand off wallet",
+          500
+        );
+      }
+    }
+  );
+
+  // Undo a handoff: once every movement is booked, Experiential books its
+  // balance for the org back to zero and this wallet takes exactly that back
+  // (plus whatever happened here meanwhile). Retry on a 409.
+  router.post(
+    "/admin/wallet/:orgId/migration/undo-handoff",
+    async (
+      { params: { orgId } },
+      requestWrapper: RequestWrapper,
+      env: Env,
+      _ctx: ExecutionContext
+    ) => {
+      const authError = validateAdminAuth(requestWrapper, env);
+      if (authError) return authError;
+      const walletStub = env.WALLET.get(env.WALLET.idFromName(orgId));
+      try {
+        const result = await walletStub.undoHandoff(orgId);
+        if (result.error !== null) {
+          return InternalResponse.newError(result.error, 409);
+        }
+        console.log(`Wallet handoff undone: orgId=${orgId}`);
+        return InternalResponse.successJSON(result.data);
+      } catch (e) {
+        return InternalResponse.newError(
+          e instanceof Error ? e.message : "Failed to undo the handoff",
           500
         );
       }

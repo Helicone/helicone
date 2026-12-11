@@ -10,6 +10,7 @@ import {
 } from "../../packages/common/result";
 import { WebhookConfig } from "../shared/types";
 import { randomUUID } from "crypto";
+import type { DeliveryOutcome } from "../experiential/sideEffects";
 
 // ---------------------------------------------------------------------------
 // Destination validation (SSRF protection)
@@ -278,6 +279,9 @@ export type LookupAllFn = (
 const defaultLookupAll: LookupAllFn = (hostname, options) =>
   dns.promises.lookup(hostname, options);
 
+/** The destination's hostname did not resolve (transient: retried on Experiential's consumer). */
+export const DESTINATION_UNRESOLVED = "Destination hostname could not be resolved";
+
 /**
  * Validates the destination and resolves its hostname. Fails if the hostname
  * does not resolve or if ANY resolved address is non-public. The returned
@@ -307,10 +311,10 @@ export async function resolveWebhookDestination(
   try {
     addresses = await lookupAll(hostname, { all: true, verbatim: true });
   } catch {
-    return err("Destination hostname could not be resolved");
+    return err(DESTINATION_UNRESOLVED);
   }
   if (!addresses || addresses.length === 0) {
-    return err("Destination hostname could not be resolved");
+    return err(DESTINATION_UNRESOLVED);
   }
   if (addresses.some((a) => isBlockedIpAddress(a.address))) {
     return err("Destination cannot point to private or internal networks");
@@ -509,10 +513,42 @@ type WebhookData = {
   };
 };
 
+/** One webhook send: Helicone's message for it, and what it came to (lib/experiential/sideEffects.ts). */
+export interface WebhookSend {
+  message: string;
+  outcome: DeliveryOutcome;
+}
+
+export interface WebhookSendOptions {
+  /** Helicone's 30 s wait for ClickHouse (false on Experiential's consumer). */
+  waitForLogging?: boolean;
+  /** The delivery (tests replace it). */
+  deliver?: typeof deliverWebhook;
+}
+
 export async function sendToWebhook(
   payload: WebhookPayload["payload"],
-  webhook: Database["public"]["Tables"]["webhooks"]["Row"]
+  webhook: Database["public"]["Tables"]["webhooks"]["Row"],
+  options: WebhookSendOptions = {}
 ): PromiseGenericResult<string> {
+  return ok((await sendToWebhookWithOutcome(payload, webhook, options)).message);
+}
+
+/**
+ * sendToWebhook, with its outcome: delivered (2xx), answered (any other
+ * status: the endpoint refused), skipped (sample rate, property filter, a
+ * destination the SSRF policy refuses) or retry (no answer: the hostname did
+ * not resolve, connect or TLS failed, no response in time, or this code threw).
+ */
+export async function sendToWebhookWithOutcome(
+  payload: WebhookPayload["payload"],
+  webhook: Database["public"]["Tables"]["webhooks"]["Row"],
+  options: WebhookSendOptions = {}
+): Promise<WebhookSend> {
+  const skipped = (message: string): WebhookSend => ({
+    message,
+    outcome: { status: "skipped", detail: message },
+  });
   try {
     const hmacKey = webhook.hmac_key ?? "";
     const config = (webhook.config as WebhookConfig) || {};
@@ -520,11 +556,11 @@ export async function sendToWebhook(
     const includeData = config.includeData !== false;
 
     if (isNaN(sampleRate) || sampleRate < 0 || sampleRate > 100) {
-      return ok(`Skipping webhook due to invalid sample rate`);
+      return skipped(`Skipping webhook due to invalid sample rate`);
     }
 
     if (Math.random() * 100 > sampleRate) {
-      return ok(`Skipping webhook due to sample rate`);
+      return skipped(`Skipping webhook due to sample rate`);
     }
 
     const propertyFilters = config.propertyFilters ?? [];
@@ -535,12 +571,12 @@ export async function sendToWebhook(
     );
 
     if (!shouldWebhookProperties) {
-      return ok(`Skipping webhook due to property filter`);
+      return skipped(`Skipping webhook due to property filter`);
     }
 
     const destinationError = validateWebhookDestination(webhook.destination);
     if (destinationError) {
-      return ok(`Skipping webhook: ${destinationError}`);
+      return skipped(`Skipping webhook: ${destinationError}`);
     }
 
     const MAX_BODY_SIZE = 10 * 1024; // 10 KB limit
@@ -590,9 +626,12 @@ export async function sendToWebhook(
     const hash = hmac.digest("hex");
 
     // sleep for 30 seconds before sending the webhook to allow for the request to be logged in clickhouse
-    await new Promise((resolve) => setTimeout(resolve, 30_000));
+    // (not on Experiential's consumer, whose requests are stored before it runs)
+    if (options.waitForLogging !== false) {
+      await new Promise((resolve) => setTimeout(resolve, 30_000));
+    }
 
-    const delivery = await deliverWebhook(
+    const delivery = await (options.deliver ?? deliverWebhook)(
       webhook.destination,
       webHookPayload,
       {
@@ -606,18 +645,50 @@ export async function sendToWebhook(
       if (delivery.reason === "timeout") {
         console.error("Webhook request timed out after 2 minutes");
       }
-      return ok(`Failed to send webhook: ${delivery.detail}`);
+      const message = `Failed to send webhook: ${delivery.detail}`;
+      return { message, outcome: webhookDeliveryOutcome(delivery) };
     }
   } catch (error: unknown) {
-    return ok(
-      `Failed to send webhook: ${
-        error instanceof Error ? error.message : "Unknown error"
-      }`
-    );
+    const message = `Failed to send webhook: ${
+      error instanceof Error ? error.message : "Unknown error"
+    }`;
+    // This code failed before any answer: ours to retry.
+    return { message, outcome: { status: "retry", detail: message } };
   }
 
-  return ok(`Successfully sent to webhook`);
+  return {
+    message: `Successfully sent to webhook`,
+    outcome: { status: "delivered" },
+  };
 }
+
+/** A failed delivery's outcome: only an HTTP status is the endpoint's answer. */
+export function webhookDeliveryOutcome(
+  delivery: Extract<WebhookDeliveryResult, { delivered: false }>
+): DeliveryOutcome {
+  switch (delivery.reason) {
+    case "http_error":
+    case "redirect":
+      return { status: "answered", detail: delivery.detail };
+    case "timeout":
+    case "network_error":
+      return { status: "retry", detail: `${delivery.reason}: ${delivery.detail}` };
+    case "invalid_destination":
+      // A name that did not resolve says nothing about the destination; an
+      // address the SSRF policy refuses is the configuration's verdict.
+      return delivery.detail === DESTINATION_UNRESOLVED
+        ? { status: "retry", detail: delivery.detail }
+        : { status: "skipped", detail: delivery.detail };
+    default:
+      return assertNever(delivery.reason);
+  }
+}
+
+function assertNever(value: never): never {
+  throw new Error(`Unexpected webhook delivery reason: ${String(value)}`);
+}
+
+
 
 // Generate mock data for testing webhooks
 function generateMockWebhookData(): WebhookData {

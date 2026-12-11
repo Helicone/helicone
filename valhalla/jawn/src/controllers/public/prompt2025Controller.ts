@@ -273,7 +273,8 @@ export class Prompt2025Controller extends Controller {
   ): Promise<Result<number, string>> {
     const promptManager = new Prompt2025Manager(request.authParams);
     const result = await promptManager.totalPrompts();
-    if (result.error || !result.data) {
+    // 0 prompts is a count, not a failure.
+    if (result.error) {
       this.setStatus(500);
     } else {
       this.setStatus(200);

@@ -1,3 +1,7 @@
+import {
+  logSinkMode,
+  routeAsyncLog,
+} from "../lib/experiential/experientialLogs";
 import type { Log, KafkaMessageContents } from "../lib/handlers/HandlerContext";
 import { HeliconeQueueProducer } from "../lib/clients/HeliconeQueueProducer";
 import { S3Client } from "../lib/shared/db/s3Client";
@@ -246,8 +250,6 @@ export class TraceManager {
         system_fingerprint: null,
       };
 
-      await this.storeRawLogsS3(span, requestBody, responseBody, authParams);
-
       const log = this.constructLog(
         span,
         promptMessages,
@@ -270,7 +272,21 @@ export class TraceManager {
         log: log,
       };
 
-      await this.sendLogToKafka(kafkaMessage);
+      // LOG_SINK: Helicone's S3 upload plus queue message, Experiential's log
+      // ingest, or both (lib/experiential/experientialLogs.ts routeAsyncLog).
+      await routeAsyncLog(
+        logSinkMode(),
+        kafkaMessage,
+        authParams.organizationId,
+        {
+          request: JSON.stringify(requestBody),
+          response: JSON.stringify(responseBody),
+        },
+        async () => {
+          await this.storeRawLogsS3(span, requestBody, responseBody, authParams);
+          await this.sendLogToKafka(kafkaMessage);
+        }
+      );
     }
   }
 }

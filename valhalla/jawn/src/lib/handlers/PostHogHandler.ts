@@ -9,13 +9,42 @@ import { AbstractLogHandler } from "./AbstractLogHandler";
 import { HandlerContext } from "./HandlerContext";
 import crypto from "crypto";
 import * as Sentry from "@sentry/node";
-import { validateExternalUrl } from "../../utils/ssrfGuard";
+import { HOST_UNRESOLVED, validateExternalUrl } from "../../utils/ssrfGuard";
+import {
+  DeliveryOutcome,
+  destinationHost,
+  SideEffectReport,
+  stableEventUuid,
+} from "../experiential/sideEffects";
+
+const DEFAULT_POSTHOG_HOST = "https://app.posthog.com";
+
+/** posthog-node's flush() refusal: an HTTP status is PostHog's answer, anything else is not. */
+export function posthogDeliveryOutcome(error: unknown): DeliveryOutcome {
+  const status = (error as { name?: string; status?: unknown } | null)?.status;
+  if (
+    (error as { name?: string } | null)?.name === "PostHogFetchHttpError" &&
+    typeof status === "number"
+  ) {
+    return { status: "answered", detail: `PostHog answered ${status}` };
+  }
+  return {
+    status: "retry",
+    detail: error instanceof Error ? error.message : String(error),
+  };
+}
 
 export class PostHogHandler extends AbstractLogHandler {
   private posthogEvents: PostHogEvent[] = [];
+  // Experiential's consumer (lib/experiential/sideEffects.ts): send each event
+  // before handleResults resolves, under an id stable across redeliveries.
+  private readonly awaitDelivery: boolean;
+  /** One per event on Experiential's consumer (lib/experiential/sideEffects.ts). */
+  public readonly reports: SideEffectReport[] = [];
 
-  constructor() {
+  constructor(options: { awaitDelivery?: boolean } = {}) {
     super();
+    this.awaitDelivery = options.awaitDelivery === true;
   }
 
   public async handle(context: HandlerContext): PromiseGenericResult<string> {
@@ -32,6 +61,7 @@ export class PostHogHandler extends AbstractLogHandler {
 
     this.posthogEvents.push({
       apiKey: context.message.heliconeMeta.posthogApiKey,
+      requestId: context.message.log.request.id,
       host: context.message.heliconeMeta.posthogHost,
       properties: posthogProperties,
       createdAt: context.message.log.request.requestCreatedAt,
@@ -42,10 +72,26 @@ export class PostHogHandler extends AbstractLogHandler {
 
   public async handleResults(): PromiseGenericResult<string> {
     for (const event of this.posthogEvents) {
+      const report = (outcome: DeliveryOutcome) => {
+        if (this.awaitDelivery) {
+          this.reports.push({
+            effect: "posthog",
+            requestId: event.requestId ?? "",
+            destination: destinationHost(event.host ?? DEFAULT_POSTHOG_HOST),
+            outcome,
+          });
+        }
+      };
       // The host is customer-supplied: refuse internal addresses.
       if (event.host) {
         const allowed = await validateExternalUrl(event.host);
         if (allowed.error !== null) {
+          // A name that did not resolve is no verdict on the host: retried.
+          report(
+            allowed.error === HOST_UNRESOLVED
+              ? { status: "retry", detail: allowed.error }
+              : { status: "skipped", detail: allowed.error }
+          );
           continue;
         }
       }
@@ -53,18 +99,38 @@ export class PostHogHandler extends AbstractLogHandler {
         const posthogClient = new PosthogUserClient(event.apiKey, event.host);
 
         // Use Helicone-User-Id as distinct_id if available, else fallback to random UUID
+        // (on Experiential's consumer the request id, so a redelivered event
+        // has the same distinct_id and uuid and PostHog merges the copies).
+        const stable = this.awaitDelivery && event.requestId !== undefined;
         const distinctId =
           event.properties.userId && event.properties.userId.trim() !== ""
             ? event.properties.userId
-            : crypto.randomUUID();
+            : stable
+              ? event.requestId!
+              : crypto.randomUUID();
 
         posthogClient.captureEvent(
           "helicone_request_response",
           event.properties,
           event.createdAt,
-          distinctId
+          distinctId,
+          stable
+            ? stableEventUuid("helicone_request_response", event.requestId!)
+            : undefined
         );
+        if (this.awaitDelivery) {
+          try {
+            await posthogClient.deliver();
+            report({ status: "delivered" });
+          } catch (error) {
+            report(posthogDeliveryOutcome(error));
+          }
+        }
       } catch (error: any) {
+        report({
+          status: "retry",
+          detail: error instanceof Error ? error.message : String(error),
+        });
         Sentry.captureException(new Error(JSON.stringify(error)), {
           tags: {
             type: "WebhookError",

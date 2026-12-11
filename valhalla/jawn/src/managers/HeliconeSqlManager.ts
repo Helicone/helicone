@@ -3,6 +3,11 @@ import {
   ExecuteSqlResponse,
 } from "../controllers/public/heliconeSqlController";
 import { clickhouseDb } from "../lib/db/ClickhouseWrapper";
+import {
+  isExperientialClickhouse,
+  publicHqlError,
+  withHeliconeColumnMetadata,
+} from "../lib/db/experientialClickhouse";
 import { AuthParams } from "../packages/common/auth/types";
 import { ok, Result, isError } from "../packages/common/result";
 import {
@@ -118,7 +123,139 @@ export const FORBIDDEN_TABLE_FUNCTIONS = [
   "timeSeriesMetrics",
   "timeSeriesTags",
   "timeSeriesSelector",
+  "timeSeriesSamples",
+  // Index introspection reads every organization's granules (it ignores row
+  // policies); found by the independent review (verify-2).
+  "mergeTreeAnalyzeIndexes",
+  "mergeTreeAnalyzeIndexesUUID",
+  "mergeTreeTextIndex",
+  "primes",
+  "format",
+  "filesystem",
+  "prometheusQuery",
+  "prometheusQueryRange",
+  "SQLStandardValues",
+  "deltaLakeS3Cluster",
+  "deltaLakeAzureCluster",
+  "icebergLocalCluster",
+  "paimonS3",
+  "paimonAzure",
+  "paimonHDFS",
+  "paimonLocal",
+  "paimonS3Cluster",
+  "paimonAzureCluster",
+  "paimonHDFSCluster",
 ];
+
+/**
+ * Scalar functions that answer about the server, its settings or tables the
+ * query cannot read: none of them is analytics over request_response_rmt, and
+ * on a shared ClickHouse they disclose the deployment (hostName, serverUUID,
+ * getServerSetting, filesystem*), the session's settings (getSetting, which
+ * also reads the row policy's organization setting by a computed name,
+ * verify-2 #13) or the whole server's table and column names
+ * (hasColumnInTable, verify-2b N6). joinGet and dictGet* read other tables.
+ */
+export const FORBIDDEN_SCALAR_FUNCTIONS = [
+  "getSetting",
+  "getSettingOrDefault",
+  "getServerSetting",
+  "getMergeTreeSetting",
+  "getMacro",
+  "getClientHTTPHeader",
+  "getOSKernelVersion",
+  "getServerPort",
+  "hostName",
+  "fqdn",
+  "fullHostName",
+  "serverUUID",
+  "displayName",
+  "uptime",
+  "buildId",
+  "tcpPort",
+  "filesystemAvailable",
+  "filesystemCapacity",
+  "filesystemUnreserved",
+  "hasColumnInTable",
+  "currentUser",
+  "current_user",
+  "user",
+  "authenticatedUser",
+  "currentProfiles",
+  "enabledProfiles",
+  "defaultProfiles",
+  "currentRoles",
+  "current_role",
+  "enabledRoles",
+  "defaultRoles",
+  "currentDatabase",
+  "current_database",
+  "currentSchemas",
+  "current_schemas",
+  "database",
+  "schema",
+  "shardNum",
+  "shardCount",
+  "globalVariable",
+  "zookeeperSessionUptime",
+  "joinGet",
+  "joinGetOrNull",
+  "dictGet[A-Za-z0-9_]*",
+  "dictHas",
+  "dictIsIn",
+  "catboostEvaluate",
+  "transactionID",
+  "transactionLatestSnapshot",
+  "transactionOldestSnapshot",
+];
+
+const forbiddenScalarFunctionPattern = new RegExp(
+  `\\b(${FORBIDDEN_SCALAR_FUNCTIONS.join("|")})\\s*\\(`,
+  "i"
+);
+
+/** Databases a query may never name: only the allowlisted tables, bare. */
+const FORBIDDEN_DATABASES = [
+  "system",
+  "explabs",
+  "helicone_compat",
+  "information_schema",
+  "default",
+];
+
+const qualifiedDatabasePattern = new RegExp(
+  `\\b(${FORBIDDEN_DATABASES.join("|")})\\s*\\.`,
+  "i"
+);
+
+/**
+ * The index just past the parenthesised group that starts at `start` (which
+ * must be "("), or -1 when it never closes.
+ */
+function closingParen(text: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * What follows one FROM / JOIN source: an optional alias (AS x, or a bare x
+ * that is not a clause keyword) and FINAL. A comma there is a second source
+ * (a comma join), which only the allowlist check of a JOIN would catch.
+ */
+function followsAnotherSource(rest: string): boolean {
+  const tail = rest.replace(
+    /^\s*(?:AS\s+)?(?!(?:WHERE|GROUP|ORDER|LIMIT|HAVING|UNION|EXCEPT|INTERSECT|INNER|LEFT|RIGHT|FULL|CROSS|ANY|ALL|ASOF|SEMI|ANTI|ARRAY|JOIN|ON|USING|PREWHERE|SAMPLE|FINAL|WINDOW|QUALIFY|FORMAT|OFFSET|FETCH)\b)[A-Za-z_][A-Za-z0-9_]*/i,
+    ""
+  );
+  return /^\s*(?:FINAL\s*)?,/i.test(tail);
+}
 
 const forbiddenTableFunctionPattern = new RegExp(
   `\\b(${FORBIDDEN_TABLE_FUNCTIONS.join("|")})\\s*\\(`,
@@ -277,8 +414,40 @@ export function validateSql(sql: string): Result<null, HqlError> {
     );
   }
 
+  const scalarMatch = stripped.match(forbiddenScalarFunctionPattern);
+  if (scalarMatch) {
+    return hqlError(
+      HqlErrorCode.INVALID_STATEMENT,
+      `Function '${scalarMatch[1]}' is not allowed`
+    );
+  }
+
+  // No database may be named anywhere (system.x, explabs.requests, ...): the
+  // allowlisted tables are referenced bare.
+  const qualified = stripped.match(qualifiedDatabasePattern);
+  if (qualified) {
+    return hqlError(
+      HqlErrorCode.INVALID_TABLE,
+      "Database-qualified table names are not allowed"
+    );
+  }
+
+  // `x IN some_table` reads that table: IN takes a list, a tuple or a
+  // subquery (whose FROM is checked below), never a bare table name.
+  const inTable = stripped.match(
+    /\bIN\s+(?!(?:tuple|array)\s*\()([A-Za-z_][A-Za-z0-9_]*)\b/i
+  );
+  if (inTable) {
+    return hqlError(
+      HqlErrorCode.INVALID_TABLE,
+      `IN ${inTable[1]} is not allowed: use a list or a subquery`
+    );
+  }
+
   // Every FROM / JOIN target must be either a parenthesised subquery or exactly
-  // one of the allowlisted tables (bare, unqualified, not a function call).
+  // one of the allowlisted tables (bare, unqualified, not a function call), and
+  // exactly one source per FROM: a comma join's second source would bypass the
+  // allowlist, so it must be written as a JOIN, which is checked.
   const tableRefPattern = /\b(?:FROM|JOIN)\b\s*/gi;
   let match;
   while ((match = tableRefPattern.exec(stripped)) !== null) {
@@ -290,6 +459,19 @@ export function validateSql(sql: string): Result<null, HqlError> {
         return hqlError(
           HqlErrorCode.INVALID_TABLE,
           "Only subqueries are allowed in parentheses after FROM/JOIN"
+        );
+      }
+      const end = closingParen(rest, 0);
+      if (end < 0) {
+        return hqlError(
+          HqlErrorCode.INVALID_TABLE,
+          "Unbalanced parentheses after FROM/JOIN"
+        );
+      }
+      if (followsAnotherSource(rest.slice(end))) {
+        return hqlError(
+          HqlErrorCode.INVALID_TABLE,
+          "Comma joins are not allowed: use JOIN"
         );
       }
       continue;
@@ -324,6 +506,12 @@ export function validateSql(sql: string): Result<null, HqlError> {
       return hqlError(
         HqlErrorCode.INVALID_TABLE,
         "Database-qualified table names are not allowed"
+      );
+    }
+    if (followsAnotherSource(rest.slice(ident[1].length))) {
+      return hqlError(
+        HqlErrorCode.INVALID_TABLE,
+        "Comma joins are not allowed: use JOIN"
       );
     }
   }
@@ -435,19 +623,23 @@ export class HeliconeSqlManager {
           throw new Error(`Failed to describe table ${table_name}: ${columns.error}`);
         }
 
+        const experiential = isExperientialClickhouse();
         return {
           table_name,
           columns:
             columns.data
-              ?.map((col: ClickHouseTableRow) => ({
-                name: col.name,
-                type: col.type,
-                default_type: col.default_type,
-                default_expression: col.default_expression,
-                comment: col.comment,
-                codec_expression: col.codec_expression,
-                ttl_expression: col.ttl_expression,
-              }))
+              ?.map((col: ClickHouseTableRow) => {
+                const row = {
+                  name: col.name,
+                  type: col.type,
+                  default_type: col.default_type,
+                  default_expression: col.default_expression,
+                  comment: col.comment,
+                  codec_expression: col.codec_expression,
+                  ttl_expression: col.ttl_expression,
+                };
+                return experiential ? withHeliconeColumnMetadata(table_name, row) : row;
+              })
               .filter((col) => col.name !== "organization_id") ?? [],
         };
       });
@@ -532,7 +724,10 @@ export class HeliconeSqlManager {
         withActiveSpan()?.setTag("error.type", errorCode);
         withActiveSpan()?.setTag("error.phase", "clickhouse_execution");
         withActiveSpan()?.setTag("error.message", errorString);
-        return hqlError(errorCode, errorString);
+        return hqlError(
+          errorCode,
+          isExperientialClickhouse() ? publicHqlError(errorString) : errorString
+        );
       }
 
       // Enrich results with S3 bodies if request_body or response_body columns are present
@@ -621,7 +816,10 @@ export class HeliconeSqlManager {
         withActiveSpan()?.setTag("error.type", errorCode);
         withActiveSpan()?.setTag("error.phase", "clickhouse_execution");
         withActiveSpan()?.setTag("error.message", errorString);
-        return hqlError(errorCode, errorString);
+        return hqlError(
+          errorCode,
+          isExperientialClickhouse() ? publicHqlError(errorString) : errorString
+        );
       }
 
       // For admin queries, skip S3 enrichment to avoid cross-org access issues

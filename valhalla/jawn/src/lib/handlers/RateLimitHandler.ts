@@ -17,10 +17,19 @@ export class RateLimitHandler extends AbstractLogHandler {
   private rateLimitStore: RateLimitStore;
   private rateLimitLogs: ClickhouseDB["Tables"]["rate_limit_log_v2"][];
 
-  constructor(rateLimitStore: RateLimitStore) {
+  // On Experiential's log consumer the worker already applied percent_log
+  // sampling (a sampled-out log never reaches the consumer) and Experiential's
+  // ingest records the rate-limited rows: only the free-tier check runs here.
+  private readonly samplingDecidedUpstream: boolean;
+
+  constructor(
+    rateLimitStore: RateLimitStore,
+    options: { samplingDecidedUpstream?: boolean } = {}
+  ) {
     super();
     this.rateLimitStore = rateLimitStore;
     this.rateLimitLogs = [];
+    this.samplingDecidedUpstream = options.samplingDecidedUpstream === true;
   }
 
   async handle(context: HandlerContext): PromiseGenericResult<string> {
@@ -43,6 +52,10 @@ export class RateLimitHandler extends AbstractLogHandler {
         this.shouldCheckFreeTierLimit(context.orgParams.freeLimitExceeded)
       ) {
         await this.checkAndUpdateFreeTierLimit(context.orgParams.id);
+      }
+
+      if (this.samplingDecidedUpstream) {
+        return await super.handle(context);
       }
 
       const { data: isRateLimited, error: rateLimitErr } = this.rateLimitEntry(

@@ -278,7 +278,11 @@ export class AlertStore {
 
     // Execute query
     const { data: results, error: alertStateErr } =
-      await this.clickhouseClient.dbQuery<any>(query, params);
+      await this.clickhouseClient.dbQueryForOrg<any>(
+        alert.org_id,
+        query,
+        params
+      );
 
     if (alertStateErr) {
       return err(
@@ -341,7 +345,11 @@ export class AlertStore {
 
     // Execute query
     const { data: results, error: alertStateErr } =
-      await this.clickhouseClient.dbQuery<any>(query, params);
+      await this.clickhouseClient.dbQueryForOrg<any>(
+        alert.org_id,
+        query,
+        params
+      );
 
     if (alertStateErr) {
       return err(

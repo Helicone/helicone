@@ -14,6 +14,7 @@ import {
   Tags,
 } from "tsoa";
 import { clickhouseDb } from "../../lib/db/ClickhouseWrapper";
+import { isExperientialClickhouse } from "../../lib/db/experientialClickhouse";
 import { dbQueryClickhouse } from "../../lib/shared/db/dbExecute";
 import {
   type DataOverTimeRequest,
@@ -104,7 +105,7 @@ export class PropertyController extends Controller {
     const query = `
     SELECT DISTINCT organization_properties.property_key AS property
     FROM organization_properties
-    LEFT JOIN default.hidden_property_keys AS hp
+    LEFT JOIN hidden_property_keys AS hp
       ON hp.organization_id = organization_properties.organization_id
      AND hp.key = organization_properties.property_key
     WHERE (
@@ -136,12 +137,16 @@ export class PropertyController extends Controller {
 
     // Ensure any existing entry is removed, then insert hidden flag
     const deleteQuery = `
-      ALTER TABLE default.hidden_property_keys
+      ALTER TABLE hidden_property_keys
       DELETE WHERE organization_id = {val_0: UUID} AND key = {val_1: String}
     `;
-    const delRes = await dbQueryClickhouse(deleteQuery, [orgId, key]);
-    if (delRes.error) {
-      return delRes;
+    // Experiential's ClickHouse takes no mutation: a hide or restore is an
+    // event row there and hidden_property_keys reads the newest one.
+    if (!isExperientialClickhouse()) {
+      const delRes = await dbQueryClickhouse(deleteQuery, [orgId, key]);
+      if (delRes.error) {
+        return delRes;
+      }
     }
 
     const insRes = await clickhouseDb.dbInsertClickhouse(
@@ -163,7 +168,7 @@ export class PropertyController extends Controller {
 
     const query = `
     SELECT key AS property
-    FROM default.hidden_property_keys
+    FROM hidden_property_keys
     WHERE organization_id = {val_0: UUID}
       AND is_hidden = 1
     ORDER BY key
@@ -186,12 +191,16 @@ export class PropertyController extends Controller {
     }
 
     const deleteQuery = `
-      ALTER TABLE default.hidden_property_keys
+      ALTER TABLE hidden_property_keys
       DELETE WHERE organization_id = {val_0: UUID} AND key = {val_1: String}
     `;
-    const delRes = await dbQueryClickhouse(deleteQuery, [orgId, key]);
-    if (delRes.error) {
-      return delRes;
+    // Experiential's ClickHouse takes no mutation: a hide or restore is an
+    // event row there and hidden_property_keys reads the newest one.
+    if (!isExperientialClickhouse()) {
+      const delRes = await dbQueryClickhouse(deleteQuery, [orgId, key]);
+      if (delRes.error) {
+        return delRes;
+      }
     }
 
     const insRes = await clickhouseDb.dbInsertClickhouse(

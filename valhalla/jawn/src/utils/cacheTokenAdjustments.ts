@@ -1,3 +1,4 @@
+import { isExperientialClickhouse } from "../lib/db/experientialClickhouse";
 /**
  * Hardcoded cache write token adjustments for orgs with missing data.
  *
@@ -14,6 +15,30 @@ import { DEFAULT_UUID } from "@helicone-package/llm-mapper/types";
 
 export const PTB_BILLING_FILTER = `is_passthrough_billing = true
           AND cache_reference_id = '${DEFAULT_UUID}'`;
+
+/**
+ * Pass-through billing spend per organization, in cost units (USD x 10^9).
+ * Callers append `AND ...` filters and `GROUP BY organization_id`.
+ *
+ * On Experiential's backend (CLICKHOUSE_BACKEND=experiential) ClickHouse is the
+ * request_response_rmt compatibility table, which has no
+ * `organization_ptb_spend` rollup: sum the rows, read FINAL so a row written
+ * twice counts once. On Helicone's own ClickHouse (before the move, and the
+ * rollback) keep reading the rollup: an all-org FINAL scan of
+ * request_response_rmt there would be the most expensive query on the cluster.
+ */
+export function ptbSpendSql(): string {
+  if (isExperientialClickhouse()) {
+    return `
+  SELECT toString(organization_id) as organization_id, sum(cost) as spend
+  FROM request_response_rmt FINAL
+  WHERE is_passthrough_billing = true`;
+  }
+  return `
+  SELECT toString(organization_id) as organization_id, sum(spend) as spend
+  FROM organization_ptb_spend_mv FINAL
+  WHERE true`;
+}
 
 export interface CacheTokenAdjustment {
   orgId: string;

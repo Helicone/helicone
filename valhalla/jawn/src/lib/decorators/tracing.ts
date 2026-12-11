@@ -76,8 +76,18 @@ export function TracedController<TError extends { statusCode?: number; code?: st
         try {
           const res = await original.apply(this, args);
           if (isError(res)) {
-            const e = (res as any).error as TError;
+            const raw = (res as any).error as TError | string;
             span.setTag("error", true);
+            // A controller that already formatted its error returns the string
+            // (and set its own status). Pass it through: formatting it again read
+            // `.message` off a string and every such error reached the caller as
+            // "undefined" (the HQL execute and download routes).
+            if (typeof raw === "string") {
+              span.setTag("error.type", "formatted");
+              span.setTag("error.message", raw);
+              return err(raw);
+            }
+            const e = raw;
             span.setTag("error.type", e?.code || "unknown");
             span.setTag("error.message", e?.message);
             // "this" is the Controller instance from TSOA

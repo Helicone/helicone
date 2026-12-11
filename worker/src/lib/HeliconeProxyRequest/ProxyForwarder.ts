@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { experientialLogEnv } from "../experiential/ExperientialLogSink";
 import { Provider } from "@helicone-package/llm-mapper/types";
 import { createClient } from "@supabase/supabase-js";
 import {
@@ -529,7 +530,8 @@ async function log(
     env.SUPABASE_SERVICE_ROLE_KEY
   );
   const db = new DBWrapper(env, auth);
-  const { data: orgData, error: orgError } = await db.getAuthParams();
+  // Logging a request already served: survives a Helicone database outage.
+  const { data: orgData, error: orgError } = await db.getAuthParamsForLogging();
   if (!orgData) {
     console.error(
       "Could not get org data for request w/ id: ",
@@ -554,6 +556,7 @@ async function log(
         )
       ),
       producer: new HeliconeProducer(env),
+      experiential: experientialLogEnv(env),
     },
     S3_ENABLED ?? env.S3_ENABLED ?? "true",
     proxyRequest?.requestWrapper.heliconeHeaders,

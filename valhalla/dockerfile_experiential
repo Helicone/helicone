@@ -1,0 +1,50 @@
+# jawn's REST API for Experiential's cluster (Porter on EKS).
+#
+# Build from the repository root:
+#   docker build -f valhalla/dockerfile_experiential -t jawn-experiential .
+#
+# Differs from valhalla/dockerfile on purpose:
+# - The REST API only. No SQS consumers (Experiential's ingest writes every
+#   request; jawn refuses to boot with SQS_ENABLED=true and
+#   CLICKHOUSE_BACKEND=experiential), no supervisord, and no prompt-security
+#   Python service (it ships with autostart=false in Helicone's image too).
+# - Multi-stage: build tools stay out of the runtime image; it runs as `node`.
+# - The environment contract is docs in valhalla/jawn/EXPERIENTIAL.md; no secret
+#   is baked into the image.
+
+FROM node:20.19.4-bookworm-slim AS build
+WORKDIR /usr/src/app
+COPY ./shared ./shared
+COPY ./packages ./packages
+COPY ./package.json ./package.json
+COPY ./yarn.lock ./yarn.lock
+WORKDIR /usr/src/app/valhalla/jawn
+COPY ./valhalla/jawn .
+RUN find . -name ".env*" -not -name ".env.example" -delete \
+    && yarn --frozen-lockfile --network-timeout 600000 \
+    && yarn build \
+    && yarn install --frozen-lockfile --production --ignore-scripts --prefer-offline --network-timeout 600000
+
+FROM node:20.19.4-bookworm-slim AS runtime
+# ffmpeg serves jawn's audio routes, as in Helicone's image; curl is the probe.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
+    && apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
+ENV FFMPEG_PATH=/usr/bin/ffmpeg \
+    FFPROBE_PATH=/usr/bin/ffprobe \
+    NODE_ENV=production \
+    PORT=8585 \
+    CLICKHOUSE_BACKEND=experiential \
+    HELICONE_BODY_STORE=experiential \
+    SQS_ENABLED=false
+WORKDIR /usr/src/app
+COPY --from=build --chown=node:node /usr/src/app /usr/src/app
+WORKDIR /usr/src/app/valhalla/jawn
+USER node
+EXPOSE 8585
+# Porter's own probes call the same path (GET /healthcheck answers 200 with no
+# dependency check, as Helicone's ALB used it).
+HEALTHCHECK --interval=10s --timeout=3s --start-period=30s --retries=6 \
+    CMD curl -fsS http://127.0.0.1:8585/healthcheck || exit 1
+CMD ["node", "dist/valhalla/jawn/src/index.js"]
