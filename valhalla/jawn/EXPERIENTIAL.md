@@ -122,6 +122,11 @@ worker's `isExperientialPostgres(env)`):
   @noble/hashes in the worker (Workers cannot compile WASM from bytes; a verification
   costs a few seconds of CPU once per key per cache period). A key hashed by pgsodium
   verifies here and the reverse (tested against libsodium).
+- **Datasets.** After a dataset row's body is stored at its dataset key (the S3 copy,
+  read back, or the ClickHouse fallback) and in `updateDatasetRequest`, jawn also sets
+  `helicone_dataset_row.request_response_body` to that `{"request", "response"}`
+  document, so Experiential's datasets carry it. The insert, the S3 writes and dataset
+  create, rename and delete are unchanged.
 - **Stripe.** `stripe.*` (stripe-sync-engine) was archived, not moved: the staff wallet
   pages read zero payments and no deposit series, and `POST /api/stripe/sync`
   acknowledges without writing.
