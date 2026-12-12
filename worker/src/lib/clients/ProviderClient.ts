@@ -11,6 +11,7 @@ import {
   isTargetAllowedForPin,
   pinnedTargetRejection,
 } from "../security/credentialPin";
+import { localProviderTargetAllowed } from "../security/localProviderTargets";
 
 export interface CallProps {
   headers: Headers;
@@ -133,9 +134,12 @@ export async function callProvider(props: CallProps): Promise<Response> {
 
   // Last line of defence for injected credentials: whatever routed us here,
   // a vault / BYOK key only goes to its provider's first-party origin.
+  // Preview only: the loopback mock origin a preview points both AI gateways
+  // at (localProviderTargets.ts; never in production, whatever the flag says).
   if (
     props.credentialPin &&
-    !isTargetAllowedForPin(props.credentialPin, targetUrl)
+    !isTargetAllowedForPin(props.credentialPin, targetUrl) &&
+    !localProviderTargetAllowed(props.env, targetUrl.origin)
   ) {
     console.warn(
       `[credential-pin] refusing ${props.credentialPin.source} key for provider "${props.credentialPin.providerName ?? "unknown"}" to ${targetUrl.origin}`
