@@ -20,6 +20,7 @@ export default defineWorkersConfig({
             EXPERIENTIAL_BILLING_BASE_URL: process.env.EXPERIENTIAL_PREVIEW_BASE_URL ?? "",
             EXPERIENTIAL_BILLING_KEY: process.env.EXPERIENTIAL_PREVIEW_KEY ?? "",
             EXPERIENTIAL_PREVIEW_ORG: process.env.EXPERIENTIAL_PREVIEW_ORG ?? "",
+            EXPERIENTIAL_PREVIEW_WIDTH: process.env.EXPERIENTIAL_PREVIEW_WIDTH ?? "5",
           },
           kvNamespaces: [
             "CACHE_KV",

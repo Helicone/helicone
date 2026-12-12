@@ -29,7 +29,8 @@ const TIMEOUT_MS = 5_000;
 // How long an isolate draws on one lease (Experiential's sweep releases a
 // lease nobody closed after this plus a 30-minute grace).
 export const LEASE_DRAW_MS = 55_000;
-// A lease asks for this many worst cases of the request in hand, so the
+// A lease asks for this many worst cases of the request in hand (or twice
+// the organization's requests in flight in this isolate, when more), so the
 // next requests of a busy isolate are admitted locally.
 export const LEASE_WORST_CASES = 8;
 // Refill in the background once a lease has less than this share left.
@@ -193,11 +194,17 @@ export class LeasePool {
           retired: false,
           closed: false,
         };
-        // A newer lease takes over: the older one drains and closes.
-        for (const old of this.leases.get(orgId) ?? []) {
+        // A newer lease takes over: the older ones drain and close. One with
+        // nothing in flight closes now, or its money would stay held until
+        // Experiential's sweep (a refill under load retires leases often).
+        const older = this.leases.get(orgId) ?? [];
+        this.leases.set(orgId, [...older, lease]);
+        for (const old of older) {
           old.retired = true;
+          void this.closeIfDone(orgId, old).catch((error) =>
+            console.warn(`wallet lease close failed for ${orgId}:`, error)
+          );
         }
-        this.leases.set(orgId, [...(this.leases.get(orgId) ?? []), lease]);
         return lease;
       }
       case "not_here":
@@ -220,12 +227,21 @@ export class LeasePool {
     }
   }
 
+  // What a lease asks for: enough for the organization's demand in this isolate.
+  private wantFor(orgId: string, worstNano: number): number {
+    let inflight = 0;
+    for (const lease of this.leases.get(orgId) ?? []) {
+      inflight += lease.inflight;
+    }
+    return worstNano * Math.max(LEASE_WORST_CASES, 2 * (inflight + 1));
+  }
+
   /** Admit a request against its worst case, locally when a lease covers it. */
   async reserve(orgId: string, worstNano: number): Promise<ReserveOutcome> {
     const lease = this.live(orgId);
     if (lease && lease.remainingNano >= worstNano) {
       const reservation = this.take(orgId, lease, worstNano);
-      if (lease.remainingNano < worstNano * LEASE_WORST_CASES * REFILL_SHARE) {
+      if (lease.remainingNano < this.wantFor(orgId, worstNano) * REFILL_SHARE) {
         void this.refill(orgId, worstNano);
       }
       return { kind: "reserved", reservation };
@@ -236,7 +252,7 @@ export class LeasePool {
     }
     if (opened.remainingNano < worstNano) {
       // Another request of this isolate drew the lease first: one more round trip.
-      const again = await this.open(orgId, worstNano * LEASE_WORST_CASES, worstNano);
+      const again = await this.open(orgId, this.wantFor(orgId, worstNano), worstNano);
       if ("kind" in again) {
         return again;
       }
@@ -251,7 +267,7 @@ export class LeasePool {
     if (pending) {
       return pending;
     }
-    const started = this.open(orgId, worstNano * LEASE_WORST_CASES, worstNano).finally(() =>
+    const started = this.open(orgId, this.wantFor(orgId, worstNano), worstNano).finally(() =>
       this.opening.delete(orgId)
     );
     this.opening.set(orgId, started);

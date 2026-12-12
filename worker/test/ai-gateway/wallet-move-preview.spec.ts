@@ -20,6 +20,9 @@ const base = (env as { EXPERIENTIAL_BILLING_BASE_URL?: string }).EXPERIENTIAL_BI
 const ORG = (env as { EXPERIENTIAL_PREVIEW_ORG?: string }).EXPERIENTIAL_PREVIEW_ORG ?? "";
 const run = base.includes(".preview.") && ORG !== "";
 const CREDIT_LINE = { limit: 0, enabled: false };
+// Requests in flight at once. The harness runs in workerd on one machine, whose
+// outbound connections to one host are few: wider batches queue there, not on the ledger.
+const WIDTH = Number((env as { EXPERIENTIAL_PREVIEW_WIDTH?: string }).EXPERIENTIAL_PREVIEW_WIDTH ?? "5") || 5;
 const NO_LINE = { allowNegativeBalance: false, creditLimit: 0 };
 
 async function until<T>(read: () => Promise<T>, done: (v: T) => boolean, ms = 120_000): Promise<T> {
@@ -31,7 +34,7 @@ async function until<T>(read: () => Promise<T>, done: (v: T) => boolean, ms = 12
   }
 }
 
-describe.skipIf(!run)("wallet move on a preview", () => {
+describe.skipIf(!run)("wallet move on a preview", { retry: 0 }, () => {
   it("moves with requests in flight, adds up to the cent, and undoes", { timeout: 600_000 }, async () => {
     const call = walletCaller(forwarderEnv(env));
     let now = Date.now();
@@ -48,20 +51,24 @@ describe.skipIf(!run)("wallet move on a preview", () => {
       await until(() => w.forwardMovements(ORG), (done: boolean) => done);
       expect(w.getMigrationState().forwardedMovements).toBe(1);
 
-      // 200 requests, 25 at a time, each admitted the way the worker does: the
+      // 200 requests, WIDTH at a time, each admitted the way the worker does: the
       // Durable Object first (an isolate that has not seen the move), which
       // answers wallet_moved, then Experiential's lease.
       let spentCents = 0;
       let failures = 0;
+      const kinds: Record<string, number> = {};
       const lines: Array<{ id: string; ms: number; cents: number }> = [];
-      for (let batch = 0; batch < 8; batch++) {
+      for (let batch = 0; batch < 200 / WIDTH; batch++) {
         const outcomes = await Promise.all(
-          Array.from({ length: 25 }, async (_, i) => {
-            const cents = 1 + ((batch * 25 + i) % 37);
+          Array.from({ length: WIDTH }, async (_, i) => {
+            const cents = 1 + ((batch * WIDTH + i) % 20); // within its 20-cent worst case
             const escrow = w.reserveCostInEscrow(ORG, `post-${batch}-${i}`, 20, CREDIT_LINE);
             if (escrow.error?.message !== WALLET_MOVED) return "no-moved";
             const admitted = await pool.reserve(ORG, 21 * NANO_PER_CENT);
-            if (admitted.kind !== "reserved") return admitted.kind;
+            if (admitted.kind !== "reserved") {
+              if (admitted.kind === "refused") console.log(`preview_move_refused ${admitted.message}`);
+              return admitted.kind;
+            }
             const id = randomUUID();
             const ms = Date.now();
             await pool.finish(admitted.reservation.escrowId, id, ms, cents * NANO_PER_CENT);
@@ -71,7 +78,9 @@ describe.skipIf(!run)("wallet move on a preview", () => {
           })
         );
         failures += outcomes.filter((o) => o !== "ok").length;
+        for (const o of outcomes) kinds[o] = (kinds[o] ?? 0) + 1;
       }
+      console.log(`preview_move_outcomes ${JSON.stringify(kinds)}`);
       expect(failures).toBe(0);
 
       // A retried line changes nothing.
@@ -122,7 +131,9 @@ describe.skipIf(!run)("wallet move on a preview", () => {
       );
       expect(finished.handoffAt).toBeNull();
       expect(w.getWalletState(ORG).balance * NANO_PER_CENT).toBe(expectedNano);
-      expect((await call(ORG, { op: "balance" })).status).toBe("not_here");
+      // Experiential's side forgets the wallet once its directory cache (15 s) expires.
+      const gone = await until(() => call(ORG, { op: "balance" }), (a) => a.status === "not_here", 60_000);
+      expect(gone.status).toBe("not_here");
       await w.ctx.storage.deleteAlarm();
     });
   });

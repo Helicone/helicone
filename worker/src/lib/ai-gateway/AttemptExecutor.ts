@@ -38,6 +38,11 @@ import {
   walletOnExperiential,
 } from "../experiential/walletLedger";
 
+// A request that meets a wallet in the middle of its move waits this long for
+// Experiential's side to take it (the opening's one forward), then fails.
+const MOVE_WAIT_ATTEMPTS = 10;
+const MOVE_WAIT_MS = 300;
+
 // Minimum balance (in cents) to allow optimistic execution without waiting for escrow
 const ALLOWABLE_BALANCE_TO_SKIP_CHECK = 450; // $4.50 in cents
 
@@ -573,12 +578,17 @@ export class AttemptExecutor {
         // The wallet moved while this isolate's home cache said otherwise.
         if (escrowResult.error.message === WALLET_MOVED) {
           markHome(orgId, true);
-          const moved = await this.reserveOnExperiential(orgId, worstCaseCost);
-          // Both sides say "the other": a move or undo in its first seconds.
-          return (
-            moved ??
-            err({ statusCode: 503, message: "The wallet is moving; retry the request" })
-          );
+          // Both sides can say "the other" for the moment between the wallet
+          // refusing escrows and Experiential booking its opening (one
+          // forward): wait it out instead of failing the request.
+          for (let attempt = 0; attempt < MOVE_WAIT_ATTEMPTS; attempt++) {
+            const moved = await this.reserveOnExperiential(orgId, worstCaseCost);
+            if (moved !== null) {
+              return moved;
+            }
+            await new Promise((resolve) => setTimeout(resolve, MOVE_WAIT_MS));
+          }
+          return err({ statusCode: 503, message: "The wallet is moving; retry the request" });
         }
         return err({
           statusCode: escrowResult.error.statusCode,

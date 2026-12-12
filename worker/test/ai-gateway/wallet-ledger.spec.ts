@@ -56,9 +56,11 @@ describe("wallet ledger client", () => {
   it("admits from one lease without a round trip per request", async () => {
     const ledger = new FakeLedger();
     const pool = new LeasePool(ledger.call);
-    for (let i = 0; i < LEASE_WORST_CASES / 2; i++) {
+    // Requests one after another (each finished before the next) stay local.
+    for (let i = 0; i < 20; i++) {
       const outcome = await pool.reserve(ORG, 1000);
-      expect(outcome.kind).toBe("reserved");
+      if (outcome.kind !== "reserved") throw new Error("not reserved");
+      await pool.cancel(outcome.reservation.escrowId);
     }
     expect(ledger.ops("lease")).toHaveLength(1);
     expect(ledger.ops("lease")[0]).toMatchObject({ want_nano: 8000, min_nano: 1000 });
@@ -149,5 +151,38 @@ describe("wallet ledger client", () => {
   it("refuses to call without configuration", async () => {
     const call = walletCaller({});
     await expect(call(ORG, { op: "balance" })).rejects.toThrow("not configured");
+  });
+});
+
+describe("lease sizing", () => {
+  it("grows the next lease with the requests in flight", async () => {
+    const ledger = new FakeLedger();
+    const pool = new LeasePool(ledger.call);
+    const held = [];
+    for (let i = 0; i < 12; i++) {
+      held.push(await pool.reserve(ORG, 1000));
+    }
+    expect(held.every((o) => o.kind === "reserved")).toBe(true);
+    const asks = ledger.ops("lease").map((op) => Number(op.want_nano));
+    expect(asks[0]).toBe(LEASE_WORST_CASES * 1000);
+    expect(Math.max(...asks)).toBeGreaterThan(LEASE_WORST_CASES * 1000);
+  });
+});
+
+describe("lease turnover", () => {
+  it("closes a retired lease with nothing in flight at once", async () => {
+    const ledger = new FakeLedger();
+    const pool = new LeasePool(ledger.call);
+    const first = await pool.reserve(ORG, 1000);
+    if (first.kind !== "reserved") throw new Error("not reserved");
+    await pool.cancel(first.reservation.escrowId);
+    // A bigger request misses: a new lease takes over and the idle one closes.
+    expect((await pool.reserve(ORG, 9000)).kind).toBe("reserved");
+    await new Promise((r) => setTimeout(r, 0));
+    const closed = ledger.ops("close").map((c) => c.lease_id);
+    expect(closed).toContain(first.reservation.leaseId);
+    // Every lease still open has something in flight or is the live one.
+    const open = pool.leaseState(ORG);
+    expect(open.filter((l) => l.retired && l.inflight === 0)).toHaveLength(0);
   });
 });
