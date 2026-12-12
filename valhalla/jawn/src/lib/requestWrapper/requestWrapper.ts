@@ -21,6 +21,9 @@ import {
   checkOrgProviderKeyOwnership,
   needsResellerTypeCheck,
 } from "../../../../../packages/common/providerKeys/orgProviderKeyOwnership";
+import { nodeArgon2 } from "../../../../../packages/common/proxyKeys/nodeArgon2";
+import { verifyProxyKey } from "../../../../../packages/common/proxyKeys/sodiumPwhash";
+import { isExperientialPostgres } from "../db/experientialPostgres";
 
 export const HELICONE_RATE_LIMITED_API_KEY_REGEX = [
   /^sk-helicone-rl-[a-z0-9]{7}-[a-z0-9]{7}-[a-z0-9]{7}-[a-z0-9]{7}$/,
@@ -611,13 +614,27 @@ export async function getProviderKeyFromProxy(
     }
   }
 
-  const verified = await dbExecute<{ result: boolean }>(
-    `SELECT verify_helicone_proxy_key($1, $2) as result`,
-    [proxyKey, storedProxyKey.data?.[0]?.helicone_proxy_key ?? ""]
-  );
+  if (isExperientialPostgres()) {
+    // No pgsodium on Experiential's Postgres: verify the stored libsodium hash
+    // in the app, and require an actual match.
+    if (
+      !(await verifyProxyKey(
+        proxyKey,
+        storedProxyKey.data?.[0]?.helicone_proxy_key,
+        nodeArgon2
+      ))
+    ) {
+      return err("Proxy key not verified");
+    }
+  } else {
+    const verified = await dbExecute<{ result: boolean }>(
+      `SELECT verify_helicone_proxy_key($1, $2) as result`,
+      [proxyKey, storedProxyKey.data?.[0]?.helicone_proxy_key ?? ""]
+    );
 
-  if (verified.error || !verified.data) {
-    return err("Proxy key not verified");
+    if (verified.error || !verified.data) {
+      return err("Proxy key not verified");
+    }
   }
 
   const providerKey = await dbExecute<{

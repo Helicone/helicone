@@ -20,6 +20,9 @@ import { SupabaseClient } from "@supabase/supabase-js";
 import { hashAuth } from "../../../../lib/db/hash";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
 import { authenticateBearer } from "./common";
+import { authUsersTable, isExperientialPostgres } from "../../../../lib/db/experientialPostgres";
+import { nodeArgon2 } from "../../../../../../../packages/common/proxyKeys/nodeArgon2";
+import { verifyProxyKey } from "../../../../../../../packages/common/proxyKeys/sodiumPwhash";
 
 const kvCache = new KVCache(10 * 1000); // 10 seconds
 
@@ -231,13 +234,30 @@ export class SupabaseConnector {
       return err("Proxy key not found in storedProxyKey");
     }
 
-    const verified = await (this.client.rpc as any)("verify_helicone_proxy_key", {
-      api_key: proxyKey,
-      stored_hashed_key: storedProxyKey.data.helicone_proxy_key,
-    });
+    if (isExperientialPostgres()) {
+      // No pgsodium on Experiential's Postgres: verify the stored libsodium
+      // hash in the app.
+      if (
+        !(await verifyProxyKey(
+          proxyKey,
+          storedProxyKey.data.helicone_proxy_key,
+          nodeArgon2
+        ))
+      ) {
+        return err("Proxy key not verified");
+      }
+    } else {
+      const verified = await (this.client.rpc as any)(
+        "verify_helicone_proxy_key",
+        {
+          api_key: proxyKey,
+          stored_hashed_key: storedProxyKey.data.helicone_proxy_key,
+        }
+      );
 
-    if (verified.error || !verified.data) {
-      return err("Proxy key not verified");
+      if (verified.error || !verified.data) {
+        return err("Proxy key not verified");
+      }
     }
 
     return ok({
@@ -394,7 +414,7 @@ export class SupabaseAuthWrapper implements HeliconeAuthClient {
   }
   async getUserByEmail(email: string): HeliconeUserResult {
     const getUserIdQuery = `
-      SELECT id FROM auth.users WHERE email = $1 LIMIT 1
+      SELECT id FROM ${authUsersTable()} WHERE email = $1 LIMIT 1
     `;
     let { data: userId, error: userIdError } = await dbExecute<{ id: string }>(
       getUserIdQuery,

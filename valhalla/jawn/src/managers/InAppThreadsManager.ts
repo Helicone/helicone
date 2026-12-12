@@ -6,6 +6,7 @@ import OpenAI from "openai";
 import { SlackService } from "../services/SlackService";
 import { MessageAttachment } from "@slack/web-api";
 import { uuid } from "uuidv4";
+import { authUsersTable } from "../lib/db/experientialPostgres";
 
 // Initialize Slack service on module load
 const slackService = SlackService.getInstance();
@@ -225,7 +226,7 @@ export class InAppThreadsManager extends BaseManager {
     }
     const slackService = SlackService.getInstance();
     const userEmailResult= await dbExecute<{ email: string }>(
-      `SELECT email FROM auth.users WHERE id = $1`,
+      `SELECT email FROM ${authUsersTable()} WHERE id = $1`,
       [this.authParams.userId]
     );
     if (userEmailResult.error) {

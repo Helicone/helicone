@@ -191,6 +191,57 @@ describe("negative caching of vault lookups", () => {
 });
 
 describe("proxy key resolution", () => {
+  // libsodium crypto_pwhash_str(key, 1, 8192), NUL-padded and hex-encoded as
+  // pgsodium stores it (cheap parameters so the test stays fast).
+  const LIBSODIUM_HASH =
+    "246172676f6e32696424763d3139246d3d382c743d312c703d3124776b6a4677584766303068336e366c7939795575395124793134755442334d4a323461746b786565552f2f58653938644f6c43474a477a75504d72656a5939555959" +
+    "00".repeat(39);
+
+  function experientialTables(hash: string) {
+    return {
+      helicone_proxy_keys: {
+        data: {
+          id: PROXY_KEY_ID,
+          org_id: "org-1",
+          provider_key_id: "pk-1",
+          helicone_proxy_key: hash,
+        },
+        error: null,
+      },
+      helicone_proxy_key_limits: { data: [], error: null },
+      decrypted_provider_keys_v2: {
+        data: {
+          id: "pk-1",
+          decrypted_provider_key: "sk-provider",
+          provider_name: "openai",
+          config: null,
+        },
+        error: null,
+      },
+    };
+  }
+
+  it("verifies the stored libsodium hash in the worker on POSTGRES_BACKEND=experiential", async () => {
+    const client = fakeSupabase(experientialTables(LIBSODIUM_HASH), []);
+    const rpc = vi.fn(client.rpc);
+    client.rpc = rpc;
+    const experientialEnv = { ...env, POSTGRES_BACKEND: "experiential" };
+    const verified = await getProviderKeyFromProxy(
+      PROXY_AUTH,
+      experientialEnv,
+      client as never
+    );
+    expect(verified.error).toBeNull();
+    expect(rpc).not.toHaveBeenCalled();
+
+    const forged = await getProviderKeyFromProxy(
+      PROXY_AUTH.replace("abcdefg", "abcdefh"),
+      experientialEnv,
+      client as never
+    );
+    expect(forged.error).toBe("Proxy key not verified");
+  });
+
   it("only accepts a provider key from the proxy key's own organization", async () => {
     const calls: Call[] = [];
     const client = fakeSupabase(

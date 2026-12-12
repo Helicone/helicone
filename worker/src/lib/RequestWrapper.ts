@@ -45,6 +45,19 @@ import {
   ValidRequestBody,
 } from "../RequestBodyBuffer/IRequestBodyBuffer";
 import { RequestBodyBufferBuilder } from "../RequestBodyBuffer/RequestBodyBufferBuilder";
+import { verifyProxyKey } from "../../../packages/common/proxyKeys/sodiumPwhash";
+import { workerArgon2 } from "./util/proxyKeyArgon2";
+
+/** POSTGRES_BACKEND=experiential: Experiential's compatibility PostgREST. */
+export function isExperientialPostgres(
+  env: Pick<Env, "POSTGRES_BACKEND">
+): boolean {
+  const value = env.POSTGRES_BACKEND ?? "helicone";
+  if (value !== "helicone" && value !== "experiential") {
+    throw new Error(`Unknown POSTGRES_BACKEND: ${value}`);
+  }
+  return value === "experiential";
+}
 
 export type RequestHandlerType =
   | "proxy_only"
@@ -398,8 +411,7 @@ export class RequestWrapper {
       estimatedTokens === null ||
       (handler === HeliconeTokenLimitExceptionHandler.Fallback
         ? false // Never skip for Fallback - always try to apply it
-        : tokenLimit === null ||
-          estimatedTokens <= tokenLimit);
+        : tokenLimit === null || estimatedTokens <= tokenLimit);
 
     if (shouldSkip) {
       return;
@@ -408,10 +420,18 @@ export class RequestWrapper {
     let modifiedBody: ValidRequestBody | undefined;
     switch (handler) {
       case HeliconeTokenLimitExceptionHandler.Truncate:
-        modifiedBody = applyTruncateStrategy(parsedBody, primaryModel, tokenLimit);
+        modifiedBody = applyTruncateStrategy(
+          parsedBody,
+          primaryModel,
+          tokenLimit
+        );
         break;
       case HeliconeTokenLimitExceptionHandler.MiddleOut:
-        modifiedBody = applyMiddleOutStrategy(parsedBody, primaryModel, tokenLimit);
+        modifiedBody = applyMiddleOutStrategy(
+          parsedBody,
+          primaryModel,
+          tokenLimit
+        );
         break;
       case HeliconeTokenLimitExceptionHandler.Fallback:
         modifiedBody = applyFallbackStrategy(
@@ -939,8 +959,7 @@ export async function getProviderKeyFromPortalKey(
   // reseller_id is not in the generated types, so read it defensively.
   const orgId = organization.data.id;
   const resellerId =
-    (organization.data as { reseller_id?: string | null }).reseller_id ??
-    null;
+    (organization.data as { reseller_id?: string | null }).reseller_id ?? null;
   const providerKeyOrgId = providerKeyId.data?.org_id ?? null;
   let resellerOrganizationType: string | null = null;
   if (needsResellerTypeCheck({ orgId, resellerId, providerKeyOrgId })) {
@@ -1036,14 +1055,28 @@ export async function getProviderKeyFromProxy(
     return err(`Error fetching proxy key limits: ${limits.error.message}`);
   }
 
-  // @ts-ignore - RPC function not included in generated database types
-  const verified = await supabaseClient.rpc("verify_helicone_proxy_key", {
-    api_key: proxyKey,
-    stored_hashed_key: storedProxyKey.data.helicone_proxy_key,
-  });
+  if (isExperientialPostgres(env)) {
+    // No pgsodium behind Experiential's compatibility PostgREST: verify the
+    // stored libsodium hash here (cached by getProviderKeyFromProxyCache).
+    if (
+      !(await verifyProxyKey(
+        proxyKey,
+        storedProxyKey.data.helicone_proxy_key,
+        workerArgon2
+      ))
+    ) {
+      return err("Proxy key not verified");
+    }
+  } else {
+    // @ts-ignore - RPC function not included in generated database types
+    const verified = await supabaseClient.rpc("verify_helicone_proxy_key", {
+      api_key: proxyKey,
+      stored_hashed_key: storedProxyKey.data.helicone_proxy_key,
+    });
 
-  if (verified.error || !verified.data) {
-    return err("Proxy key not verified");
+    if (verified.error || !verified.data) {
+      return err("Proxy key not verified");
+    }
   }
 
   // The provider key must belong to the same organization as the proxy key.

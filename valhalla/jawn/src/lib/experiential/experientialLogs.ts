@@ -243,7 +243,7 @@ export async function sendExperientialLog(
   }
   // Text, not jsonb: jsonb refuses a \u0000 inside a body (review 1b W8).
   const parked = await sql(
-    `INSERT INTO public.experiential_log_outbox (organization_id, request_id, payload_text)
+    `INSERT INTO experiential_log_outbox (organization_id, request_id, payload_text)
      VALUES ($1, $2, $3)`,
     [organizationId, log.request_id, JSON.stringify(log)],
   );
@@ -324,12 +324,12 @@ export async function drainExperientialOutbox(
 ): Promise<number> {
   const claimed = await sql<ClaimedRow>(
     `WITH due AS (
-       SELECT id FROM public.experiential_log_outbox
+       SELECT id FROM experiential_log_outbox
         WHERE next_attempt_at <= now()
         ORDER BY next_attempt_at, id
         LIMIT $1
         FOR UPDATE SKIP LOCKED)
-     UPDATE public.experiential_log_outbox o
+     UPDATE experiential_log_outbox o
         SET next_attempt_at = now() + make_interval(secs => $2), attempts = o.attempts + 1
        FROM due WHERE o.id = due.id
      RETURNING o.id::text AS id, coalesce(o.payload_text, o.payload::text) AS payload, o.attempts`,
@@ -375,7 +375,7 @@ export async function drainExperientialOutbox(
   await settle(rows);
   if (done.length > 0) {
     await sql(
-      `DELETE FROM public.experiential_log_outbox WHERE id = ANY($1::bigint[])`,
+      `DELETE FROM experiential_log_outbox WHERE id = ANY($1::bigint[])`,
       [done],
     );
   }
@@ -385,14 +385,14 @@ export async function drainExperientialOutbox(
         `experiential_log_dead request_id=${row.payload.request_id} attempts=${row.attempts}`,
       );
       await sql(
-        `UPDATE public.experiential_log_outbox SET next_attempt_at = 'infinity'
+        `UPDATE experiential_log_outbox SET next_attempt_at = 'infinity'
           WHERE id = $1::bigint`,
         [row.id],
       );
       continue;
     }
     await sql(
-      `UPDATE public.experiential_log_outbox
+      `UPDATE experiential_log_outbox
           SET next_attempt_at = now() + make_interval(secs => $2)
         WHERE id = $1::bigint`,
       [row.id, outboxBackoffSeconds(row.attempts)],

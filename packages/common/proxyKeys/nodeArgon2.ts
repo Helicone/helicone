@@ -1,0 +1,22 @@
+/**
+ * The Argon2 primitive for Node (jawn, web): hash-wasm, compiled once per
+ * process. Not for the Cloudflare worker, which cannot compile WASM from bytes
+ * (worker/src/lib/util/proxyKeyArgon2.ts uses @noble/hashes instead).
+ */
+import { argon2i, argon2id } from "hash-wasm";
+import { Argon2Function } from "./sodiumPwhash";
+
+export const nodeArgon2: Argon2Function = async (password, salt, params) => {
+  const options = {
+    password,
+    salt,
+    iterations: params.iterations,
+    memorySize: params.memoryKiB,
+    parallelism: params.parallelism,
+    hashLength: params.hashLength,
+    outputType: "binary" as const,
+  };
+  return params.variant === "argon2id"
+    ? await argon2id(options)
+    : await argon2i(options);
+};

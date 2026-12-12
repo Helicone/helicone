@@ -1,5 +1,7 @@
 import { NotificationResponseMessage } from "pg-protocol/dist/messages";
-import { HELICONE_DB } from "../lib/shared/db/pgpClient";
+import { HELICONE_DB, HELICONE_PGP } from "../lib/shared/db/pgpClient";
+import { listenDatabaseUrl } from "../lib/db/experientialPostgres";
+import { SecretManager } from "@helicone-package/secrets/SecretManager";
 import { websocketListeners } from "./controlPlane";
 import { dbExecute } from "../lib/shared/db/dbExecute";
 import { getKeys } from "./managers/keys";
@@ -11,9 +13,18 @@ interface BroadcastPayload {
   op: "INSERT" | "UPDATE" | "DELETE";
 }
 
-// LISTEN to connected_gateways
+// LISTEN to connected_gateways. On Experiential's Postgres the SQL pool may be
+// a transaction pooler, which drops LISTEN, so the listener holds its own
+// session-mode connection (DATABASE_LISTEN_URL).
 export const startDBListener = async () => {
-  const client = await HELICONE_DB.connect();
+  const listenUrl = listenDatabaseUrl();
+  const poolUrl = SecretManager.getSecret("SUPABASE_DATABASE_URL", "DATABASE_URL");
+  // A session-mode pool URL can carry LISTEN itself; only a different URL
+  // needs its own database object.
+  const client =
+    listenUrl && listenUrl !== poolUrl
+      ? await HELICONE_PGP({ connectionString: listenUrl }).connect()
+      : await HELICONE_DB.connect();
   await client.client
     .on("notification", async (message: NotificationResponseMessage) => {
       const payload: BroadcastPayload = JSON.parse(message.payload);

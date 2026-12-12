@@ -2,6 +2,7 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { dbExecute, dbQueryClickhouse } from "../../lib/api/db/dbExecute";
 import { ok } from "@/packages/common/result";
+import { authUsersTable } from "@/lib/api/db/experientialPostgres";
 
 export async function getModelUsageOverTime() {
   const LastMonthStatsQuery = `
@@ -16,7 +17,7 @@ WHERE created_at > now() - INTERVAL '1 month'
 SELECT
   COUNT(DISTINCT u.id) AS count
 FROM
-  auth.users u
+  ${authUsersTable()} u
 `;
 
   const getTotalRequestCountQuery = `

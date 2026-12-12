@@ -2,6 +2,7 @@ import { Json } from "../../lib/db/database.types";
 import { AuthParams } from "../../packages/common/auth/types";
 import { dbExecute, dbQueryClickhouse } from "../../lib/shared/db/dbExecute";
 import { S3Client } from "../../lib/shared/db/s3Client";
+import { isExperientialPostgres } from "../../lib/db/experientialPostgres";
 import {
   Result,
   err,
@@ -80,14 +81,15 @@ export class HeliconeDatasetManager extends BaseManager {
     datasetIds?: string[];
   }): Promise<Result<HeliconeDataset[], string>> {
     let sql = `
-      SELECT 
+      SELECT
         hd.*,
-        COUNT(hdr.id) AS requests_count
-      FROM 
+        -- A correlated count rather than GROUP BY hd.id: on the Experiential compatibility
+        -- views there is no primary key to group the rest by.
+        (SELECT COUNT(hdr.id) FROM helicone_dataset_row hdr
+          WHERE hdr.dataset_id = hd.id
+            AND hdr.organization_id = hd.organization) AS requests_count
+      FROM
         helicone_dataset hd
-      LEFT JOIN 
-        helicone_dataset_row hdr ON hd.id = hdr.dataset_id
-          AND hdr.organization_id = hd.organization
       WHERE
         hd.organization = $1
         AND hd.dataset_type = 'helicone'
@@ -102,7 +104,6 @@ export class HeliconeDatasetManager extends BaseManager {
     }
 
     sql += `
-      GROUP BY hd.id
       ORDER BY hd.created_at DESC
     `;
 
@@ -230,7 +231,47 @@ export class HeliconeDatasetManager extends BaseManager {
 
     if (s3result.error) return err(s3result.error);
 
-    return ok(null);
+    return await this.recordDatasetRowBody(datasetId, requestId, updatedData);
+  }
+
+  /**
+   * On Experiential's Postgres (POSTGRES_BACKEND=experiential) the dataset row
+   * also carries the body document stored at its dataset key, so Experiential's
+   * datasets serve it without S3. On Helicone's Postgres this does nothing.
+   */
+  private async recordDatasetRowBody(
+    datasetId: string,
+    rowId: string,
+    document: string
+  ): Promise<Result<null, string>> {
+    if (!isExperientialPostgres()) {
+      return ok(null);
+    }
+    const result = await dbExecute(
+      `update helicone_dataset_row set request_response_body = $1::jsonb
+       where id = $2 and dataset_id = $3 and organization_id = $4`,
+      [document, rowId, datasetId, this.authParams.organizationId]
+    );
+    return result.error ? err(result.error) : ok(null);
+  }
+
+  /** The document stored at a dataset key (read back after an S3 copy). */
+  private async readDatasetBody(key: string): Promise<Result<string, string>> {
+    const signedUrl = await this.s3Client.getSignedUrl(key);
+    if (signedUrl.error || !signedUrl.data) {
+      return err(signedUrl.error ?? "Failed to sign the dataset body URL");
+    }
+    try {
+      const response = await fetch(signedUrl.data);
+      if (!response.ok) {
+        return err(`Failed to read the dataset body: ${response.status}`);
+      }
+      const text = await response.text();
+      JSON.parse(text); // a body that is not JSON must not reach the jsonb column
+      return ok(text);
+    } catch (error) {
+      return err(`Failed to read the dataset body: ${error}`);
+    }
   }
 
   private async addRequests(
@@ -305,7 +346,26 @@ export class HeliconeDatasetManager extends BaseManager {
               row.origin_request_id,
               newKey
             );
-            return fallbackResult;
+            if (fallbackResult.error !== null) {
+              return fallbackResult;
+            }
+            return await this.recordDatasetRowBody(
+              datasetId,
+              row.id,
+              fallbackResult.data
+            );
+          }
+
+          if (isExperientialPostgres()) {
+            const stored = await this.readDatasetBody(newKey);
+            if (stored.error !== null) {
+              return stored;
+            }
+            return await this.recordDatasetRowBody(
+              datasetId,
+              row.id,
+              stored.data
+            );
           }
 
           return copyResult;
@@ -367,7 +427,8 @@ export class HeliconeDatasetManager extends BaseManager {
         return err(`Failed to store request body: ${storeResult.error}`);
       }
 
-      return ok("Success");
+      // The stored document (recorded on the row on Experiential's Postgres).
+      return ok(bodyData);
     } catch (error) {
       return err(`Failed to fetch and store request body: ${error}`);
     }

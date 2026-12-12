@@ -3,6 +3,7 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import { dbExecute, dbQueryClickhouse } from "../../lib/api/db/dbExecute";
 import { Result } from "@/packages/common/result";
 import { withAdminAuth } from "../../lib/api/handlerWrappers";
+import { authUsersTable } from "@/lib/api/db/experientialPostgres";
 
 type CountOverTime = {
   count_step: number;
@@ -69,7 +70,7 @@ ORDER BY (date_trunc('day'::text, request_created_at)) DESC;
       date_trunc('day', u.created_at) AS day,
       COUNT(u.id) AS new_users
     FROM
-      auth.users u
+      ${authUsersTable()} u
     GROUP BY
       date_trunc('day', u.created_at)
   )
@@ -93,7 +94,7 @@ SELECT
 date_trunc('day', u.created_at) AS time_step,
 COUNT(u.id) AS count_step
 FROM
-  auth.users u
+  ${authUsersTable()} u
 GROUP BY
   date_trunc('day', u.created_at)
 ORDER BY
@@ -104,7 +105,7 @@ SELECT
 date_trunc('month', u.created_at) AS time_step,
 COUNT(u.id) AS count_step
 FROM
-  auth.users u
+  ${authUsersTable()} u
 GROUP BY
   date_trunc('month', u.created_at)
 ORDER BY
@@ -115,7 +116,7 @@ SELECT
 date_trunc('week', u.created_at) AS time_step,
 COUNT(u.id) AS count_step
 FROM
-  auth.users u
+  ${authUsersTable()} u
 GROUP BY
   date_trunc('week', u.created_at)
 ORDER BY
@@ -126,7 +127,7 @@ SELECT
     DATE_TRUNC('month', u.created_at) AS time_step,
     COUNT(DISTINCT CASE WHEN u.last_sign_in_at >= DATE_TRUNC('month', u.created_at) + INTERVAL '1 month' THEN u.id END)::float / COUNT(DISTINCT u.id)::float AS rate
 FROM
-    auth.users u
+    ${authUsersTable()} u
 WHERE
     u.last_sign_in_at - u.created_at > INTERVAL '1 day'
 GROUP BY 
@@ -140,7 +141,7 @@ SELECT
     DATE_TRUNC('week', u.created_at) AS time_step,
     COUNT(DISTINCT CASE WHEN u.last_sign_in_at >= DATE_TRUNC('week', u.created_at) + INTERVAL '1 week' THEN u.id END)::float / COUNT(DISTINCT u.id)::float AS rate
 FROM
-    auth.users u
+    ${authUsersTable()} u
 WHERE
     u.last_sign_in_at - u.created_at > INTERVAL '1 day'
 GROUP BY 
@@ -154,7 +155,7 @@ SELECT
     DATE_TRUNC('month', u.created_at) AS time_step,
     COUNT(DISTINCT CASE WHEN u.last_sign_in_at < DATE_TRUNC('month', u.created_at) + INTERVAL '1 month' THEN u.id END)::float / COUNT(DISTINCT u.id)::float AS rate
 FROM
-    auth.users u
+    ${authUsersTable()} u
 WHERE
     u.last_sign_in_at - u.created_at > INTERVAL '1 day'
 GROUP BY 
@@ -168,7 +169,7 @@ SELECT
     DATE_TRUNC('week', u.created_at) AS time_step,
     COUNT(DISTINCT CASE WHEN u.last_sign_in_at < DATE_TRUNC('week', u.created_at) + INTERVAL '1 week' THEN u.id END)::float / COUNT(DISTINCT u.id)::float AS rate
 FROM
-    auth.users u
+    ${authUsersTable()} u
 WHERE
     u.last_sign_in_at - u.created_at > INTERVAL '1 day'
 GROUP BY 
@@ -182,7 +183,7 @@ SELECT
     DATE_TRUNC('week', u.created_at) AS time_step,
     COUNT(DISTINCT CASE WHEN u.last_sign_in_at < DATE_TRUNC('week', u.created_at) + INTERVAL '1 week' THEN u.id END)::float / COUNT(DISTINCT u.id)::float AS rate
 FROM
-    auth.users u
+    ${authUsersTable()} u
 WHERE 
     u.last_sign_in_at - u.created_at < INTERVAL '1 day'
 GROUP BY 

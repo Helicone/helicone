@@ -3,6 +3,7 @@ import { err, ok, Result } from "../../packages/common/result";
 import { COST_PRECISION_MULTIPLIER } from "@helicone-package/cost/costCalc";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
 import { clickhouseDb } from "../../lib/db/ClickhouseWrapper";
+import { isExperientialPostgres } from "../../lib/db/experientialPostgres";
 import { PTB_BILLING_FILTER } from "../../utils/cacheTokenAdjustments";
 
 interface TimeSeriesDataPoint {
@@ -67,6 +68,11 @@ export class AdminWalletAnalyticsManager extends BaseManager {
     tokenUsageProductId: string,
     granularity: TimeGranularity
   ): Promise<Result<TimeSeriesDataPoint[], string>> {
+    // stripe.* (stripe-sync-engine) was archived, not moved to Experiential's
+    // Postgres: no deposits to chart there.
+    if (isExperientialPostgres()) {
+      return ok([]);
+    }
     try {
       // Convert dates to epoch seconds (bigint)
       const startEpoch = Math.floor(startDate.getTime() / 1000);
