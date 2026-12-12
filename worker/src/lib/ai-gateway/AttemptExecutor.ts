@@ -30,6 +30,13 @@ import {
   PTB_ENABLED_FEATURE,
 } from "../../../../packages/common/billing/ptbAccess";
 import { redactSecretsFromUrl } from "../security/redact";
+import { WALLET_MOVED } from "../durable-objects/Wallet";
+import {
+  leasePool,
+  markHome,
+  NANO_PER_CENT,
+  walletOnExperiential,
+} from "../experiential/walletLedger";
 
 // Minimum balance (in cents) to allow optimistic execution without waiting for escrow
 const ALLOWABLE_BALANCE_TO_SKIP_CHECK = 450; // $4.50 in cents
@@ -121,6 +128,20 @@ export class AttemptExecutor {
           props.traceContext
         )
       : null;
+    // A moved wallet admits on Experiential's ledger: a lease this isolate
+    // holds answers locally, so the request waits for it (never optimistic).
+    if (await walletOnExperiential(this.env.WALLET_KV, props.orgId)) {
+      const admitted = await this.reserveEscrowAndGetId(props);
+      if (walletSpanId) {
+        this.tracer.setTag(walletSpanId, "execution_mode", "experiential_lease");
+        this.tracer.finishSpan(walletSpanId);
+      }
+      if (admitted.error) {
+        return err(admitted.error);
+      }
+      return ok({ pendingEscrow: Promise.resolve(admitted) });
+    }
+
     const walletKVSync = new WalletKVSync(this.env.WALLET_KV, props.orgId);
 
     const pendingEscrow = this.reserveEscrowAndGetId(props);
@@ -529,6 +550,12 @@ export class AttemptExecutor {
     }
 
     try {
+      if (await walletOnExperiential(this.env.WALLET_KV, orgId)) {
+        const here = await this.reserveOnExperiential(orgId, worstCaseCost);
+        if (here !== null) {
+          return here;
+        }
+      }
       const walletId = this.env.WALLET.idFromName(orgId);
       const walletStub = this.env.WALLET.get(walletId);
 
@@ -543,6 +570,16 @@ export class AttemptExecutor {
       );
 
       if (isErr(escrowResult)) {
+        // The wallet moved while this isolate's home cache said otherwise.
+        if (escrowResult.error.message === WALLET_MOVED) {
+          markHome(orgId, true);
+          const moved = await this.reserveOnExperiential(orgId, worstCaseCost);
+          // Both sides say "the other": a move or undo in its first seconds.
+          return (
+            moved ??
+            err({ statusCode: 503, message: "The wallet is moving; retry the request" })
+          );
+        }
         return err({
           statusCode: escrowResult.error.statusCode,
           message: escrowResult.error.message,
@@ -558,7 +595,36 @@ export class AttemptExecutor {
     }
   }
 
+  // The worst case is held in cents, exactly as the wallet's escrow holds it,
+  // plus the wallet's one-cent minimum reserve. Null: the wallet is not on
+  // Experiential's ledger (handed back), so Helicone's wallet decides.
+  private async reserveOnExperiential(
+    orgId: string,
+    worstCaseCents: number
+  ): Promise<Result<
+    { escrowId: string },
+    { statusCode?: number; message: string }
+  > | null> {
+    const pool = leasePool(this.env);
+    const worstNano = Math.ceil((worstCaseCents + 1) * NANO_PER_CENT);
+    const outcome = await pool.reserve(orgId, worstNano);
+    switch (outcome.kind) {
+      case "reserved":
+        return ok({ escrowId: outcome.reservation.escrowId });
+      case "refused":
+        return err({ statusCode: outcome.statusCode, message: outcome.message });
+      case "not_here":
+        markHome(orgId, false);
+        return null;
+    }
+  }
+
   private async cancelEscrow(escrowId: string, orgId: string): Promise<void> {
+    const pool = leasePool(this.env);
+    if (pool.isOurs(escrowId)) {
+      await pool.cancel(escrowId);
+      return;
+    }
     try {
       const walletId = this.env.WALLET.idFromName(orgId);
       const walletStub = this.env.WALLET.get(walletId);

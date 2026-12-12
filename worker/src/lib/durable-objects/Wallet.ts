@@ -28,10 +28,8 @@ const FORWARD_INTERVAL_MS = 5 * 1000;
 const FORWARD_BATCH = 100;
 // Experiential reports nano-USD; the wallet counts scaled cents (10^10 per cent).
 const NANO_TO_UNITS = 1000;
-// 500 units is half a nano-USD: the smallest debit Experiential books as 1 nano.
-const HALF_NANO_UNITS = 500;
-// A handed-off wallet re-reads Experiential's balance at least this often.
-const REFRESH_INTERVAL_MS = 15 * 1000;
+// An escrow request to a moved wallet is answered with this message (409).
+export const WALLET_MOVED = "wallet_moved";
 const TOPOFF_DUE_KEY = "topoff_due_at";
 const DISPUTE_RELEASE_STATUSES = ["won", "warning_closed", "charge_refunded"];
 export const SYNC_STALENESS_THRESHOLD = 60_000; // 1min
@@ -72,23 +70,24 @@ export interface WalletState {
   migration: WalletMigrationState;
 }
 
-// The handoff of this wallet to Experiential's credit ledger, with no
-// interruption: nothing is frozen and no request is refused. At handoffAt the
-// wallet records its balance (credits minus debits; open escrows are not spent
-// yet) and queues it as the opening. From then on every money movement is ALSO
-// queued (forward_queue) and forwarded to Experiential in order, exactly once,
-// by the alarm: Experiential's ledger is the authority, this wallet a mirror
-// that keeps serving and caps its admissions by the balance Experiential last
-// reported (remoteAvailableUnits). All *Units fields are scaled cents
-// (SCALE_FACTOR); balance and the other WalletState fields are cents.
+// The move of this wallet onto Experiential's balance ledger, with no
+// interruption. At handoffAt the wallet sends its balance less every open
+// escrow as the opening and keeps only those escrows: from then on new
+// requests are admitted, settled and topped off on Experiential's ledger
+// (experiential/walletLedger.ts), and this object answers wallet_moved to an
+// escrow request. An escrow open at the move finishes here and forwards what
+// it did not spend (escrow_return) or its overrun (debit). Stripe events that
+// still reach this object are forwarded as purchase, refund, dispute and
+// dispute_won movements, never booked here. Once the escrows have drained the
+// wallet holds nothing. All *Units fields are scaled cents (SCALE_FACTOR).
 export interface WalletMigrationState {
   handoffAt: number | null;
   handoffBalanceUnits: number | null;
   pendingMovements: number;
-  pendingDebitUnits: number;
   forwardedMovements: number;
   deadLetterMovements: number;
-  remoteAvailableUnits: number | null;
+  openEscrowUnits: number;
+  returning: boolean;
   lastForwardError: string | null;
 }
 
@@ -99,6 +98,7 @@ export type MovementKind =
   | "refund"
   | "dispute"
   | "dispute_won"
+  | "escrow_return"
   | "closing";
 
 export interface PurchasedCredits {
@@ -214,12 +214,11 @@ export class Wallet extends DurableObject<Env> {
         handoff_at INTEGER NOT NULL,
         balance_units INTEGER NOT NULL,
         carry_debt INTEGER NOT NULL DEFAULT 0,
-        remote_available_units INTEGER,
+        remote_available_units INTEGER, -- unused since the move to the balance ledger
         last_forward_error TEXT
       );
-      -- Money movements after the handoff, forwarded in seq order. Debits are
-      -- coalesced into the one open row (open = 1) until the alarm closes it,
-      -- so a resent movement always carries the same amount. forwarded: 0
+      -- Money movements after the move, forwarded in seq order (open is
+      -- unused since the move to the balance ledger). forwarded: 0
       -- pending, 1 booked by Experiential, 2 refused for good (dead letter:
       -- counted in the state, logged, and the queue moves on past it).
       CREATE TABLE IF NOT EXISTS forward_queue (
@@ -267,7 +266,6 @@ export class Wallet extends DurableObject<Env> {
     handoff_at: number;
     balance_units: number;
     carry_debt: number;
-    remote_available_units: number | null;
     last_forward_error: string | null;
   } | null {
     return (
@@ -276,10 +274,9 @@ export class Wallet extends DurableObject<Env> {
           handoff_at: number;
           balance_units: number;
           carry_debt: number;
-          remote_available_units: number | null;
           last_forward_error: string | null;
         }>(
-          "SELECT handoff_at, balance_units, carry_debt, remote_available_units, last_forward_error FROM migration_state WHERE id = 'migration'"
+          "SELECT handoff_at, balance_units, carry_debt, last_forward_error FROM migration_state WHERE id = 'migration'"
         )
         .toArray()[0] ?? null
     );
@@ -289,41 +286,23 @@ export class Wallet extends DurableObject<Env> {
     return this.migrationRow() !== null;
   }
 
-  // Queue one movement after the handoff, inside the caller's transaction.
+  // Queue one movement after the move, inside the caller's transaction.
   private queueMovement(
     kind: MovementKind,
     units: number,
     reference: string
   ): void {
-    if (!this.isHandedOff() || !(units > 0)) {
+    if (!this.isMoved() || !(units > 0)) {
       return;
-    }
-    const now = Date.now();
-    if (kind === "debit") {
-      const open = this.ctx.storage.sql
-        .exec<{ seq: number }>(
-          "SELECT seq FROM forward_queue WHERE open = 1 AND kind = 'debit' LIMIT 1"
-        )
-        .toArray()[0];
-      if (open) {
-        this.ctx.storage.sql.exec(
-          "UPDATE forward_queue SET units = units + ? WHERE seq = ?",
-          units,
-          open.seq
-        );
-        this.scheduleForward();
-        return;
-      }
     }
     this.scheduleForward();
     this.ctx.storage.sql.exec(
-      "INSERT INTO forward_queue (movement_id, kind, units, reference, occurred_at, open) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO forward_queue (movement_id, kind, units, reference, occurred_at, open) VALUES (?, ?, ?, ?, ?, 0)",
       `${kind}-${crypto.randomUUID()}`,
       kind,
       units,
       reference,
-      now,
-      kind === "debit" ? 1 : 0
+      Date.now()
     );
   }
 
@@ -342,47 +321,6 @@ export class Wallet extends DurableObject<Env> {
     }
   }
 
-  // Movements not yet booked by Experiential, signed as they will book there:
-  // purchases (settled money, already in this wallet) add at once, so a
-  // customer who just topped up can spend while forwarding is down; refunds,
-  // dispute holds and debits subtract. Releases (dispute_won) wait for the
-  // booking. The opening is the remote figure itself, never counted here.
-  private pendingSignedUnits(): number {
-    return this.ctx.storage.sql
-      .exec<{ total: number }>(
-        `SELECT COALESCE(SUM(CASE kind
-           WHEN 'purchase' THEN units
-           WHEN 'debit' THEN -units
-           WHEN 'refund' THEN -units
-           WHEN 'dispute' THEN -units
-           ELSE 0 END), 0) as total
-         FROM forward_queue WHERE forwarded = 0`
-      )
-      .one().total;
-  }
-
-  private pendingPurchaseCount(): number {
-    return this.ctx.storage.sql
-      .exec<{ n: number }>(
-        "SELECT COUNT(*) as n FROM forward_queue WHERE forwarded = 0 AND kind = 'purchase'"
-      )
-      .one().n;
-  }
-
-  // Auto top-off waits while an earlier purchase has not reached Experiential:
-  // its money is real, and charging again on a stale balance double charges.
-  topoffBlockedByPendingPurchase(): boolean {
-    return this.isHandedOff() && this.pendingPurchaseCount() > 0;
-  }
-
-  private pendingDebitUnits(): number {
-    return this.ctx.storage.sql
-      .exec<{ total: number }>(
-        "SELECT COALESCE(SUM(units), 0) as total FROM forward_queue WHERE forwarded = 0 AND kind = 'debit'"
-      )
-      .one().total;
-  }
-
   private openEscrowUnits(): number {
     return this.ctx.storage.sql
       .exec<{ total: number }>(
@@ -391,21 +329,43 @@ export class Wallet extends DurableObject<Env> {
       .one().total;
   }
 
-  // What this wallet may still admit, in units: its own available balance,
-  // capped after the handoff by Experiential's last reported balance minus
-  // the debits not forwarded yet and minus every open escrow (each will become
-  // a debit there; escrows opened before the handoff were not taken out of
-  // the opening). Experiential's ledger is the authority; its figure is
-  // refreshed on every forward and at least every REFRESH_INTERVAL_MS.
-  private capByExperiential(localAvailableUnits: number): number {
-    const row = this.migrationRow();
-    if (row === null || row.remote_available_units === null || row.carry_debt === 1) {
-      return localAvailableUnits;
+  // Moved and not being handed back: Experiential's ledger serves new money.
+  isMoved(): boolean {
+    return this.isHandedOff() && !this.undoInProgress();
+  }
+
+  // A local balance row that keeps this wallet at what it still holds.
+  private adjustLocal(units: number, reference: string): void {
+    if (units === 0) {
+      return;
     }
-    return Math.min(
-      localAvailableUnits,
-      row.remote_available_units + this.pendingSignedUnits() - this.openEscrowUnits()
+    this.ctx.storage.sql.exec(
+      "INSERT INTO credit_purchases (id, created_at, credits, reference_id) VALUES (?, ?, ?, ?)",
+      crypto.randomUUID(),
+      Date.now(),
+      units,
+      reference
     );
+  }
+
+  // An escrow open at the move finishes: its cost is recorded here as always,
+  // and what it did not spend goes back to Experiential (or its overrun is
+  // charged there). The local row keeps this wallet at the escrows still open.
+  private settleMovedEscrow(escrowId: string, actualUnits: number | null): void {
+    const escrow = this.ctx.storage.sql
+      .exec<{ amount: number }>("SELECT amount FROM escrows WHERE id = ?", escrowId)
+      .toArray()[0];
+    if (!escrow) {
+      return;
+    }
+    const spent = actualUnits ?? 0;
+    const unspent = escrow.amount - spent;
+    if (unspent > 0) {
+      this.queueMovement("escrow_return", unspent, escrowId);
+    } else if (unspent < 0) {
+      this.queueMovement("debit", -unspent, escrowId);
+    }
+    this.adjustLocal(spent - escrow.amount, `moved-escrow:${escrowId}`);
   }
 
   // Hold a disputed amount on Experiential's ledger (once per dispute).
@@ -416,7 +376,7 @@ export class Wallet extends DurableObject<Env> {
         disputeId
       )
       .one().n;
-    if (held > 0 || !this.isHandedOff()) {
+    if (held > 0 || !this.isMoved()) {
       return;
     }
     this.ctx.storage.sql.exec(
@@ -456,18 +416,19 @@ export class Wallet extends DurableObject<Env> {
       handoffAt: row?.handoff_at ?? null,
       handoffBalanceUnits: row?.balance_units ?? null,
       pendingMovements: counts.pending,
-      pendingDebitUnits: this.pendingDebitUnits(),
       forwardedMovements: counts.forwarded,
       deadLetterMovements: counts.dead,
-      remoteAvailableUnits: row?.remote_available_units ?? null,
+      openEscrowUnits: this.openEscrowUnits(),
+      returning: this.undoInProgress(),
       lastForwardError: row?.last_forward_error ?? null,
     };
   }
 
-  // The handoff, one transaction: the balance now becomes the opening, every
-  // dispute still open becomes a hold, and every later movement is forwarded.
-  // Idempotent. Nothing is refused to customers. A balance below zero hands
-  // off only with carryDebt, decided here in the same transaction as the read.
+  // The move, one transaction: the balance less every open escrow becomes the
+  // opening (those escrows finish here and forward their remainder), every
+  // dispute still open becomes a dispute movement, and this wallet keeps only
+  // the open escrows. Idempotent. A balance below zero moves only with
+  // carryDebt (it carries over as debt), decided in the same transaction.
   handoffToExperiential(
     orgId: string,
     carryDebt: boolean,
@@ -493,21 +454,24 @@ export class Wallet extends DurableObject<Env> {
           orgId
         )
         .one().total;
-      if (credits - debits < 0 && !carryDebt) {
+      const opening = credits - debits - this.openEscrowUnits();
+      if (opening < 0 && !carryDebt) {
         return "This wallet is below zero: hand it off with carryDebt only after an owner decision";
       }
       const now = Date.now();
       this.ctx.storage.sql.exec(
         "INSERT INTO migration_state (id, handoff_at, balance_units, carry_debt) VALUES ('migration', ?, ?, ?)",
         now,
-        credits - debits,
+        opening,
         carryDebt ? 1 : 0
       );
       this.ctx.storage.sql.exec(
         "INSERT INTO forward_queue (movement_id, kind, units, reference, occurred_at, open) VALUES ('opening', 'opening', ?, 'handoff', ?, 0)",
-        credits - debits,
+        opening,
         now
       );
+      // The opening leaves this wallet: it keeps only its open escrows.
+      this.adjustLocal(-opening, "handoff:moved");
       // The opening includes every purchase, disputed ones too: hold each
       // unresolved dispute so won and lost resolve the same way as one
       // opened after the handoff (won or warning_closed releases it).
@@ -529,40 +493,29 @@ export class Wallet extends DurableObject<Env> {
     return ok(this.getMigrationState());
   }
 
-  // The movements to send next, in order (the open debit row is closed first
-  // so its amount is fixed before it ever leaves).
+  // The movements to send next, in order.
   nextForwardBatch(limit: number): Array<{
     movement_id: string;
     kind: MovementKind;
     units: number;
     occurred_at: number;
   }> {
-    return this.ctx.storage.transactionSync(() => {
-      // A debit row closes once it is worth at least half a nano-USD (500
-      // units round to 1 nano); a smaller one keeps accumulating, so nothing
-      // Experiential would refuse as zero is ever sent.
-      this.ctx.storage.sql.exec(
-        "UPDATE forward_queue SET open = 0 WHERE open = 1 AND units >= ?",
-        HALF_NANO_UNITS
-      );
-      return this.ctx.storage.sql
-        .exec<{
-          movement_id: string;
-          kind: MovementKind;
-          units: number;
-          occurred_at: number;
-        }>(
-          "SELECT movement_id, kind, units, occurred_at FROM forward_queue WHERE forwarded = 0 AND open = 0 ORDER BY seq LIMIT ?",
-          limit
-        )
-        .toArray();
-    });
+    return this.ctx.storage.sql
+      .exec<{
+        movement_id: string;
+        kind: MovementKind;
+        units: number;
+        occurred_at: number;
+      }>(
+        "SELECT movement_id, kind, units, occurred_at FROM forward_queue WHERE forwarded = 0 ORDER BY seq LIMIT ?",
+        limit
+      )
+      .toArray();
   }
 
   // Experiential's answer: what it booked, and its balance after.
   recordForwardResult(
     appliedIds: string[],
-    remoteAvailableUnits: number | null,
     error: string | null,
     rejectedIds: string[] = []
   ): void {
@@ -580,8 +533,7 @@ export class Wallet extends DurableObject<Env> {
         );
       }
       this.ctx.storage.sql.exec(
-        "UPDATE migration_state SET remote_available_units = COALESCE(?, remote_available_units), last_forward_error = ? WHERE id = 'migration'",
-        remoteAvailableUnits,
+        "UPDATE migration_state SET last_forward_error = ? WHERE id = 'migration'",
         error
       );
     });
@@ -597,10 +549,11 @@ export class Wallet extends DurableObject<Env> {
     );
   }
 
-  // Undoing a handoff, step 1: only once every earlier movement is booked
-  // (a debit row still under half a nano-USD is not waited for), so the
-  // closing Experiential books reflects everything this wallet sent.
-  // Idempotent: an unfinished undo is resumed.
+  // Undoing a move, step 1: only once every movement has reached Experiential
+  // and no escrow from before the move is still open, so the hand-back is
+  // computed on everything this wallet sent. From here the wallet is
+  // authoritative again (isMoved() is false): it admits escrows against what
+  // Experiential hands back. Idempotent: an unfinished undo is resumed.
   prepareUndo(): Result<{ undoId: string }, string> {
     return this.ctx.storage.transactionSync(() => {
       if (!this.isHandedOff()) {
@@ -616,13 +569,17 @@ export class Wallet extends DurableObject<Env> {
       }
       const waiting = this.ctx.storage.sql
         .exec<{ n: number }>(
-          "SELECT COUNT(*) as n FROM forward_queue WHERE forwarded = 0 AND NOT (open = 1 AND units < ?)",
-          HALF_NANO_UNITS
+          "SELECT COUNT(*) as n FROM forward_queue WHERE forwarded = 0"
         )
         .one().n;
       if (waiting > 0) {
         return err(
           `${waiting} movement(s) still waiting to reach Experiential; retry once forwarding catches up`
+        );
+      }
+      if (this.openEscrowUnits() > 0) {
+        return err(
+          "Escrows from before the move are still open; retry once they finish"
         );
       }
       const undoId = crypto.randomUUID();
@@ -635,58 +592,39 @@ export class Wallet extends DurableObject<Env> {
     });
   }
 
-  // Step 2, once Experiential booked the closing and answered closingNano:
-  // this wallet's balance becomes exactly Experiential's balance at the
-  // closing, plus what happened here since (movements still queued), plus the
-  // dispute holds not released (this wallet never deducts a dispute). The
-  // difference is one credit row; then the handoff state is cleared and the
-  // wallet is authoritative again. Nothing is lost in either direction.
-  finishUndo(orgId: string, undoId: string, closingNano: number): WalletMigrationState {
+  // What Experiential handed back, credited here once per id (the partial
+  // while its leases drain, then the final closing).
+  private creditHandBack(undoId: string, id: string, nano: number): void {
+    const reference = `handoff-undo:${undoId}:${id}`;
+    const seen = this.ctx.storage.sql
+      .exec<{ n: number }>(
+        "SELECT COUNT(*) as n FROM credit_purchases WHERE reference_id = ?",
+        reference
+      )
+      .one().n;
+    if (seen === 0) {
+      this.adjustLocal(nano * NANO_TO_UNITS, reference);
+    }
+  }
+
+  // Step 2, once Experiential booked the final closing: the disputes this
+  // wallet still counts as open come back too (Experiential took them out as
+  // dispute movements; this wallet suspends instead of deducting), then the
+  // move's state is cleared and the wallet is fully authoritative again.
+  finishUndo(undoId: string, closingId: string, closingNano: number): WalletMigrationState {
     this.ctx.storage.transactionSync(() => {
-      const credits = this.ctx.storage.sql
-        .exec<{ total: number }>(
-          "SELECT COALESCE(SUM(credits), 0) as total FROM credit_purchases"
-        )
-        .one().total;
-      const debits = this.ctx.storage.sql
-        .exec<{ total: number }>(
-          "SELECT COALESCE(SUM(debits), 0) as total FROM aggregated_debits WHERE org_id = ?",
-          orgId
-        )
-        .one().total;
-      const sinceClosing = this.ctx.storage.sql
-        .exec<{ total: number }>(
-          `SELECT COALESCE(SUM(CASE kind
-             WHEN 'purchase' THEN units
-             WHEN 'dispute_won' THEN units
-             WHEN 'debit' THEN -units
-             WHEN 'refund' THEN -units
-             WHEN 'dispute' THEN -units
-             ELSE 0 END), 0) as total
-           FROM forward_queue WHERE forwarded = 0`
-        )
-        .one().total;
+      this.creditHandBack(undoId, closingId, closingNano);
       const heldDisputes = this.ctx.storage.sql
         .exec<{ total: number }>(
           "SELECT COALESCE(SUM(units), 0) as total FROM dispute_holds WHERE released = 0"
         )
         .one().total;
-      const target = closingNano * NANO_TO_UNITS + sinceClosing + heldDisputes;
-      const adjustment = target - (credits - debits);
-      if (adjustment !== 0) {
-        this.ctx.storage.sql.exec(
-          "INSERT INTO credit_purchases (id, created_at, credits, reference_id) VALUES (?, ?, ?, ?)",
-          crypto.randomUUID(),
-          Date.now(),
-          adjustment,
-          `handoff-undo:${undoId}`
-        );
-      }
+      this.adjustLocal(heldDisputes, `handoff-undo:${undoId}:disputes`);
       this.ctx.storage.sql.exec(
         "UPDATE handoff_undos SET finished_at = ?, closing_nano = ?, adjustment_units = ? WHERE id = ?",
         Date.now(),
         closingNano,
-        adjustment,
+        closingNano * NANO_TO_UNITS + heldDisputes,
         undoId
       );
       this.ctx.storage.sql.exec("DELETE FROM forward_queue");
@@ -696,24 +634,34 @@ export class Wallet extends DurableObject<Env> {
     return this.getMigrationState();
   }
 
-  // The whole undo: prepare, forward the one closing, finish. Retrying after a
-  // failure at any step is safe (the closing is idempotent per org).
+  // The whole undo: prepare, send the closing, credit what comes back.
+  // Experiential first hands back what is free and keeps the rest while its
+  // leases drain ("partial", stopped "draining"); the alarm resends the
+  // closing until the final one is booked. Every step is idempotent.
   async undoHandoff(orgId: string): Promise<Result<WalletMigrationState, string>> {
+    await this.ctx.storage.put("org_id", orgId);
     const prepared = this.prepareUndo();
     if (prepared.error !== null) {
       return err(prepared.error);
     }
-    const closingId = `closing-${prepared.data.undoId}`;
+    const undoId = prepared.data.undoId;
+    const closingId = `closing-${undoId}`;
     const result = await forwardToExperiential(forwarderEnv(this.env), orgId, [
       { id: closingId, kind: "closing", units: 0, occurredAtMs: Date.now() },
     ]);
-    const closingNano = result.appliedAmountsNano[closingId];
-    if (!result.appliedIds.includes(closingId) || closingNano === undefined) {
-      return err(
-        `Experiential did not book the closing: ${result.error ?? result.rejected.map((r) => r.reason).join(", ")}`
+    const partialId = `${closingId}:part`;
+    const partial = result.appliedAmountsNano[partialId];
+    if (partial !== undefined) {
+      this.ctx.storage.transactionSync(() =>
+        this.creditHandBack(undoId, partialId, partial)
       );
     }
-    return ok(this.finishUndo(orgId, prepared.data.undoId, closingNano));
+    const closingNano = result.appliedAmountsNano[closingId];
+    if (!result.appliedIds.includes(closingId) || closingNano === undefined) {
+      await this.scheduleAlarmAt(Date.now() + FORWARD_INTERVAL_MS);
+      return ok(this.getMigrationState());
+    }
+    return ok(this.finishUndo(undoId, closingId, closingNano));
   }
 
   carriesDebt(): boolean {
@@ -740,6 +688,15 @@ export class Wallet extends DurableObject<Env> {
       provider,
       model
     );
+  }
+
+  // The list with the request that caused each pair (the move copies it).
+  getDisallowListWithRequests(): Array<DisallowListEntry & { helicone_request_id: string }> {
+    return this.ctx.storage.sql
+      .exec<{ provider: string; model: string; helicone_request_id: string }>(
+        "SELECT provider, model, helicone_request_id FROM disallow_list ORDER BY created_at"
+      )
+      .toArray();
   }
 
   getDisallowList(): DisallowListEntry[] {
@@ -769,14 +726,18 @@ export class Wallet extends DurableObject<Env> {
   addCredits(amount: number, eventId: string): void {
     const scaledAmount = amount * SCALE_FACTOR;
     this.ctx.storage.transactionSync(() => {
-      this.queueMovement("purchase", scaledAmount, eventId);
-      this.ctx.storage.sql.exec(
-        "INSERT INTO credit_purchases (id, created_at, credits, reference_id) VALUES (?, ?, ?, ?)",
-        crypto.randomUUID(),
-        Date.now(),
-        scaledAmount,
-        eventId
-      );
+      // After the move a purchase is Experiential's money: forwarded, never kept.
+      if (this.isMoved()) {
+        this.queueMovement("purchase", scaledAmount, eventId);
+      } else {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO credit_purchases (id, created_at, credits, reference_id) VALUES (?, ?, ?, ?)",
+          crypto.randomUUID(),
+          Date.now(),
+          scaledAmount,
+          eventId
+        );
+      }
       this.ctx.storage.sql.exec(
         "INSERT INTO processed_webhook_events (id, processed_at) VALUES (?, ?)",
         eventId,
@@ -816,6 +777,17 @@ export class Wallet extends DurableObject<Env> {
   ): Result<void, string> {
     const scaledAmount = amount * SCALE_FACTOR;
     return this.ctx.storage.transactionSync(() => {
+      // After the move a refund follows Experiential's rule (capped at the
+      // remaining balance, never below zero), applied there.
+      if (this.isMoved()) {
+        this.queueMovement("refund", scaledAmount, eventId);
+        this.ctx.storage.sql.exec(
+          "INSERT INTO processed_webhook_events (id, processed_at) VALUES (?, ?)",
+          eventId,
+          Date.now()
+        );
+        return ok(undefined);
+      }
       // Get current balance and escrow
       const totalCreditsPurchased = this.ctx.storage.sql
         .exec<{
@@ -841,9 +813,8 @@ export class Wallet extends DurableObject<Env> {
       const currentBalance = totalCreditsPurchased - totalDebits;
       const effectiveBalance = currentBalance - escrowSum;
 
-      // Check if refund amount exceeds effective balance (after the handoff,
-      // Experiential's balance: spend there is invisible to this wallet).
-      if (scaledAmount > this.capByExperiential(effectiveBalance)) {
+      // Check if refund amount exceeds effective balance
+      if (scaledAmount > effectiveBalance) {
         const refundInCents = amount;
         const effectiveBalanceInCents = effectiveBalance / SCALE_FACTOR;
         console.error(
@@ -854,7 +825,6 @@ export class Wallet extends DurableObject<Env> {
         );
       }
 
-      this.queueMovement("refund", scaledAmount, eventId);
       // Process the refund by adding a negative credit purchase
       this.ctx.storage.sql.exec(
         "INSERT INTO credit_purchases (id, created_at, credits, reference_id) VALUES (?, ?, ?, ?)",
@@ -995,7 +965,7 @@ export class Wallet extends DurableObject<Env> {
       return {
         migration: this.getMigrationState(),
         balance: balance / SCALE_FACTOR,
-        effectiveBalance: this.capByExperiential(balance - escrowSum) / SCALE_FACTOR,
+        effectiveBalance: (balance - escrowSum) / SCALE_FACTOR,
         totalEscrow: escrowSum / SCALE_FACTOR,
         totalDebits: debits / SCALE_FACTOR,
         totalCredits: totalCreditsPurchased / SCALE_FACTOR,
@@ -1017,6 +987,13 @@ export class Wallet extends DurableObject<Env> {
   ): Result<{ escrowId: string }, { statusCode: number; message: string }> {
     const amountToReserveScaled = amountToReserve * SCALE_FACTOR;
     return this.ctx.storage.transactionSync(() => {
+      // Moved: the caller admits on Experiential's ledger instead.
+      if (this.isMoved()) {
+        return err({
+          statusCode: 409,
+          message: WALLET_MOVED,
+        } as { statusCode: number; message: string });
+      }
       // Check if wallet is suspended due to disputes
       const activeDisputesCount = this.ctx.storage.sql
         .exec<{
@@ -1058,12 +1035,6 @@ export class Wallet extends DurableObject<Env> {
 
       if (creditLine.enabled) {
         availableBalance += creditLine.limit * SCALE_FACTOR;
-      }
-      // After the handoff Experiential's balance caps admissions, except for a
-      // credit-line org whose handoff carried its debt (Helicone keeps honoring
-      // the credit line; Experiential books every debit).
-      if (!this.carriesDebt()) {
-        availableBalance = this.capByExperiential(availableBalance);
       }
 
       if (availableBalance - amountToReserveScaled < MINIMUM_RESERVE) {
@@ -1121,8 +1092,10 @@ export class Wallet extends DurableObject<Env> {
         0,
         now
       );
+      if (this.isMoved()) {
+        this.settleMovedEscrow(escrowId, actualCostScaled);
+      }
       this.ctx.storage.sql.exec("DELETE FROM escrows WHERE id = ?", escrowId);
-      this.queueMovement("debit", actualCostScaled, escrowId);
 
       // Get clickhouse last checked timestamp
       const result = this.ctx.storage.sql
@@ -1157,9 +1130,7 @@ export class Wallet extends DurableObject<Env> {
         .one().total;
 
       const remainingBalance =
-        this.capByExperiential(
-          totalCreditsPurchased - totalDebits - totalEscrow
-        ) / SCALE_FACTOR;
+        (totalCreditsPurchased - totalDebits - totalEscrow) / SCALE_FACTOR;
 
       // Probabilistic cleanup: 1% chance to clean stale escrows
       let staleEscrowsCleared: number | undefined;
@@ -1174,6 +1145,14 @@ export class Wallet extends DurableObject<Env> {
           .one().count;
 
         if (countBefore > 0) {
+          // A stale escrow open at the move never finished: give it back.
+          if (this.isMoved()) {
+            for (const stale of this.ctx.storage.sql
+              .exec<{ id: string }>("SELECT id FROM escrows WHERE created_at < ?", oneHourAgo)
+              .toArray()) {
+              this.settleMovedEscrow(stale.id, 0);
+            }
+          }
           this.ctx.storage.sql.exec(
             "DELETE FROM escrows WHERE created_at < ?",
             oneHourAgo
@@ -1191,7 +1170,12 @@ export class Wallet extends DurableObject<Env> {
   }
 
   cancelEscrow(escrowId: string): void {
-    this.ctx.storage.sql.exec("DELETE FROM escrows WHERE id = ?", escrowId);
+    this.ctx.storage.transactionSync(() => {
+      if (this.isMoved()) {
+        this.settleMovedEscrow(escrowId, 0);
+      }
+      this.ctx.storage.sql.exec("DELETE FROM escrows WHERE id = ?", escrowId);
+    });
   }
 
   /**
@@ -1214,7 +1198,12 @@ export class Wallet extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       const now = Date.now();
 
-      this.queueMovement("debit", actualCostScaled, "direct-debit");
+      // Moved: Experiential charges it (a request admitted before the caller
+      // learned of the move); nothing is kept here.
+      if (this.isMoved()) {
+        this.queueMovement("debit", actualCostScaled, "direct-debit");
+        return { clickhouseLastCheckedAt: now, remainingBalance: 0 };
+      }
       // Upsert to add the debit directly (same pattern as finalizeEscrow but without escrow deletion)
       this.ctx.storage.sql.exec(
         `INSERT INTO aggregated_debits (org_id, debits, updated_at, ch_last_checked_at, ch_last_value)
@@ -1262,9 +1251,7 @@ export class Wallet extends DurableObject<Env> {
         .one().total;
 
       const remainingBalance =
-        this.capByExperiential(
-          totalCreditsPurchased - totalDebits - totalEscrow
-        ) / SCALE_FACTOR;
+        (totalCreditsPurchased - totalDebits - totalEscrow) / SCALE_FACTOR;
 
       return {
         clickhouseLastCheckedAt: result.checked_at,
@@ -1487,10 +1474,11 @@ export class Wallet extends DurableObject<Env> {
     });
   }
 
-  // One alarm serves two jobs on their own clocks: forwarding (every few
-  // seconds while movements wait, every REFRESH_INTERVAL_MS after the handoff
-  // to re-read Experiential's balance) and the auto top-off check, due five
-  // minutes after it was asked for (TOPOFF_DUE_KEY). Neither waits on the other.
+  // One alarm serves three jobs on their own clocks: forwarding (every few
+  // seconds while movements wait), resending an undo's closing until it is
+  // booked, and the auto top-off check of a wallet that is not moved, due
+  // five minutes after it was asked for (TOPOFF_DUE_KEY). After the move the
+  // top-off is decided on Experiential's balance by the worker instead.
   private async scheduleAlarmAt(at: number): Promise<void> {
     const current = await this.ctx.storage.getAlarm();
     if (current === null || current > at) {
@@ -1504,7 +1492,10 @@ export class Wallet extends DurableObject<Env> {
     if (this.getMigrationState().pendingMovements > 0) {
       await this.scheduleAlarmAt(Date.now() + FORWARD_INTERVAL_MS);
     }
-    if ((await this.ctx.storage.get<number>(TOPOFF_DUE_KEY)) !== undefined) {
+    if (
+      this.isMoved() ||
+      (await this.ctx.storage.get<number>(TOPOFF_DUE_KEY)) !== undefined
+    ) {
       return;
     }
 
@@ -1532,8 +1523,8 @@ export class Wallet extends DurableObject<Env> {
     }
   }
 
-  // Send the queued movements to Experiential (one signed batch), in order,
-  // or just re-read its balance when nothing waits. A movement Experiential
+  // Send the queued movements to Experiential (one signed batch), in order.
+  // A movement Experiential
   // refuses for good becomes a dead letter (logged, counted in the state) and
   // the rest keep flowing. Returns true when nothing is left to send.
   async forwardMovements(orgId: string): Promise<boolean> {
@@ -1544,6 +1535,9 @@ export class Wallet extends DurableObject<Env> {
       return true;
     }
     const batch = this.nextForwardBatch(FORWARD_BATCH);
+    if (batch.length === 0) {
+      return true;
+    }
     const result = await forwardToExperiential(
       forwarderEnv(this.env),
       orgId,
@@ -1562,7 +1556,6 @@ export class Wallet extends DurableObject<Env> {
     }
     this.recordForwardResult(
       result.appliedIds,
-      result.availableNano === null ? null : result.availableNano * NANO_TO_UNITS,
       result.error,
       result.rejected.map((r) => r.id)
     );
@@ -1573,16 +1566,25 @@ export class Wallet extends DurableObject<Env> {
     this.alarmAt = null;
     const orgId = await this.ctx.storage.get<string>("org_id");
     const now = Date.now();
-    if (orgId && this.isHandedOff()) {
+    if (orgId && this.undoInProgress()) {
+      try {
+        // Resends the closing; a finished undo schedules nothing more.
+        await this.undoHandoff(orgId);
+      } catch (error) {
+        console.error(`Undoing the move failed for ${orgId}:`, error);
+        await this.scheduleAlarmAt(now + FORWARD_INTERVAL_MS);
+      }
+    } else if (orgId && this.isMoved()) {
       let drained = false;
       try {
         drained = await this.forwardMovements(orgId);
       } catch (error) {
         console.error(`Forwarding wallet movements failed for ${orgId}:`, error);
       }
-      await this.scheduleAlarmAt(
-        now + (drained ? REFRESH_INTERVAL_MS : FORWARD_INTERVAL_MS)
-      );
+      if (!drained) {
+        await this.scheduleAlarmAt(now + FORWARD_INTERVAL_MS);
+      }
+      return;
     }
     const topoffDue = await this.ctx.storage.get<number>(TOPOFF_DUE_KEY);
     // An alarm a build before this one scheduled carries no due key: it was a
@@ -1593,15 +1595,6 @@ export class Wallet extends DurableObject<Env> {
     }
     if (topoffDue !== undefined && topoffDue > now) {
       await this.scheduleAlarmAt(topoffDue);
-      return;
-    }
-    if (this.topoffBlockedByPendingPurchase()) {
-      // An earlier purchase (a top-off included) has not reached Experiential
-      // yet: its money already counts here, so wait instead of charging again.
-      console.warn(`auto_topoff_waits_for_forwarding org=${orgId}`);
-      const later = now + MS_BETWEEN_ALARMS;
-      await this.ctx.storage.put(TOPOFF_DUE_KEY, later);
-      await this.scheduleAlarmAt(later);
       return;
     }
     await this.ctx.storage.delete(TOPOFF_DUE_KEY);

@@ -709,7 +709,7 @@ async function log(
         if (proxyRequest.escrowInfo) {
           const escrowResult = await proxyRequest.escrowInfo.escrow;
           if (escrowResult.data) {
-            await walletStub.cancelEscrow(escrowResult.data.reservedEscrowId);
+            await walletManager.cancelEscrow(escrowResult.data.reservedEscrowId);
           }
         }
       }
