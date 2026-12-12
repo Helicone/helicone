@@ -3,6 +3,7 @@ import { uuid } from "uuidv4";
 import { Database, Json } from "../../lib/db/database.types";
 import { AuthParams } from "../../packages/common/auth/types";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
+import { runInMode } from "../../lib/shared/db/modeTransaction";
 import { Result, err, isError, ok } from "../../packages/common/result";
 import { hashAuth } from "../../utils/hash";
 import { maskProviderSecret } from "../../utils/providerKeyAccess";
@@ -18,7 +19,7 @@ import {
 } from "../../controllers/public/apiKeyController";
 import { nodeArgon2 } from "../../../../../packages/common/proxyKeys/nodeArgon2";
 import { hashProxyKey } from "../../../../../packages/common/proxyKeys/sodiumPwhash";
-import { isExperientialPostgres } from "../../lib/db/experientialPostgres";
+import { postgresBackend } from "../../lib/db/experientialPostgres";
 
 export type ProviderKey = {
   providerName: ModelProviderName;
@@ -573,6 +574,8 @@ export class KeyManager extends BaseManager {
     proxyKeyName: string;
     experimentUse?: boolean;
   }): Promise<Result<{ proxyKey: string; proxyKeyId: string }, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     try {
       const { providerKeyId, proxyKeyName, experimentUse = false } = data;
       const hasAccess = await this.hasAccessToProviderKey(providerKeyId);
@@ -602,9 +605,10 @@ export class KeyManager extends BaseManager {
         dashes: true,
       }).toString()}-${proxyKeyId}`.toLowerCase();
 
-      // No pgsodium on Experiential's Postgres: the same libsodium hash is
+      // No pgsodium on Experiential's Postgres (and either database behind the
+      // switch pooler): the same libsodium hash is
       // computed in the app.
-      const hashedResult = isExperientialPostgres()
+      const hashedResult = postgresBackend() !== "helicone"
         ? {
             data: [
               { hashed_password: await hashProxyKey(proxyKey, nodeArgon2) },
@@ -659,6 +663,7 @@ export class KeyManager extends BaseManager {
     } catch (error) {
       return err(`Failed to create proxy key: ${error}`);
     }
+  });
   }
 
   /**

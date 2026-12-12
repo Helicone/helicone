@@ -11,9 +11,10 @@ import { BaseTempKey } from "../experiment/tempKeys/baseTempKey";
 import { generateTempHeliconeAPIKey } from "../experiment/tempKeys/tempAPIKey";
 import { setupDemoOrganizationRequests } from "../onboarding";
 import { dbExecute } from "../shared/db/dbExecute";
+import { dbExecuteInMode, runInMode } from "../shared/db/modeTransaction";
 import { err, ok, Result } from "../../packages/common/result";
 import { BaseStore } from "./baseStore";
-import { authUsersTable } from "../db/experientialPostgres";
+import { authUsersTable, PostgresMode } from "../db/experientialPostgres";
 
 /**
  * Organization columns that may be returned to API clients. Billing
@@ -72,6 +73,8 @@ export class OrganizationStore extends BaseStore {
     record: OrganizationCreateRecord,
     resellerId: string | null = null
   ): Promise<Result<{ id: string }, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     try {
       const columns = [
         "name",
@@ -144,6 +147,7 @@ export class OrganizationStore extends BaseStore {
       console.error("Failed to create organization:", error);
       return err(String(error));
     }
+  });
   }
 
   async isProviderKeyOwnedByOrg(
@@ -274,13 +278,14 @@ export class OrganizationStore extends BaseStore {
   }
 
   async getUserByEmail(email: string): Promise<Result<string | null, string>> {
-    const getUserIdQuery = `
-      SELECT id FROM ${authUsersTable()} WHERE email = $1 LIMIT 1
+    const getUserIdQuery = (mode: PostgresMode) =>
+      `
+      SELECT id FROM ${authUsersTable(mode)} WHERE email = $1 LIMIT 1
     `;
-    let { data: userId, error: userIdError } = await dbExecute<{ id: string }>(
-      getUserIdQuery,
-      [email]
-    );
+    let { data: userId, error: userIdError } = await dbExecuteInMode<{ id: string }>((mode) => [
+      getUserIdQuery(mode),
+      [email],
+    ]);
 
     if (userIdError) {
       return err(userIdError ?? "User not found");
@@ -429,40 +434,42 @@ export class OrganizationStore extends BaseStore {
   async getOrganizationMembers(
     organizationId: string
   ): Promise<Result<OrganizationMember[], string>> {
-    let query;
-    if (process.env.NEXT_PUBLIC_BETTER_AUTH === "true") {
-      query = `
+    const query = (mode: PostgresMode) =>
+      process.env.NEXT_PUBLIC_BETTER_AUTH === "true"
+        ? `
       select pu.email, member, org_role, created_at from organization_member om 
-        left join ${authUsersTable()} u on u.id = om.member
+        left join ${authUsersTable(mode)} u on u.id = om.member
         left join public.user pu on pu.auth_user_id = u.id
         where om.organization = $1
-    `;
-    } else {
-      query = `
+    `
+        : `
       select u.email, member, org_role, om.created_at from organization_member om 
-        left join ${authUsersTable()} u on u.id = om.member
+        left join ${authUsersTable(mode)} u on u.id = om.member
         where om.organization = $1
       `;
-    }
 
-    return await dbExecute<{
+    return await dbExecuteInMode<{
       email: string;
       member: string;
       org_role: string;
       created_at: string;
-    }>(query, [organizationId]);
+    }>((mode) => [
+      query(mode),
+      [organizationId],
+    ]);
   }
 
   async getOrganizationOwner(
     organizationId: string,
     userId: string
   ): Promise<Result<OrganizationOwner[], string>> {
-    const query = `
+    const query = (mode: PostgresMode) =>
+      `
       select 
         us.tier as tier,
         email
         from organization o 
-        left join ${authUsersTable()} u on u.id = o.owner
+        left join ${authUsersTable(mode)} u on u.id = o.owner
         left join user_settings us on us.user = u.id
         where o.id = $1 AND (
           -- Auth check
@@ -477,9 +484,12 @@ export class OrganizationStore extends BaseStore {
         )
     `;
 
-    const result = await dbExecute<OrganizationOwner>(query, [
+    const result = await dbExecuteInMode<OrganizationOwner>((mode) => [
+      query(mode),
+      [
       organizationId,
       userId,
+    ],
     ]);
 
     if (result.error || !result.data || result.data.length === 0) {
@@ -577,6 +587,8 @@ export class OrganizationStore extends BaseStore {
     userId: string,
     memberId: string
   ): Promise<Result<null, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     try {
       // Check if organization exists and user has access
       const orgResult = await dbExecute<{ id: string; owner: string }>(
@@ -657,6 +669,7 @@ export class OrganizationStore extends BaseStore {
     } catch (error) {
       return err(String(error));
     }
+  });
   }
 
   async checkAccessToMutateOrg(

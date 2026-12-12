@@ -19,31 +19,118 @@
  *   - proxy keys are hashed and verified in the app (no pgsodium);
  *   - `stripe.*` was archived, not moved: staff pages read no payments;
  *   - LISTEN runs on a session-mode connection (DATABASE_LISTEN_URL).
+ *
+ * With POSTGRES_BACKEND=pooler the mode is not fixed: it is read live from the
+ * switch pooler (`poolerModeReader`), and every statement whose SQL depends on
+ * the mode is built from the mode handed to it by `dbExecuteInMode` /
+ * `runInMode` (lib/shared/db/dbExecute.ts), which guard it inside its own
+ * transaction. The SQL helpers below therefore take the mode as an argument.
  */
 
-export type PostgresBackend = "helicone" | "experiential";
+import { AsyncLocalStorage } from "async_hooks";
+import {
+  PoolerModeReader,
+  PostgresMode,
+  httpStateReader,
+} from "../../../../../packages/common/postgres/poolerMode";
+
+export type { PostgresMode } from "../../../../../packages/common/postgres/poolerMode";
+
+/**
+ * `helicone` (default) and `experiential` fix the mode for the process;
+ * `pooler` reads it live from the switch pooler's `/state`
+ * (packages/common/postgres/poolerMode.ts).
+ */
+export type PostgresBackend = PostgresMode | "pooler";
 
 export function postgresBackend(
   env: NodeJS.ProcessEnv = process.env
 ): PostgresBackend {
   const value = env.POSTGRES_BACKEND ?? "helicone";
-  if (value !== "helicone" && value !== "experiential") {
+  if (value !== "helicone" && value !== "experiential" && value !== "pooler") {
     throw new Error(`Unknown POSTGRES_BACKEND: ${value}`);
   }
   return value;
 }
 
+export function isPoolerPostgres(env: NodeJS.ProcessEnv = process.env): boolean {
+  return postgresBackend(env) === "pooler";
+}
+
+const DEFAULT_POOLER_STATE_URL = "http://helicone-sql-pooler:8080/state";
+
+let reader: PoolerModeReader | null = null;
+const epochListeners: Array<(epoch: number) => void> = [];
+
+/** The process's pooler reader (created and started on first use in pooler mode). */
+export function poolerModeReader(env: NodeJS.ProcessEnv = process.env): PoolerModeReader {
+  if (reader === null) {
+    const token = env.POSTGRES_POOLER_READ_TOKEN;
+    reader = new PoolerModeReader({
+      readState: httpStateReader(
+        env.POSTGRES_POOLER_STATE_URL ?? DEFAULT_POOLER_STATE_URL,
+        500,
+        token ? { Authorization: `Bearer ${token}` } : {}
+      ),
+      intervalMs: 250,
+      onEpochChange: (state) => {
+        for (const listener of epochListeners) {
+          listener(state.epoch);
+        }
+      },
+    });
+    reader.start();
+  }
+  return reader;
+}
+
+/** Test seam: replaces the process's reader. */
+export function setPoolerModeReaderForTests(next: PoolerModeReader | null): void {
+  reader?.stop();
+  reader = next;
+}
+
+/** Called after every repoint the reader observes (the listener re-sends keys). */
+export function onPoolerEpochChange(listener: (epoch: number) => void): void {
+  epochListeners.push(listener);
+}
+
+type ModeScope = { mode: PostgresMode };
+const modeScope = new AsyncLocalStorage<ModeScope>();
+
+/** Runs `fn` with every mode read inside it answering `mode`. */
+export function runWithPostgresMode<T>(mode: PostgresMode, fn: () => T): T {
+  return modeScope.run({ mode }, fn);
+}
+
+/**
+ * The mode a statement is built for: the enclosing mode scope (a
+ * mode-dependent transaction or statement), else the configured mode, else the
+ * pooler's last known mode. Throws while the pooler's mode is unknown.
+ */
+export function currentPostgresMode(env: NodeJS.ProcessEnv = process.env): PostgresMode {
+  const scoped = modeScope.getStore();
+  if (scoped) {
+    return scoped.mode;
+  }
+  const backend = postgresBackend(env);
+  if (backend !== "pooler") {
+    return backend;
+  }
+  return poolerModeReader(env).requireMode();
+}
+
 export function isExperientialPostgres(
   env: NodeJS.ProcessEnv = process.env
 ): boolean {
-  return postgresBackend(env) === "experiential";
+  return currentPostgresMode(env) === "experiential";
 }
 
 /** The accounts relation: Helicone's `auth.users`, or the compat `helicone.users`. */
 export function authUsersTable(
-  env: NodeJS.ProcessEnv = process.env
+  mode: PostgresMode
 ): "auth.users" | "helicone.users" {
-  return isExperientialPostgres(env) ? "helicone.users" : "auth.users";
+  return mode === "experiential" ? "helicone.users" : "auth.users";
 }
 
 /**
@@ -54,13 +141,14 @@ export function authUsersTable(
 export function listenDatabaseUrl(
   env: NodeJS.ProcessEnv = process.env
 ): string | undefined {
-  if (!isExperientialPostgres(env)) {
+  const backend = postgresBackend(env);
+  if (backend === "helicone") {
     return undefined;
   }
   const url = env.DATABASE_LISTEN_URL;
   if (!url) {
     throw new Error(
-      "POSTGRES_BACKEND=experiential needs DATABASE_LISTEN_URL (a session-mode connection for LISTEN)"
+      `POSTGRES_BACKEND=${backend} needs DATABASE_LISTEN_URL (a session-mode connection for LISTEN)`
     );
   }
   return url;
@@ -74,18 +162,24 @@ export function listenDatabaseUrl(
 export function experientialPostgresConfigErrors(
   env: NodeJS.ProcessEnv = process.env
 ): string[] {
-  if (!isExperientialPostgres(env)) {
+  const backend = postgresBackend(env);
+  if (backend === "helicone") {
     return [];
   }
   const errors: string[] = [];
   if (env.NEXT_PUBLIC_BETTER_AUTH === "true") {
     errors.push(
-      "POSTGRES_BACKEND=experiential cannot run with NEXT_PUBLIC_BETTER_AUTH=true: Better Auth's tables are not in the compatibility schema"
+      `POSTGRES_BACKEND=${backend} cannot run with NEXT_PUBLIC_BETTER_AUTH=true: Better Auth's tables are not in the compatibility schema`
     );
   }
   if (!env.DATABASE_LISTEN_URL) {
     errors.push(
-      "POSTGRES_BACKEND=experiential needs DATABASE_LISTEN_URL (a session-mode connection for LISTEN)"
+      `POSTGRES_BACKEND=${backend} needs DATABASE_LISTEN_URL (a session-mode connection for LISTEN)`
+    );
+  }
+  if (backend === "pooler" && !env.POSTGRES_POOLER_READ_TOKEN) {
+    errors.push(
+      "POSTGRES_BACKEND=pooler needs POSTGRES_POOLER_READ_TOKEN (the pooler's /state read token)"
     );
   }
   return errors;
@@ -96,11 +190,14 @@ export function experientialPostgresConfigErrors(
  * joins the stripe-sync-engine tables; Experiential's has none (archived, not
  * moved), so the totals read zero and the join is dropped.
  */
-export function stripePaymentsSql(productIdParam: string): {
+export function stripePaymentsSql(
+  mode: PostgresMode,
+  productIdParam: string
+): {
   columns: string;
   join: string;
 } {
-  if (isExperientialPostgres()) {
+  if (mode === "experiential") {
     return {
       columns: `0::bigint as total_amount_received,
           0::bigint as payments_count,
@@ -125,8 +222,8 @@ export function stripePaymentsSql(productIdParam: string): {
  * trigger, where `ON CONFLICT (name)` cannot work, so Experiential's Postgres
  * takes the change through its setter.
  */
-export function upsertSystemSettingSql(): string {
-  if (isExperientialPostgres()) {
+export function upsertSystemSettingSql(mode: PostgresMode): string {
+  if (mode === "experiential") {
     return "SELECT helicone.set_system_setting($1, $2::jsonb)";
   }
   return `INSERT INTO helicone_settings (name, settings) VALUES ($1, $2)
@@ -138,16 +235,16 @@ export function upsertSystemSettingSql(): string {
  * compat view's extra `prompt_body` column: Experiential's prompt registry
  * serves versions from the database. On Helicone's Postgres these add nothing.
  */
-export function promptBodyColumn(): string {
-  return isExperientialPostgres() ? ",\n        prompt_body" : "";
+export function promptBodyColumn(mode: PostgresMode): string {
+  return mode === "experiential" ? ",\n        prompt_body" : "";
 }
 
 /** The placeholder for promptBodyColumn's value, parameter `$<index>`. */
-export function promptBodyValue(index: number): string {
-  return isExperientialPostgres() ? `, $${index}::jsonb` : "";
+export function promptBodyValue(mode: PostgresMode, index: number): string {
+  return mode === "experiential" ? `, $${index}::jsonb` : "";
 }
 
 /** The parameter for promptBodyColumn's value (the body as JSON text). */
-export function promptBodyParams(promptBody: unknown): string[] {
-  return isExperientialPostgres() ? [JSON.stringify(promptBody)] : [];
+export function promptBodyParams(mode: PostgresMode, promptBody: unknown): string[] {
+  return mode === "experiential" ? [JSON.stringify(promptBody)] : [];
 }

@@ -1,9 +1,9 @@
 // Next.js API route support: https://nextjs.org/docs/api-routes/introduction
 import type { NextApiRequest, NextApiResponse } from "next";
-import { dbExecute, dbQueryClickhouse } from "../../lib/api/db/dbExecute";
+import { dbQueryClickhouse, dbExecuteInMode } from "../../lib/api/db/dbExecute";
 import { Result } from "@/packages/common/result";
 import { withAdminAuth } from "../../lib/api/handlerWrappers";
-import { authUsersTable } from "@/lib/api/db/experientialPostgres";
+import { authUsersTable, PostgresMode } from "@/lib/api/db/experientialPostgres";
 
 type CountOverTime = {
   count_step: number;
@@ -64,13 +64,14 @@ GROUP BY (date_trunc('day'::text, request_created_at))
 ORDER BY (date_trunc('day'::text, request_created_at)) DESC;
 `;
 
-  const usersOverTimeQuery = `
+  const usersOverTimeQuery = (mode: PostgresMode) =>
+      `
   WITH aggregated_data AS (
     SELECT
       date_trunc('day', u.created_at) AS day,
       COUNT(u.id) AS new_users
     FROM
-      ${authUsersTable()} u
+      ${authUsersTable(mode)} u
     GROUP BY
       date_trunc('day', u.created_at)
   )
@@ -89,45 +90,49 @@ ORDER BY (date_trunc('day'::text, request_created_at)) DESC;
       all_days.day;
 `;
 
-  const growthOverTimeQuery = `
+  const growthOverTimeQuery = (mode: PostgresMode) =>
+      `
 SELECT
 date_trunc('day', u.created_at) AS time_step,
 COUNT(u.id) AS count_step
 FROM
-  ${authUsersTable()} u
+  ${authUsersTable(mode)} u
 GROUP BY
   date_trunc('day', u.created_at)
 ORDER BY
 time_step DESC;`;
 
-  const growthPerMonthQuery = `
+  const growthPerMonthQuery = (mode: PostgresMode) =>
+      `
 SELECT
 date_trunc('month', u.created_at) AS time_step,
 COUNT(u.id) AS count_step
 FROM
-  ${authUsersTable()} u
+  ${authUsersTable(mode)} u
 GROUP BY
   date_trunc('month', u.created_at)
 ORDER BY
 time_step DESC;`;
 
-  const growthPerWeekQuery = `
+  const growthPerWeekQuery = (mode: PostgresMode) =>
+      `
 SELECT
 date_trunc('week', u.created_at) AS time_step,
 COUNT(u.id) AS count_step
 FROM
-  ${authUsersTable()} u
+  ${authUsersTable(mode)} u
 GROUP BY
   date_trunc('week', u.created_at)
 ORDER BY
 time_step DESC;`;
 
-  const monthlyRetentionRateQuery = `
+  const monthlyRetentionRateQuery = (mode: PostgresMode) =>
+      `
 SELECT 
     DATE_TRUNC('month', u.created_at) AS time_step,
     COUNT(DISTINCT CASE WHEN u.last_sign_in_at >= DATE_TRUNC('month', u.created_at) + INTERVAL '1 month' THEN u.id END)::float / COUNT(DISTINCT u.id)::float AS rate
 FROM
-    ${authUsersTable()} u
+    ${authUsersTable(mode)} u
 WHERE
     u.last_sign_in_at - u.created_at > INTERVAL '1 day'
 GROUP BY 
@@ -136,12 +141,13 @@ ORDER BY
     time_step DESC;
 `;
 
-  const weeklyRetentionRateQuery = `
+  const weeklyRetentionRateQuery = (mode: PostgresMode) =>
+      `
 SELECT 
     DATE_TRUNC('week', u.created_at) AS time_step,
     COUNT(DISTINCT CASE WHEN u.last_sign_in_at >= DATE_TRUNC('week', u.created_at) + INTERVAL '1 week' THEN u.id END)::float / COUNT(DISTINCT u.id)::float AS rate
 FROM
-    ${authUsersTable()} u
+    ${authUsersTable(mode)} u
 WHERE
     u.last_sign_in_at - u.created_at > INTERVAL '1 day'
 GROUP BY 
@@ -150,12 +156,13 @@ ORDER BY
     time_step DESC;
 `;
 
-  const monthlyChurnRateQuery = `
+  const monthlyChurnRateQuery = (mode: PostgresMode) =>
+      `
 SELECT 
     DATE_TRUNC('month', u.created_at) AS time_step,
     COUNT(DISTINCT CASE WHEN u.last_sign_in_at < DATE_TRUNC('month', u.created_at) + INTERVAL '1 month' THEN u.id END)::float / COUNT(DISTINCT u.id)::float AS rate
 FROM
-    ${authUsersTable()} u
+    ${authUsersTable(mode)} u
 WHERE
     u.last_sign_in_at - u.created_at > INTERVAL '1 day'
 GROUP BY 
@@ -164,12 +171,13 @@ ORDER BY
     time_step DESC;
 `;
 
-  const weeklyChurnRateQuery = `
+  const weeklyChurnRateQuery = (mode: PostgresMode) =>
+      `
 SELECT 
     DATE_TRUNC('week', u.created_at) AS time_step,
     COUNT(DISTINCT CASE WHEN u.last_sign_in_at < DATE_TRUNC('week', u.created_at) + INTERVAL '1 week' THEN u.id END)::float / COUNT(DISTINCT u.id)::float AS rate
 FROM
-    ${authUsersTable()} u
+    ${authUsersTable(mode)} u
 WHERE
     u.last_sign_in_at - u.created_at > INTERVAL '1 day'
 GROUP BY 
@@ -178,12 +186,13 @@ ORDER BY
     time_step DESC;
 `;
 
-  const weeklyUserBounceRateQuery = `
+  const weeklyUserBounceRateQuery = (mode: PostgresMode) =>
+      `
 SELECT 
     DATE_TRUNC('week', u.created_at) AS time_step,
     COUNT(DISTINCT CASE WHEN u.last_sign_in_at < DATE_TRUNC('week', u.created_at) + INTERVAL '1 week' THEN u.id END)::float / COUNT(DISTINCT u.id)::float AS rate
 FROM
-    ${authUsersTable()} u
+    ${authUsersTable(mode)} u
 WHERE 
     u.last_sign_in_at - u.created_at < INTERVAL '1 day'
 GROUP BY 
@@ -209,18 +218,45 @@ ORDER BY
     { data: weeklyChurnRate, error: weeklyChurnRateError },
     { data: weeklyUserBounceRate, error: weeklyUserBounceRateError },
   ] = await Promise.all([
-    dbExecute<CountOverTime>(usersOverTimeQuery, []),
+    dbExecuteInMode<CountOverTime>((mode) => [
+      usersOverTimeQuery(mode),
+      [],
+    ]),
     dbQueryClickhouse<WeeklyActiveIntegrations>(weeklyActiveUsersQuery, []),
     dbQueryClickhouse<WeeklyActiveIntegrations>(monthlyActiveUsersQuery, []),
     dbQueryClickhouse<WeeklyActiveIntegrations>(dailyActiveUsersQuery, []),
-    dbExecute<CountOverTime>(growthOverTimeQuery, []),
-    dbExecute<CountOverTime>(growthPerMonthQuery, []),
-    dbExecute<CountOverTime>(growthPerWeekQuery, []),
-    dbExecute<RetentionAndChurnRate>(monthlyRetentionRateQuery, []),
-    dbExecute<RetentionAndChurnRate>(weeklyRetentionRateQuery, []),
-    dbExecute<RetentionAndChurnRate>(monthlyChurnRateQuery, []),
-    dbExecute<RetentionAndChurnRate>(weeklyChurnRateQuery, []),
-    dbExecute<RetentionAndChurnRate>(weeklyUserBounceRateQuery, []),
+    dbExecuteInMode<CountOverTime>((mode) => [
+      growthOverTimeQuery(mode),
+      [],
+    ]),
+    dbExecuteInMode<CountOverTime>((mode) => [
+      growthPerMonthQuery(mode),
+      [],
+    ]),
+    dbExecuteInMode<CountOverTime>((mode) => [
+      growthPerWeekQuery(mode),
+      [],
+    ]),
+    dbExecuteInMode<RetentionAndChurnRate>((mode) => [
+      monthlyRetentionRateQuery(mode),
+      [],
+    ]),
+    dbExecuteInMode<RetentionAndChurnRate>((mode) => [
+      weeklyRetentionRateQuery(mode),
+      [],
+    ]),
+    dbExecuteInMode<RetentionAndChurnRate>((mode) => [
+      monthlyChurnRateQuery(mode),
+      [],
+    ]),
+    dbExecuteInMode<RetentionAndChurnRate>((mode) => [
+      weeklyChurnRateQuery(mode),
+      [],
+    ]),
+    dbExecuteInMode<RetentionAndChurnRate>((mode) => [
+      weeklyUserBounceRateQuery(mode),
+      [],
+    ]),
   ]);
 
   if (integratedUsersError !== null) {

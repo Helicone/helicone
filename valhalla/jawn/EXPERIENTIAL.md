@@ -9,7 +9,7 @@ backends; each defaults to Helicone's, so unsetting them is the rollback.
 |---|---|---|
 | `CLICKHOUSE_BACKEND` | `helicone` | `experiential`: queries go to Experiential's Helicone compatibility database, each scoped to the caller's organization |
 | `HELICONE_BODY_STORE` | `s3` | `experiential`: request and response bodies come from Experiential's body route through signed links |
-| `POSTGRES_BACKEND` | `helicone` | `experiential`: jawn, web and the worker use Experiential's Postgres through its `helicone` compatibility schema (below) |
+| `POSTGRES_BACKEND` | `helicone` | `experiential`: jawn, web and the worker use Experiential's Postgres through its `helicone` compatibility schema (below); `pooler` (jawn, web): the mode is read live from the switch pooler, so a database switch needs no restart (below) |
 
 ## What changes in experiential mode
 
@@ -146,6 +146,57 @@ Writes through the reshaped views (`organization`, `organization_member`,
 in Experiential's native tables; an API key insert must carry `user_id` (as on
 Helicone's table).
 
+## Switching databases live (POSTGRES_BACKEND=pooler)
+
+jawn's and web's direct SQL can go through a PgBouncer (`helicone-sql-pooler`) whose
+switch pauses it, fences the old database, repoints it and resumes, without a restart
+and without failing a query. The SQL each database needs differs (accounts, prompt
+bodies, settings upserts, proxy-key hashing, Stripe), so the processes switch mode at
+runtime, in lockstep with the pooler.
+
+| Variable | Value |
+|---|---|
+| `POSTGRES_BACKEND` | `pooler` |
+| `SUPABASE_DATABASE_URL` / `DATABASE_URL` | `postgres://<user>:<pw>@helicone-sql-pooler:6432/helicone` (transaction mode) |
+| `DATABASE_LISTEN_URL` | `postgres://<user>:<pw>@helicone-sql-pooler:6432/helicone_listen` (session mode, LISTEN only) |
+| `POSTGRES_POOLER_READ_TOKEN` | the pooler's `/state` read token (required) |
+| `POSTGRES_POOLER_STATE_URL` | `http://helicone-sql-pooler:8080/state` (the default) |
+
+The URLs and credentials never change across a switch.
+
+- **The mode** comes from `GET /state`
+  (`{"target":"helicone"|"ours","paused":bool,"epoch":int,...}`), polled every 250 ms with a
+  500 ms timeout (`packages/common/postgres/poolerMode.ts`). Until the first good answer
+  the mode is unknown: `/readyz` answers 503 and mode-dependent work waits or fails. A
+  failed, non-2xx, unreadable or older-epoch answer keeps the last known mode; nothing
+  is ever guessed.
+- **Waiting, not failing.** While `/state` says paused, `dbExecute` and every
+  mode-dependent operation wait (up to 20 s) before they start. The pooler client's
+  `connectionTimeoutMillis` and `query_timeout` are 25 s, above the pause bound, so a
+  query queued in the pooler waits out the switch.
+- **One logical write, one mode, one transaction.** Every statement whose SQL depends on
+  the mode is built from the mode handed to it (`dbExecuteInMode`, `runInMode` in
+  `lib/shared/db/modeTransaction.ts`; web: `dbExecuteInMode` in
+  `lib/api/db/dbExecute.ts`), and every multi-statement write runs in `runInMode`: the
+  mode is read ONCE, all statements run in ONE transaction, and the transaction's first
+  statement checks the database's identity
+  (`to_regclass('helicone.organization') is not null`, true only on Experiential's).
+  A write built for the old database that reaches the new one rolls back before any of
+  it runs and is rebuilt in the new mode. Writes audited into one transaction: prompt
+  create, new version, environments, delete, legacy template edit and promotion; org
+  create and owner change; member role change and org deletion (staff); in-app thread
+  upsert; invoice create; evaluator delete; proxy-key create; dataset row add and body
+  update; terms acceptance.
+- **Proxy keys** are hashed and verified in the app whenever the backend is not
+  `helicone` (the stored format is the same on both databases).
+- **LISTEN** (`controlPlane/dbListener.ts`) reconnects with backoff (250 ms doubling to
+  10 s) after an error or end, and after every reconnect, and every pooler epoch change,
+  re-sends the full key set to every connected gateway (notifications during the gap are
+  lost).
+
+Unset or `helicone`, none of this runs: no transaction or guard is added, and the reader
+is never created.
+
 ## The log consumer's side effects (lib/experiential/experientialConsumer.ts)
 
 At `LOG_SINK=experiential` neither the worker nor the async routes send an SQS
@@ -199,6 +250,12 @@ split. `worker/test/alerts/experientialCrons.spec.ts` covers the wrapper, the st
 the gating.
 
 ## Tests
+
+`packages/__tests__/poolerMode.test.ts` (the mode reader: unknown until read, stale and
+unreachable keep the last mode, older epochs ignored, pause and resume),
+`src/lib/shared/db/__tests__/runInMode.test.ts` (one guarded transaction, rebuild after a
+mismatch, waiting out a pause, a prompt create in one transaction, Helicone unchanged) and
+`src/controlPlane/__tests__/dbListener.test.ts` (reconnect with backoff and re-send).
 
 `src/lib/db/__tests__/experientialPostgres.test.ts` pins both SQL forms of every
 `POSTGRES_BACKEND` switch and the boot checks; `packages/__tests__/sodiumPwhash.test.ts`

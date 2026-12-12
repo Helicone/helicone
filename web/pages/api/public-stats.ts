@@ -1,8 +1,8 @@
 // Next.js API route support: https://nextjs.org/docs/api-routes/introduction
 import type { NextApiRequest, NextApiResponse } from "next";
-import { dbExecute, dbQueryClickhouse } from "../../lib/api/db/dbExecute";
+import { dbQueryClickhouse, dbExecuteInMode } from "../../lib/api/db/dbExecute";
 import { ok } from "@/packages/common/result";
-import { authUsersTable } from "@/lib/api/db/experientialPostgres";
+import { authUsersTable, PostgresMode } from "@/lib/api/db/experientialPostgres";
 
 export async function getModelUsageOverTime() {
   const LastMonthStatsQuery = `
@@ -13,11 +13,12 @@ FROM request_response_rmt
 WHERE created_at > now() - INTERVAL '1 month'
 `;
 
-  const getUserCountQuery = `
+  const getUserCountQuery = (mode: PostgresMode) =>
+      `
 SELECT
   COUNT(DISTINCT u.id) AS count
 FROM
-  ${authUsersTable()} u
+  ${authUsersTable(mode)} u
 `;
 
   const getTotalRequestCountQuery = `
@@ -36,9 +37,12 @@ request_response_rmt
       count_step: number;
       request_count_step: number;
     }>(LastMonthStatsQuery, []),
-    dbExecute<{
+    dbExecuteInMode<{
       count: number;
-    }>(getUserCountQuery, []),
+    }>((mode) => [
+      getUserCountQuery(mode),
+      [],
+    ]),
     dbQueryClickhouse<{
       count: number;
     }>(getTotalRequestCountQuery, []),

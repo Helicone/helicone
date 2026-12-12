@@ -10,6 +10,16 @@ import {
   compatDatabase,
   isExperientialClickhouse,
 } from "./experientialClickhouse";
+import {
+  PostgresMode,
+  currentPostgresMode,
+  isPoolerPostgres,
+  poolerModeReader,
+} from "./experientialPostgres";
+import {
+  isModeMismatchError,
+  modeGuardSql,
+} from "@helicone-package/common/postgres/poolerMode";
 
 export function paramsToValues(params: (number | string | boolean | Date)[]) {
   return params
@@ -118,23 +128,11 @@ export async function dbExecute<T>(
   query: string,
   parameters: any[],
 ): Promise<Result<T[], string>> {
-  const ssl =
-    process.env.VERCEL_ENV && process.env.VERCEL_ENV !== "development"
-      ? {
-          rejectUnauthorized: true,
-          ca: SecretManager.getSecret("SUPABASE_SSL_CERT_CONTENTS")!
-            .split("\\n")
-            .join("\n"),
-        }
-      : undefined;
-
-  const client = new Client({
-    connectionString: SecretManager.getSecret(
-      "DATABASE_URL",
-      "SUPABASE_DATABASE_URL",
-    ),
-    ssl,
-  });
+  if (isPoolerPostgres()) {
+    // The switch pooler is paused while it repoints: wait (bounded) first.
+    await poolerModeReader().waitUntilServing(POOLER_SWITCH_WAIT_MS);
+  }
+  const client = newClient();
   try {
     // Let's print out the time it takes to execute the query
     await client.connect();
@@ -148,6 +146,87 @@ export async function dbExecute<T>(
     logger.error({ query, parameters, error: err }, "Error executing query");
     await client.end();
     return { data: null, error: DB_QUERY_ERROR_MESSAGE };
+  }
+}
+
+/** Above the switch's pause bound: a query that waits out a switch is not failed. */
+export const POOLER_SWITCH_WAIT_MS = 20000;
+const POOLER_CLIENT_TIMEOUT_MS = 25000;
+const MODE_ATTEMPTS = 3;
+
+function newClient(): Client {
+  const ssl =
+    process.env.VERCEL_ENV && process.env.VERCEL_ENV !== "development"
+      ? {
+          rejectUnauthorized: true,
+          ca: SecretManager.getSecret("SUPABASE_SSL_CERT_CONTENTS")!
+            .split("\\n")
+            .join("\n"),
+        }
+      : undefined;
+  return new Client({
+    connectionString: SecretManager.getSecret(
+      "DATABASE_URL",
+      "SUPABASE_DATABASE_URL",
+    ),
+    ssl,
+    // Behind the switch pooler a connect or query may wait out a pause.
+    ...(isPoolerPostgres()
+      ? {
+          connectionTimeoutMillis: POOLER_CLIENT_TIMEOUT_MS,
+          query_timeout: POOLER_CLIENT_TIMEOUT_MS,
+        }
+      : {}),
+  });
+}
+
+/**
+ * One statement whose SQL depends on the Postgres mode: `build` receives the
+ * mode and returns the query and its parameters.
+ *
+ * POSTGRES_BACKEND=pooler: the statement runs in its own transaction whose
+ * first statement checks the database is the one the mode names; after a
+ * switch the transaction rolls back before the statement runs, and the
+ * statement is rebuilt in the pooler's new mode. Otherwise it runs as before.
+ */
+export async function dbExecuteInMode<T>(
+  build: (mode: PostgresMode) => [string, any[]],
+): Promise<Result<T[], string>> {
+  if (!isPoolerPostgres()) {
+    const [query, parameters] = build(currentPostgresMode());
+    return dbExecute<T>(query, parameters);
+  }
+  const reader = poolerModeReader();
+  for (let attempt = 1; ; attempt++) {
+    await reader.waitUntilServing(POOLER_SWITCH_WAIT_MS);
+    let mode: PostgresMode;
+    try {
+      mode = reader.requireMode();
+    } catch (err) {
+      logger.error({ error: err }, "Postgres mode unknown");
+      return { data: null, error: DB_QUERY_ERROR_MESSAGE };
+    }
+    const [query, parameters] = build(mode);
+    const client = newClient();
+    try {
+      await client.connect();
+      await client.query("BEGIN");
+      await client.query(modeGuardSql(mode));
+      const result = await client.query(query, parameters);
+      await client.query("COMMIT");
+      await client.end();
+      return { data: result.rows, error: null };
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      await client.end().catch(() => undefined);
+      if (isModeMismatchError(err) && attempt < MODE_ATTEMPTS) {
+        logger.warn({ mode, attempt }, "postgres_mode_mismatch: rebuilding");
+        await reader.waitForModeChange(mode, POOLER_SWITCH_WAIT_MS);
+        continue;
+      }
+      logger.error({ query, parameters, error: err }, "Error executing query");
+      return { data: null, error: DB_QUERY_ERROR_MESSAGE };
+    }
   }
 }
 

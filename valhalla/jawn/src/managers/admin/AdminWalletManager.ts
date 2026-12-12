@@ -3,13 +3,14 @@ import { err, ok, Result } from "../../packages/common/result";
 import { COST_PRECISION_MULTIPLIER } from "@helicone-package/cost/costCalc";
 import { ENVIRONMENT } from "../../lib/clients/constant";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
+import { runInMode } from "../../lib/shared/db/modeTransaction";
 import { clickhouseDb } from "../../lib/db/ClickhouseWrapper";
 import {
   getTotalCacheTokenAdjustment,
   PTB_BILLING_FILTER,
   ptbSpendSql,
 } from "../../utils/cacheTokenAdjustments";
-import { authUsersTable, stripePaymentsSql } from "../../lib/db/experientialPostgres";
+import { authUsersTable, stripePaymentsSql, currentPostgresMode } from "../../lib/db/experientialPostgres";
 
 // Timeout constants for wallet API calls
 const WALLET_STATE_FETCH_TIMEOUT = 3000; // 3 seconds for batch wallet state fetching
@@ -190,6 +191,8 @@ export class AdminWalletManager extends BaseManager {
     page: number = 0,
     pageSize: number = 100
   ): Promise<Result<DashboardData, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     const clickhouseSpendResult = await clickhouseDb.dbQuery<{
       organization_id: string;
       total_cost: number;
@@ -222,7 +225,7 @@ export class AdminWalletManager extends BaseManager {
           organization.name ILIKE $2 OR
           organization.id::text ILIKE $2 OR
           organization.stripe_customer_id ILIKE $2 OR
-          ${authUsersTable()}.email ILIKE $2
+          ${authUsersTable(currentPostgresMode())}.email ILIKE $2
         )`
       : "";
 
@@ -233,7 +236,7 @@ export class AdminWalletManager extends BaseManager {
       queryParams.push(`%${search}%`);
     }
 
-    const payments = stripePaymentsSql("$1");
+    const payments = stripePaymentsSql(currentPostgresMode(), "$1");
     const allOrgsResult = await dbExecute<{
       org_id: string;
       org_name: string;
@@ -252,12 +255,12 @@ export class AdminWalletManager extends BaseManager {
           organization.name as org_name,
           organization.stripe_customer_id,
           organization.tier,
-          ${authUsersTable()}.email as owner_email,
+          ${authUsersTable(currentPostgresMode())}.email as owner_email,
           organization.allow_negative_balance,
           organization.credit_limit,
           ${payments.columns}
         FROM organization
-        LEFT JOIN ${authUsersTable()} ON organization.owner = ${authUsersTable()}.id
+        LEFT JOIN ${authUsersTable(currentPostgresMode())} ON organization.owner = ${authUsersTable(currentPostgresMode())}.id
         ${payments.join}
         WHERE organization.soft_delete = false
         ${searchFilter}
@@ -266,7 +269,7 @@ export class AdminWalletManager extends BaseManager {
           organization.name,
           organization.stripe_customer_id,
           organization.tier,
-          ${authUsersTable()}.email,
+          ${authUsersTable(currentPostgresMode())}.email,
           organization.allow_negative_balance,
           organization.credit_limit
         `,
@@ -379,6 +382,7 @@ export class AdminWalletManager extends BaseManager {
       },
       isProduction: ENVIRONMENT === "production",
     });
+  });
   }
 
   async getDashboardWithPostgresSort(
@@ -393,13 +397,15 @@ export class AdminWalletManager extends BaseManager {
     page: number = 0,
     pageSize: number = 100
   ): Promise<Result<DashboardData, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     // Build search filter
     const searchFilter = search
       ? `AND (
           organization.name ILIKE $1 OR
           organization.id::text ILIKE $1 OR
           organization.stripe_customer_id ILIKE $1 OR
-          ${authUsersTable()}.email ILIKE $1
+          ${authUsersTable(currentPostgresMode())}.email ILIKE $1
         )`
       : "";
 
@@ -438,7 +444,7 @@ export class AdminWalletManager extends BaseManager {
 
     // Get ALL organizations with payment data in a single query
     // This allows admins to manage wallets even without Stripe integration
-    const payments = stripePaymentsSql(`$${search ? 2 : 1}`);
+    const payments = stripePaymentsSql(currentPostgresMode(), `$${search ? 2 : 1}`);
     const orgsResult = await dbExecute<{
       org_id: string;
       org_name: string;
@@ -457,12 +463,12 @@ export class AdminWalletManager extends BaseManager {
           organization.name as org_name,
           organization.stripe_customer_id,
           organization.tier,
-          ${authUsersTable()}.email as owner_email,
+          ${authUsersTable(currentPostgresMode())}.email as owner_email,
           organization.allow_negative_balance,
           organization.credit_limit,
           ${payments.columns}
         FROM organization
-        LEFT JOIN ${authUsersTable()} ON organization.owner = ${authUsersTable()}.id
+        LEFT JOIN ${authUsersTable(currentPostgresMode())} ON organization.owner = ${authUsersTable(currentPostgresMode())}.id
         ${payments.join}
         WHERE organization.soft_delete = false
         ${searchFilter}
@@ -471,7 +477,7 @@ export class AdminWalletManager extends BaseManager {
           organization.name,
           organization.stripe_customer_id,
           organization.tier,
-          ${authUsersTable()}.email,
+          ${authUsersTable(currentPostgresMode())}.email,
           organization.allow_negative_balance,
           organization.credit_limit,
           organization.created_at
@@ -584,5 +590,6 @@ export class AdminWalletManager extends BaseManager {
       },
       isProduction: ENVIRONMENT === "production",
     });
+  });
   }
 }

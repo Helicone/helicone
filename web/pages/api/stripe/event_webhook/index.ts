@@ -1,4 +1,4 @@
-import { buildDynamicUpdateQuery, dbExecute } from "@/lib/api/db/dbExecute";
+import { buildDynamicUpdateQuery, dbExecute, dbExecuteInMode } from "@/lib/api/db/dbExecute";
 import {
   getEvaluatorUsage,
   getExperimentUsage,
@@ -12,18 +12,22 @@ import { buffer } from "micro";
 import { NextApiRequest, NextApiResponse } from "next";
 import Stripe from "stripe";
 import { logger } from "@/lib/telemetry/logger";
-import { authUsersTable } from "@/lib/api/db/experientialPostgres";
+import { authUsersTable, PostgresMode } from "@/lib/api/db/experientialPostgres";
 
 async function getUserIdFromEmail(email: string): Promise<string | null> {
   try {
-    const query = `
+    const query = (mode: PostgresMode) =>
+      `
       SELECT id 
-      FROM ${authUsersTable()} 
+      FROM ${authUsersTable(mode)} 
       WHERE email = $1
       LIMIT 1
     `;
 
-    const result = await dbExecute<{ id: string }>(query, [email]);
+    const result = await dbExecuteInMode<{ id: string }>((mode) => [
+      query(mode),
+      [email],
+    ]);
 
     if (result.data && Array.isArray(result.data) && result.data.length > 0) {
       return result.data[0].id;

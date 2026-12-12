@@ -22,6 +22,7 @@ import {
 import { clickhouseDb } from "../../lib/db/ClickhouseWrapper";
 import { Database } from "../../lib/db/database.types";
 import { dbExecute, dbQueryClickhouse } from "../../lib/shared/db/dbExecute";
+import { dbExecuteInMode } from "../../lib/shared/db/modeTransaction";
 import { buildFilterWithAuthClickHouse } from "@helicone-package/filters/filters";
 import { getHeliconeAuthClient } from "../../packages/common/auth/server/AuthClientFactory";
 import { AuthParams } from "../../packages/common/auth/types";
@@ -71,10 +72,10 @@ const getProProductPrices = async (): Promise<
         } else {
           if (defaultPriceId) {
             // Populate with default prices
-            dbExecute(
-              upsertSystemSettingSql(),
+            dbExecuteInMode((mode) => [
+              upsertSystemSettingSql(mode),
               [`price:${productId}`, JSON.stringify(defaultPriceId)],
-            );
+            ]);
           }
         }
         return { [productId]: defaultPriceId };

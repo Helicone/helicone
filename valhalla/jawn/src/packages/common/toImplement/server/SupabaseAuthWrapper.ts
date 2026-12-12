@@ -7,6 +7,7 @@ import {
   Role,
 } from "../../auth/types";
 import { dbExecute } from "../../../../lib/shared/db/dbExecute";
+import { dbExecuteInMode } from "../../../../lib/shared/db/modeTransaction";
 import { err, ok, Result } from "../../result";
 import { HeliconeAuthClient } from "../../auth/server/HeliconeAuthClient";
 import { AuthParams } from "../../auth/types";
@@ -20,7 +21,7 @@ import { SupabaseClient } from "@supabase/supabase-js";
 import { hashAuth } from "../../../../lib/db/hash";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
 import { authenticateBearer } from "./common";
-import { authUsersTable, isExperientialPostgres } from "../../../../lib/db/experientialPostgres";
+import { authUsersTable, postgresBackend, PostgresMode } from "../../../../lib/db/experientialPostgres";
 import { nodeArgon2 } from "../../../../../../../packages/common/proxyKeys/nodeArgon2";
 import { verifyProxyKey } from "../../../../../../../packages/common/proxyKeys/sodiumPwhash";
 
@@ -234,8 +235,9 @@ export class SupabaseConnector {
       return err("Proxy key not found in storedProxyKey");
     }
 
-    if (isExperientialPostgres()) {
-      // No pgsodium on Experiential's Postgres: verify the stored libsodium
+    if (postgresBackend() !== "helicone") {
+      // No pgsodium on Experiential's Postgres, and the hash format is the same on
+    // both databases: behind the switch pooler (either database) verify the stored libsodium
       // hash in the app.
       if (
         !(await verifyProxyKey(
@@ -413,13 +415,14 @@ export class SupabaseAuthWrapper implements HeliconeAuthClient {
     });
   }
   async getUserByEmail(email: string): HeliconeUserResult {
-    const getUserIdQuery = `
-      SELECT id FROM ${authUsersTable()} WHERE email = $1 LIMIT 1
+    const getUserIdQuery = (mode: PostgresMode) =>
+      `
+      SELECT id FROM ${authUsersTable(mode)} WHERE email = $1 LIMIT 1
     `;
-    let { data: userId, error: userIdError } = await dbExecute<{ id: string }>(
-      getUserIdQuery,
-      [email]
-    );
+    let { data: userId, error: userIdError } = await dbExecuteInMode<{ id: string }>((mode) => [
+      getUserIdQuery(mode),
+      [email],
+    ]);
 
     if (userIdError) {
       return err(userIdError ?? "User not found");

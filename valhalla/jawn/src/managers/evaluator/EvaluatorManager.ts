@@ -7,7 +7,7 @@ import {
 } from "../../controllers/public/evaluatorController";
 import { LLMAsAJudge } from "../../lib/clients/LLMAsAJudge/LLMAsAJudge";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
-import { HELICONE_DB } from "../../lib/shared/db/pgpClient";
+import { dbTx } from "../../lib/shared/db/modeTransaction";
 import { Result, err, ok, resultMap } from "../../packages/common/result";
 import { HeliconeRequest, LlmSchema } from "@helicone-package/llm-mapper/types";
 import { BaseManager } from "../BaseManager";
@@ -252,7 +252,7 @@ export class EvaluatorManager extends BaseManager {
     }
 
     try {
-      await HELICONE_DB.tx(async (t) => {
+      await dbTx(async (t) => {
         await t.none(
           `DELETE FROM evaluator_experiments_v3
            WHERE evaluator = $1

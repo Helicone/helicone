@@ -16,6 +16,7 @@ import {
 import { clickhouseDb } from "../../lib/db/ClickhouseWrapper";
 import { prepareRequestAzure } from "../../lib/experiment/requestPrep/azure";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
+import { dbExecuteInMode, runInMode } from "../../lib/shared/db/modeTransaction";
 import type { JawnAuthenticatedRequest } from "../../types/request";
 import type { AuthParams } from "../../packages/common/auth/types";
 import { Setting, SettingsManager } from "../../utils/settings";
@@ -33,7 +34,7 @@ import { InAppThread } from "../../managers/InAppThreadsManager";
 import { HeliconeSqlManager } from "../../managers/HeliconeSqlManager";
 import { SlackService } from "../../services/SlackService";
 import { validate as uuidValidate } from "uuid";
-import { authUsersTable, upsertSystemSettingSql } from "../../lib/db/experientialPostgres";
+import { authUsersTable, upsertSystemSettingSql, PostgresMode } from "../../lib/db/experientialPostgres";
 
 export interface HelixThreadSummary {
   id: string;
@@ -261,7 +262,8 @@ export class AdminController extends Controller {
     const orgIds = topOrgsResult.data.map((org) => org.organization_id);
 
     // Fetch organization details
-    const orgQuery = `
+    const orgQuery = (mode: PostgresMode) =>
+      `
       SELECT
         o.id, o.name, o.created_at, o.owner, o.tier,
         o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status,
@@ -277,7 +279,7 @@ export class AdminController extends Controller {
         ) AS members
       FROM organization o
       LEFT JOIN organization_member om ON o.id = om.organization
-      LEFT JOIN ${authUsersTable()} u ON om.member = u.id
+      LEFT JOIN ${authUsersTable(mode)} u ON om.member = u.id
       WHERE o.id = ANY($1::uuid[])
       -- Every selected column, not just the key: on the Experiential compatibility
       -- views there is no primary key to make the others functionally dependent.
@@ -285,7 +287,7 @@ export class AdminController extends Controller {
         o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status
     `;
 
-    const orgResult = await dbExecute<{
+    const orgResult = await dbExecuteInMode<{
       id: string;
       name: string;
       created_at: string;
@@ -301,7 +303,10 @@ export class AdminController extends Controller {
         role: string;
         last_sign_in_at: string | null;
       }[];
-    }>(orgQuery, [orgIds]);
+    }>((mode) => [
+      orgQuery(mode),
+      [orgIds],
+    ]);
 
     // Fetch usage data for each organization
     const usagePromises = orgIds.map(async (orgId) => {
@@ -676,12 +681,13 @@ export class AdminController extends Controller {
       );
     }
 
-    let orgQuery = `
+    let orgQuery = (mode: PostgresMode) =>
+      `
       WITH matching_orgs AS (
         SELECT DISTINCT o.id
         FROM organization o
         LEFT JOIN organization_member om ON o.id = om.organization
-        LEFT JOIN ${authUsersTable()} u ON om.member = u.id OR o.owner = u.id
+        LEFT JOIN ${authUsersTable(mode)} u ON om.member = u.id OR o.owner = u.id
         WHERE ${
           organizationId
             ? "o.id = $1"
@@ -705,7 +711,7 @@ export class AdminController extends Controller {
         ) AS members
       FROM organization o
       LEFT JOIN organization_member om ON o.id = om.organization
-      LEFT JOIN ${authUsersTable()} u ON om.member = u.id
+      LEFT JOIN ${authUsersTable(mode)} u ON om.member = u.id
       WHERE o.id IN (SELECT id FROM matching_orgs)
       -- Every selected column, not just the key: on the Experiential compatibility
       -- views there is no primary key to make the others functionally dependent.
@@ -723,7 +729,7 @@ export class AdminController extends Controller {
       queryParams.push(email);
     }
 
-    const orgResult = await dbExecute<{
+    const orgResult = await dbExecuteInMode<{
       id: string;
       name: string;
       created_at: string;
@@ -739,7 +745,10 @@ export class AdminController extends Controller {
         role: string;
         last_sign_in_at: string | null;
       }[];
-    }>(orgQuery, queryParams);
+    }>((mode) => [
+      orgQuery(mode),
+      queryParams,
+    ]);
 
     if (!orgResult.data || orgResult.data.length === 0) {
       return { organizations: [] };
@@ -875,12 +884,13 @@ export class AdminController extends Controller {
     }
 
     // Intelligent search across multiple fields
-    const orgQuery = `
+    const orgQuery = (mode: PostgresMode) =>
+      `
       WITH matching_orgs AS (
         SELECT DISTINCT o.id
         FROM organization o
         LEFT JOIN organization_member om ON o.id = om.organization
-        LEFT JOIN ${authUsersTable()} u ON om.member = u.id OR o.owner = u.id
+        LEFT JOIN ${authUsersTable(mode)} u ON om.member = u.id OR o.owner = u.id
         WHERE
           o.id::text = $1
           OR o.name ILIKE '%' || $1 || '%'
@@ -902,7 +912,7 @@ export class AdminController extends Controller {
         ) AS members
       FROM organization o
       LEFT JOIN organization_member om ON o.id = om.organization
-      LEFT JOIN ${authUsersTable()} u ON om.member = u.id
+      LEFT JOIN ${authUsersTable(mode)} u ON om.member = u.id
       WHERE o.id IN (SELECT id FROM matching_orgs)
       -- Every selected column, not just the key: on the Experiential compatibility
       -- views there is no primary key to make the others functionally dependent.
@@ -911,7 +921,7 @@ export class AdminController extends Controller {
       LIMIT 20
     `;
 
-    const orgResult = await dbExecute<{
+    const orgResult = await dbExecuteInMode<{
       id: string;
       name: string;
       created_at: string;
@@ -927,7 +937,10 @@ export class AdminController extends Controller {
         role: string;
         last_sign_in_at: string | null;
       }[];
-    }>(orgQuery, [query.trim()]);
+    }>((mode) => [
+      orgQuery(mode),
+      [query.trim()],
+    ]);
 
     if (!orgResult.data || orgResult.data.length === 0) {
       return { organizations: [] };
@@ -1058,7 +1071,8 @@ export class AdminController extends Controller {
 
     // Fast search - only org details, no usage data
     // Filter out demo orgs and sort by match relevance
-    const orgQuery = `
+    const orgQuery = (mode: PostgresMode) =>
+      `
       WITH matching_orgs AS (
         SELECT DISTINCT
           o.id,
@@ -1070,11 +1084,11 @@ export class AdminController extends Controller {
             -- Exact email match
             WHEN EXISTS (
               SELECT 1 FROM organization_member om2
-              LEFT JOIN ${authUsersTable()} u2 ON om2.member = u2.id
+              LEFT JOIN ${authUsersTable(mode)} u2 ON om2.member = u2.id
               WHERE om2.organization = o.id
               AND LOWER(u2.email) = LOWER($1)
             ) OR EXISTS (
-              SELECT 1 FROM ${authUsersTable()} u2
+              SELECT 1 FROM ${authUsersTable(mode)} u2
               WHERE u2.id = o.owner
               AND LOWER(u2.email) = LOWER($1)
             ) THEN 3
@@ -1089,11 +1103,11 @@ export class AdminController extends Controller {
             -- Email starts with query (e.g., query is email prefix or domain)
             WHEN EXISTS (
               SELECT 1 FROM organization_member om2
-              LEFT JOIN ${authUsersTable()} u2 ON om2.member = u2.id
+              LEFT JOIN ${authUsersTable(mode)} u2 ON om2.member = u2.id
               WHERE om2.organization = o.id
               AND u2.email ILIKE $1 || '%'
             ) OR EXISTS (
-              SELECT 1 FROM ${authUsersTable()} u2
+              SELECT 1 FROM ${authUsersTable(mode)} u2
               WHERE u2.id = o.owner
               AND u2.email ILIKE $1 || '%'
             ) THEN 6
@@ -1102,11 +1116,11 @@ export class AdminController extends Controller {
             -- Email contains query (e.g., partial email or domain)
             WHEN EXISTS (
               SELECT 1 FROM organization_member om2
-              LEFT JOIN ${authUsersTable()} u2 ON om2.member = u2.id
+              LEFT JOIN ${authUsersTable(mode)} u2 ON om2.member = u2.id
               WHERE om2.organization = o.id
               AND u2.email ILIKE '%' || $1 || '%'
             ) OR EXISTS (
-              SELECT 1 FROM ${authUsersTable()} u2
+              SELECT 1 FROM ${authUsersTable(mode)} u2
               WHERE u2.id = o.owner
               AND u2.email ILIKE '%' || $1 || '%'
             ) THEN 8
@@ -1121,12 +1135,12 @@ export class AdminController extends Controller {
             OR o.name ILIKE '%' || $1 || '%'
             OR EXISTS (
               SELECT 1 FROM organization_member om2
-              LEFT JOIN ${authUsersTable()} u2 ON om2.member = u2.id
+              LEFT JOIN ${authUsersTable(mode)} u2 ON om2.member = u2.id
               WHERE om2.organization = o.id
               AND (u2.email ILIKE '%' || $1 || '%' OR om2.member::text = $1)
             )
             OR EXISTS (
-              SELECT 1 FROM ${authUsersTable()} u2
+              SELECT 1 FROM ${authUsersTable(mode)} u2
               WHERE u2.id = o.owner
               AND (u2.email ILIKE '%' || $1 || '%' OR o.owner::text = $1)
             )
@@ -1150,7 +1164,7 @@ export class AdminController extends Controller {
       FROM organization o
       INNER JOIN matching_orgs m ON o.id = m.id
       LEFT JOIN organization_member om ON o.id = om.organization
-      LEFT JOIN ${authUsersTable()} u ON om.member = u.id
+      LEFT JOIN ${authUsersTable(mode)} u ON om.member = u.id
       GROUP BY o.id, o.name, o.created_at, o.owner, o.tier,
                o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status,
                o.gateway_discount_enabled, m.match_score
@@ -1159,7 +1173,8 @@ export class AdminController extends Controller {
     `;
 
     // Count total matching orgs
-    const countQuery = `
+    const countQuery = (mode: PostgresMode) =>
+      `
       WITH matching_orgs AS (
         SELECT DISTINCT o.id
         FROM organization o
@@ -1170,12 +1185,12 @@ export class AdminController extends Controller {
             OR o.name ILIKE '%' || $1 || '%'
             OR EXISTS (
               SELECT 1 FROM organization_member om2
-              LEFT JOIN ${authUsersTable()} u2 ON om2.member = u2.id
+              LEFT JOIN ${authUsersTable(mode)} u2 ON om2.member = u2.id
               WHERE om2.organization = o.id
               AND (u2.email ILIKE '%' || $1 || '%' OR om2.member::text = $1)
             )
             OR EXISTS (
-              SELECT 1 FROM ${authUsersTable()} u2
+              SELECT 1 FROM ${authUsersTable(mode)} u2
               WHERE u2.id = o.owner
               AND (u2.email ILIKE '%' || $1 || '%' OR o.owner::text = $1)
             )
@@ -1185,7 +1200,7 @@ export class AdminController extends Controller {
     `;
 
     const [orgResult, countResult] = await Promise.all([
-      dbExecute<{
+      dbExecuteInMode<{
         id: string;
         name: string;
         created_at: string;
@@ -1203,8 +1218,14 @@ export class AdminController extends Controller {
           role: string;
           last_sign_in_at: string | null;
         }[];
-      }>(orgQuery, [query.trim(), limit, offset]),
-      dbExecute<{ total: string }>(countQuery, [query.trim()]),
+      }>((mode) => [
+      orgQuery(mode),
+      [query.trim(), limit, offset],
+    ]),
+      dbExecuteInMode<{ total: string }>((mode) => [
+      countQuery(mode),
+      [query.trim()],
+    ]),
     ]);
 
     // Remove match_score from results before returning
@@ -1254,7 +1275,8 @@ export class AdminController extends Controller {
     const safeLimit = Math.min(Math.max(limit, 1), 100);
     const safeOffset = Math.max(offset, 0);
 
-    const userQuery = `
+    const userQuery = (mode: PostgresMode) =>
+      `
       WITH matching_users AS (
         SELECT
           u.id,
@@ -1269,7 +1291,7 @@ export class AdminController extends Controller {
             WHEN u.id::text = $1 THEN 4
             ELSE 5
           END AS match_score
-        FROM ${authUsersTable()} u
+        FROM ${authUsersTable(mode)} u
         WHERE
           u.email ILIKE '%' || $1 || '%'
           OR u.id::text = $1
@@ -1309,16 +1331,17 @@ export class AdminController extends Controller {
       ORDER BY mu.match_score, mu.email
     `;
 
-    const countQuery = `
+    const countQuery = (mode: PostgresMode) =>
+      `
       SELECT COUNT(*)::int as total
-      FROM ${authUsersTable()} u
+      FROM ${authUsersTable(mode)} u
       WHERE
         u.email ILIKE '%' || $1 || '%'
         OR u.id::text = $1
     `;
 
     const [userResult, countResult] = await Promise.all([
-      dbExecute<{
+      dbExecuteInMode<{
         id: string;
         email: string;
         created_at: string;
@@ -1333,8 +1356,14 @@ export class AdminController extends Controller {
           | null;
         is_admin: boolean;
         match_score: number;
-      }>(userQuery, [sanitizedQuery, safeLimit, safeOffset]),
-      dbExecute<{ total: number }>(countQuery, [sanitizedQuery]),
+      }>((mode) => [
+      userQuery(mode),
+      [sanitizedQuery, safeLimit, safeOffset],
+    ]),
+      dbExecuteInMode<{ total: number }>((mode) => [
+      countQuery(mode),
+      [sanitizedQuery],
+    ]),
     ]);
 
     const users =
@@ -1378,6 +1407,8 @@ export class AdminController extends Controller {
     @Path() memberId: string,
     @Body() body: { role: string }
   ): Promise<Result<null, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     await authCheckThrow(request.authParams);
 
     // If changing to owner, we need to transfer ownership
@@ -1427,6 +1458,7 @@ export class AdminController extends Controller {
     }
 
     return ok(null);
+  });
   }
 
   @Patch("/org/{orgId}/gateway-discount")
@@ -1454,16 +1486,18 @@ export class AdminController extends Controller {
     @Request() request: JawnAuthenticatedRequest,
     @Path() orgId: string
   ): Promise<Result<null, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     await authCheckThrow(request.authParams);
 
     // Hardcoded target owner email for security - never trust frontend input
     const TARGET_OWNER_EMAIL = "cole+10@helicone.ai";
 
     // Get the target owner user ID from email
-    const targetUserResult = await dbExecute<{ id: string }>(
-      `SELECT id FROM ${authUsersTable()} WHERE email = $1`,
-      [TARGET_OWNER_EMAIL]
-    );
+    const targetUserResult = await dbExecuteInMode<{ id: string }>((mode) => [
+      `SELECT id FROM ${authUsersTable(mode)} WHERE email = $1`,
+      [TARGET_OWNER_EMAIL],
+    ]);
 
     if (targetUserResult.error || !targetUserResult.data?.[0]) {
       return err(`Target owner email not found: ${TARGET_OWNER_EMAIL}`);
@@ -1502,6 +1536,7 @@ export class AdminController extends Controller {
     }
 
     return ok(null);
+  });
   }
 
   @Get("/org-usage-light/{orgId}")
@@ -1686,10 +1721,10 @@ export class AdminController extends Controller {
   ): Promise<void> {
     await authCheckThrow(request.authParams);
 
-    const { error } = await dbExecute(
-      upsertSystemSettingSql(),
-      [body.name, JSON.stringify(body.settings)]
-    );
+    const { error } = await dbExecuteInMode((mode) => [
+      upsertSystemSettingSql(mode),
+      [body.name, JSON.stringify(body.settings)],
+    ]);
 
     if (error) {
       throw new Error(error);
@@ -1789,16 +1824,16 @@ export class AdminController extends Controller {
   }> {
     await authCheckThrow(request.authParams);
 
-    const orgData = await dbExecute<{
+    const orgData = await dbExecuteInMode<{
       count: string;
       day: string;
-    }>(
+    }>((mode) => [
       `
       SELECT
         count(*) as count,
         date_trunc('${body.groupBy}', o.created_at) AS day
       FROM organization o
-      INNER JOIN ${authUsersTable()} u ON o.owner = u.id
+      INNER JOIN ${authUsersTable(mode)} u ON o.owner = u.id
       WHERE
         o.created_at > now() - INTERVAL '${body.timeFilter}'
         AND u.email NOT LIKE '%helicone.ai%'
@@ -1807,47 +1842,47 @@ export class AdminController extends Controller {
       ORDER BY day ASC
 
     `,
-      []
-    );
+      [],
+    ]);
 
-    const userData = await dbExecute<{
+    const userData = await dbExecuteInMode<{
       count: string;
       day: string;
-    }>(
+    }>((mode) => [
       `
       SELECT
         count(*) as count,
         date_trunc('${body.groupBy}', created_at) AS day
-      FROM ${authUsersTable()}
+      FROM ${authUsersTable(mode)}
       WHERE
         created_at > now() - INTERVAL '${body.timeFilter}'
         AND email NOT LIKE '%helicone.ai%'
       GROUP BY day
       ORDER BY day ASC
     `,
-      []
-    );
+      [],
+    ]);
 
-    const countBeforeTimeFilter = await dbExecute<{
+    const countBeforeTimeFilter = await dbExecuteInMode<{
       count: string;
-    }>(
+    }>((mode) => [
       `
-      SELECT count(*) as count FROM ${authUsersTable()}
+      SELECT count(*) as count FROM ${authUsersTable(mode)}
       WHERE created_at < now() - INTERVAL '${body.timeFilter}'
       `,
-      []
-    );
+      [],
+    ]);
 
-    const userOverTime = await dbExecute<{
+    const userOverTime = await dbExecuteInMode<{
       count: string;
       day: string;
-    }>(
+    }>((mode) => [
       `
       WITH user_counts AS (
         SELECT
           date_trunc('${body.groupBy}', created_at) AS day,
           count(*) as new_users
-        FROM ${authUsersTable()}
+        FROM ${authUsersTable(mode)}
         WHERE created_at > now() - INTERVAL '${body.timeFilter}'
         GROUP BY day
       )
@@ -1857,8 +1892,8 @@ export class AdminController extends Controller {
       FROM user_counts
       ORDER BY day ASC
     `,
-      []
-    );
+      [],
+    ]);
 
     return {
       newOrgsOvertime: orgData.data ?? [],
@@ -2433,7 +2468,7 @@ export class AdminController extends Controller {
       tierFilter = tierMap[tier] ?? "";
     }
 
-    const threads = await dbExecute<HelixThreadSummary>(
+    const threads = await dbExecuteInMode<HelixThreadSummary>((mode) => [
       `SELECT
         t.id,
         t.user_id,
@@ -2448,13 +2483,13 @@ export class AdminController extends Controller {
         o.name as org_name,
         o.tier as org_tier
       FROM in_app_threads t
-      LEFT JOIN ${authUsersTable()} u ON t.user_id::uuid = u.id
+      LEFT JOIN ${authUsersTable(mode)} u ON t.user_id::uuid = u.id
       LEFT JOIN organization o ON t.org_id::uuid = o.id
       WHERE t.soft_delete = false ${statusFilter} ${tierFilter}
       ORDER BY t.updated_at DESC
       LIMIT $1 OFFSET $2`,
-      [queryLimit, queryOffset]
-    );
+      [queryLimit, queryOffset],
+    ]);
 
     if (threads.error) {
       return err(threads.error);
@@ -2485,13 +2520,13 @@ export class AdminController extends Controller {
       return err("Invalid session ID format");
     }
 
-    const thread = await dbExecute<HelixThreadDetail>(
+    const thread = await dbExecuteInMode<HelixThreadDetail>((mode) => [
       `SELECT t.*, u.email as user_email
        FROM in_app_threads t
-       LEFT JOIN ${authUsersTable()} u ON t.user_id::uuid = u.id
+       LEFT JOIN ${authUsersTable(mode)} u ON t.user_id::uuid = u.id
        WHERE t.id = $1`,
-      [sessionId]
-    );
+      [sessionId],
+    ]);
     if (thread.error) {
       return err(thread.error);
     }
@@ -2700,7 +2735,8 @@ export class AdminController extends Controller {
     }
 
     // Fetch organization details from PostgreSQL
-    const orgQuery = `
+    const orgQuery = (mode: PostgresMode) =>
+      `
       SELECT
         o.id,
         o.name,
@@ -2708,17 +2744,20 @@ export class AdminController extends Controller {
         o.stripe_customer_id,
         u.email as owner_email
       FROM organization o
-      LEFT JOIN ${authUsersTable()} u ON o.owner = u.id
+      LEFT JOIN ${authUsersTable(mode)} u ON o.owner = u.id
       WHERE o.id = ANY($1::uuid[])
     `;
 
-    const orgResult = await dbExecute<{
+    const orgResult = await dbExecuteInMode<{
       id: string;
       name: string;
       tier: string;
       stripe_customer_id: string | null;
       owner_email: string;
-    }>(orgQuery, [orgIds]);
+    }>((mode) => [
+      orgQuery(mode),
+      [orgIds],
+    ]);
 
     if (orgResult.error) {
       console.error("Error fetching org details:", orgResult.error);
@@ -2928,17 +2967,17 @@ export class AdminController extends Controller {
     }
 
     // Get total count for pagination (without Stripe status check)
-    const countResult = await dbExecute<{ total: string }>(
+    const countResult = await dbExecuteInMode<{ total: string }>((mode) => [
       `
       SELECT COUNT(*) as total
       FROM organization o
-      LEFT JOIN ${authUsersTable()} u ON o.owner = u.id
+      LEFT JOIN ${authUsersTable(mode)} u ON o.owner = u.id
       WHERE o.tier = ANY($1::text[])
         AND o.subscription_status = 'active'
         ${searchCondition}
       `,
-      params
-    );
+      params,
+    ]);
 
     const total = parseInt(countResult.data?.[0]?.total ?? "0", 10);
 
@@ -2960,7 +2999,7 @@ export class AdminController extends Controller {
     }
 
     // Get paginated results
-    const result = await dbExecute<{
+    const result = await dbExecuteInMode<{
       id: string;
       name: string;
       tier: string;
@@ -2970,7 +3009,7 @@ export class AdminController extends Controller {
       subscription_status: string | null;
       created_at: string;
       member_count: string;
-    }>(
+    }>((mode) => [
       `
       SELECT
         o.id,
@@ -2983,15 +3022,15 @@ export class AdminController extends Controller {
         o.created_at,
         (SELECT COUNT(*) FROM organization_member WHERE organization = o.id) as member_count
       FROM organization o
-      LEFT JOIN ${authUsersTable()} u ON o.owner = u.id
+      LEFT JOIN ${authUsersTable(mode)} u ON o.owner = u.id
       WHERE o.tier = ANY($1::text[])
         AND o.subscription_status = 'active'
         ${searchCondition}
       ORDER BY o.tier, o.created_at
       LIMIT $${paramIndex} OFFSET $${paramIndex + 1}
       `,
-      [...params, limit, offset]
-    );
+      [...params, limit, offset],
+    ]);
 
     // Check actual Stripe status only for paginated results (reduces API calls)
     const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
@@ -3425,7 +3464,7 @@ export class AdminController extends Controller {
 
     const newTiers = ["pro-20251210", "team-20251210"];
 
-    const result = await dbExecute<{
+    const result = await dbExecuteInMode<{
       id: string;
       name: string;
       tier: string;
@@ -3433,7 +3472,7 @@ export class AdminController extends Controller {
       stripe_customer_id: string | null;
       stripe_subscription_id: string | null;
       subscription_status: string | null;
-    }>(
+    }>((mode) => [
       `
       SELECT
         o.id,
@@ -3444,13 +3483,13 @@ export class AdminController extends Controller {
         o.stripe_subscription_id,
         o.subscription_status
       FROM organization o
-      LEFT JOIN ${authUsersTable()} u ON o.owner = u.id
+      LEFT JOIN ${authUsersTable(mode)} u ON o.owner = u.id
       WHERE o.tier = ANY($1::text[])
         AND o.subscription_status = 'active'
       ORDER BY o.tier, o.name
       `,
-      [newTiers]
-    );
+      [newTiers],
+    ]);
 
     const organizations = result.data ?? [];
 
@@ -3544,7 +3583,7 @@ export class AdminController extends Controller {
   > {
     await authCheckThrow(request.authParams);
 
-    const result = await dbExecute<{
+    const result = await dbExecuteInMode<{
       id: string;
       name: string;
       tier: string;
@@ -3553,7 +3592,7 @@ export class AdminController extends Controller {
       subscription_status: string | null;
       owner_email: string | null;
       created_at: string;
-    }>(
+    }>((mode) => [
       `
       SELECT
         o.id,
@@ -3565,11 +3604,11 @@ export class AdminController extends Controller {
         u.email as owner_email,
         o.created_at
       FROM organization o
-      LEFT JOIN ${authUsersTable()} u ON o.owner = u.id
+      LEFT JOIN ${authUsersTable(mode)} u ON o.owner = u.id
       WHERE o.id = $1
       `,
-      [orgId]
-    );
+      [orgId],
+    ]);
 
     if (!result.data?.[0]) {
       return err("Organization not found");

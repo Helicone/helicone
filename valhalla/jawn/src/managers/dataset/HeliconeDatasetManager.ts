@@ -1,6 +1,7 @@
 import { Json } from "../../lib/db/database.types";
 import { AuthParams } from "../../packages/common/auth/types";
 import { dbExecute, dbQueryClickhouse } from "../../lib/shared/db/dbExecute";
+import { runInMode } from "../../lib/shared/db/modeTransaction";
 import { S3Client } from "../../lib/shared/db/s3Client";
 import { isExperientialPostgres } from "../../lib/db/experientialPostgres";
 import {
@@ -214,6 +215,8 @@ export class HeliconeDatasetManager extends BaseManager {
       responseBody: Json;
     }
   ): Promise<Result<null, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     if (!requestId) return err("Request ID is required");
     if (!datasetId) return err("Dataset ID is required");
     const key = this.s3Client.getDatasetKey(
@@ -232,6 +235,7 @@ export class HeliconeDatasetManager extends BaseManager {
     if (s3result.error) return err(s3result.error);
 
     return await this.recordDatasetRowBody(datasetId, requestId, updatedData);
+  });
   }
 
   /**
@@ -278,6 +282,8 @@ export class HeliconeDatasetManager extends BaseManager {
     datasetId: string,
     addRequests: string[]
   ): Promise<Result<null, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     // The target dataset must belong to the caller's org; otherwise rows (and
     // copied request bodies) could be attached to another org's dataset.
     const owned = await this.isOwnedDataset(datasetId);
@@ -380,6 +386,7 @@ export class HeliconeDatasetManager extends BaseManager {
     } catch (error) {
       return err(`Failed to add requests to dataset: ${error}`);
     }
+  });
   }
 
   /**

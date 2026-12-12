@@ -2,6 +2,7 @@ import { BaseManager } from "../BaseManager";
 import { err, ok, Result } from "../../packages/common/result";
 import { COST_PRECISION_MULTIPLIER } from "@helicone-package/cost/costCalc";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
+import { runInMode } from "../../lib/shared/db/modeTransaction";
 import { clickhouseDb } from "../../lib/db/ClickhouseWrapper";
 import { isExperientialPostgres } from "../../lib/db/experientialPostgres";
 import { PTB_BILLING_FILTER } from "../../utils/cacheTokenAdjustments";
@@ -68,6 +69,8 @@ export class AdminWalletAnalyticsManager extends BaseManager {
     tokenUsageProductId: string,
     granularity: TimeGranularity
   ): Promise<Result<TimeSeriesDataPoint[], string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     // stripe.* (stripe-sync-engine) was archived, not moved to Experiential's
     // Postgres: no deposits to chart there.
     if (isExperientialPostgres()) {
@@ -127,6 +130,7 @@ export class AdminWalletAnalyticsManager extends BaseManager {
     } catch (error) {
       return err(`Error fetching deposits: ${error}`);
     }
+  });
   }
 
   /**

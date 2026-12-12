@@ -1,6 +1,7 @@
 import { BaseManager } from "./BaseManager";
 import { Result, ok, err } from "../packages/common/result";
 import { dbExecute } from "../lib/shared/db/dbExecute";
+import { dbExecuteInMode, runInMode } from "../lib/shared/db/modeTransaction";
 import { AuthParams } from "../packages/common/auth/types";
 import OpenAI from "openai";
 import { SlackService } from "../services/SlackService";
@@ -104,6 +105,8 @@ export class InAppThreadsManager extends BaseManager {
   private async upsertThreadMessageInternal(
     params: UpsertThreadMessageParams
   ): Promise<Result<InAppThread, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     const { sessionId, messages, metadata } = params;
     const userId = this.authParams.userId;
     if (!userId) {
@@ -192,6 +195,7 @@ export class InAppThreadsManager extends BaseManager {
     } catch (error) {
       return err(`Unexpected error: ${error}`);
     }
+  });
   }
 
   async deleteThread(sessionId: string): Promise<Result<boolean, string>> {
@@ -225,10 +229,10 @@ export class InAppThreadsManager extends BaseManager {
       return err(MISSING_USER_ERROR);
     }
     const slackService = SlackService.getInstance();
-    const userEmailResult= await dbExecute<{ email: string }>(
-      `SELECT email FROM ${authUsersTable()} WHERE id = $1`,
-      [this.authParams.userId]
-    );
+    const userEmailResult= await dbExecuteInMode<{ email: string }>((mode) => [
+      `SELECT email FROM ${authUsersTable(mode)} WHERE id = $1`,
+      [this.authParams.userId],
+    ]);
     if (userEmailResult.error) {
       return err(`Failed to get user email: ${userEmailResult.error}`);
     }

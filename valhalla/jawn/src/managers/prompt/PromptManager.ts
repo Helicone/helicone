@@ -19,7 +19,7 @@ import {
 } from "../../controllers/public/prompt2025Controller";
 import { Prompt2025, Prompt2025Version } from "@helicone-package/prompts/types";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
-import { HELICONE_DB } from "../../lib/shared/db/pgpClient";
+import { runInMode, dbTx } from "../../lib/shared/db/modeTransaction";
 import { FilterNode } from "@helicone-package/filters/filterDefs";
 import { buildFilterPostgres } from "@helicone-package/filters/filters";
 import { Result, err, ok, resultMap } from "../../packages/common/result";
@@ -32,6 +32,7 @@ import { AuthParams } from "../../packages/common/auth/types";
 import { Prompt2025Input } from "../../lib/db/ClickhouseWrapper";
 import { resetPromptCache as invalidatePromptCache } from "../../lib/resetPromptCache";
 import {
+  currentPostgresMode,
   isExperientialPostgres,
   promptBodyColumn,
   promptBodyParams,
@@ -531,6 +532,8 @@ export class Prompt2025Manager extends BaseManager {
     tags: string[],
     promptBody: OpenAIChatRequest,
   }): Promise<Result<PromptCreateResponse, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     // Create prompt
     let attempts = 0;
     let insertPromptResult = null;
@@ -577,16 +580,16 @@ export class Prompt2025Manager extends BaseManager {
         commit_message,
         created_by,
         organization,
-        model${promptBodyColumn()}
+        model${promptBodyColumn(currentPostgresMode())}
       )
-      VALUES (NOW(), $1, 0, 0, 'First version.', $2, $3, $4${promptBodyValue(5)})
+      VALUES (NOW(), $1, 0, 0, 'First version.', $2, $3, $4${promptBodyValue(currentPostgresMode(), 5)})
       RETURNING id
       `, [
       promptId,
       this.authParams.userId,
       this.authParams.organizationId,
       params.promptBody.model,
-      ...promptBodyParams(params.promptBody),
+      ...promptBodyParams(currentPostgresMode(), params.promptBody),
     ]
     )
 
@@ -611,6 +614,7 @@ export class Prompt2025Manager extends BaseManager {
     }
 
     return ok({ id: promptId, versionId: promptVersionId });
+  });
   }
 
   async newPromptVersion(params: {
@@ -621,6 +625,8 @@ export class Prompt2025Manager extends BaseManager {
     commitMessage: string;
     promptBody: OpenAIChatRequest;
   }): Promise<Result<{ id: string }, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     const currentVersionInfo = await dbExecute<{
       major_version: number;
       minor_version: number;
@@ -685,9 +691,9 @@ export class Prompt2025Manager extends BaseManager {
         commit_message,
         created_by,
         organization,
-        model${promptBodyColumn()}
+        model${promptBodyColumn(currentPostgresMode())}
       )
-      VALUES (NOW(), $1, $2, $3, $4, $5, $6, $7${promptBodyValue(8)})
+      VALUES (NOW(), $1, $2, $3, $4, $5, $6, $7${promptBodyValue(currentPostgresMode(), 8)})
       RETURNING id
       `, [
       params.promptId,
@@ -697,7 +703,7 @@ export class Prompt2025Manager extends BaseManager {
       this.authParams.userId,
       this.authParams.organizationId,
       params.promptBody.model,
-      ...promptBodyParams(params.promptBody),
+      ...promptBodyParams(currentPostgresMode(), params.promptBody),
     ]
     )
 
@@ -724,6 +730,7 @@ export class Prompt2025Manager extends BaseManager {
     }
 
     return ok({ id: promptVersionId });
+  });
   }
 
   async setPromptVersionEnvironment(params: {
@@ -732,7 +739,7 @@ export class Prompt2025Manager extends BaseManager {
     environment: string;
   }): Promise<Result<null, string>> {
     try {
-      await HELICONE_DB.tx(async (t) => {
+      await dbTx(async (t) => {
         // Check version exists and belongs to this prompt/org
         const versionCheck = await t.oneOrNone<{ id: string }>(
           `SELECT id FROM prompts_2025_versions
@@ -792,7 +799,7 @@ export class Prompt2025Manager extends BaseManager {
     }
 
     try {
-      await HELICONE_DB.tx(async (t) => {
+      await dbTx(async (t) => {
         // Check version exists
         const versionCheck = await t.oneOrNone<{ id: string }>(
           `SELECT id FROM prompts_2025_versions
@@ -827,6 +834,8 @@ export class Prompt2025Manager extends BaseManager {
   async deletePrompt(params: {
     promptId: string;
   }): Promise<Result<null, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     const versionsResult = await dbExecute<{ id: string }>(
       `SELECT id FROM prompts_2025_versions WHERE prompt_id = $1 AND organization = $2 AND soft_delete is false`,
       [params.promptId, this.authParams.organizationId]
@@ -870,6 +879,7 @@ export class Prompt2025Manager extends BaseManager {
     });
 
     return ok(null);
+  });
   }
 
   async deletePromptVersion(params: {
@@ -1176,6 +1186,8 @@ export class PromptManager extends BaseManager {
     promptVersionId: string,
     params: PromptEditSubversionTemplateParams
   ): Promise<Result<null, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     if (
       params.heliconeTemplate &&
       JSON.stringify(params.heliconeTemplate).length > 1_000_000_000
@@ -1269,6 +1281,7 @@ export class PromptManager extends BaseManager {
     }
 
     return ok(null);
+  });
   }
 
   async editPromptVersionLabel(
@@ -1307,6 +1320,8 @@ export class PromptManager extends BaseManager {
     promptVersionId: string,
     previousProductionVersionId: string
   ): Promise<Result<PromptVersionResult, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     const removeProductionFlagFromPreviousVersion = await dbExecute(
       `
     UPDATE prompts_versions
@@ -1345,6 +1360,7 @@ export class PromptManager extends BaseManager {
     }
 
     return ok(result.data[0]);
+  });
   }
 
   async deletePromptVersion(
@@ -1731,6 +1747,8 @@ export class PromptManager extends BaseManager {
     metadata: Record<string, any>;
     createdAt?: string;
   }): Promise<Result<CreatePromptResponse, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     const existingPrompt = await dbExecute<{
       id: string;
     }>(
@@ -1806,11 +1824,14 @@ export class PromptManager extends BaseManager {
       id: promptId,
       prompt_version_id: insertVersionResult.data[0].id,
     });
+  });
   }
 
   async deletePrompt(params: {
     promptId: string;
   }): Promise<Result<null, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     const result = await dbExecute(
       `
     UPDATE prompt_v2
@@ -1828,6 +1849,7 @@ export class PromptManager extends BaseManager {
     }
 
     return ok(null);
+  });
   }
 
   async updatePromptUserDefinedId(
@@ -1931,6 +1953,8 @@ export class PromptManager extends BaseManager {
     promptVersionId: string,
     heliconeTemplate: string
   ): Promise<Result<null, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     // On Experiential's Postgres a version's input keys are derived from its
     // template; prompt_input_keys is read-only there.
     if (isExperientialPostgres()) {
@@ -1951,5 +1975,6 @@ export class PromptManager extends BaseManager {
     } catch (error) {
       return err(`Failed to create prompt input keys: ${error}`);
     }
+  });
   }
 }

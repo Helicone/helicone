@@ -14,7 +14,7 @@ import {
 import { logger } from "@/lib/telemetry/logger";
 import { Permission } from "../../../services/lib/user";
 import { withSameOrigin } from "@/lib/api/security/sameOrigin";
-import { isExperientialPostgres } from "@/lib/api/db/experientialPostgres";
+import { postgresBackend } from "@/lib/api/db/experientialPostgres";
 import { nodeArgon2 } from "@helicone-package/common/proxyKeys/nodeArgon2";
 import { hashProxyKey } from "@helicone-package/common/proxyKeys/sodiumPwhash";
 
@@ -75,9 +75,9 @@ async function handler({
     dashes: true,
   }).toString()}-${proxyKeyId}`.toLowerCase();
 
-  // No pgsodium on Experiential's Postgres: the same libsodium hash is
-  // computed in the app.
-  const hashedResult = isExperientialPostgres()
+  // No pgsodium on Experiential's Postgres (and either database behind the
+  // switch pooler; the stored format is the same): hash in the app.
+  const hashedResult = postgresBackend() !== "helicone"
     ? {
         data: [
           { hashed_password: await hashProxyKey(proxyKey, nodeArgon2) },

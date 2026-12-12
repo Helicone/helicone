@@ -103,6 +103,11 @@ export class WebsocketListeners {
     return true;
   }
 
+  /** Every organization with at least one connected gateway. */
+  organizationIds(): string[] {
+    return [...this.listeners.keys()];
+  }
+
   getListeners(organizationId: string) {
     return this.listeners.get(organizationId) ?? [];
   }

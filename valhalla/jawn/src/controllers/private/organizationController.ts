@@ -27,6 +27,7 @@ import type {
 import { StripeManager } from "../../managers/stripe/StripeManager";
 import type { JawnAuthenticatedRequest } from "../../types/request";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
+import { runInMode } from "../../lib/shared/db/modeTransaction";
 import { Database } from "../../lib/db/database.types";
 import { RequestWrapper } from "../../lib/requestWrapper";
 import { Request as ExpressRequest } from "express";
@@ -220,6 +221,8 @@ export class OrganizationController extends Controller {
   public async acceptTerms(
     @Request() request: JawnAuthenticatedRequest
   ): Promise<Result<null, string>> {
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
     if (!request.authParams.userId) {
       return err("User not found");
     }
@@ -252,6 +255,7 @@ export class OrganizationController extends Controller {
     }
 
     return ok(null);
+  });
   }
 
   @Post("/create")

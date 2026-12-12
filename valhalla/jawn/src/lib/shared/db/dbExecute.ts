@@ -2,6 +2,8 @@ import { Client } from "pg";
 import { Result } from "../../../packages/common/result";
 import { clickhouseDb } from "../../db/ClickhouseWrapper";
 import { HELICONE_DB } from "./pgpClient";
+import { isPoolerPostgres, poolerModeReader } from "../../db/experientialPostgres";
+import { POOLER_SWITCH_WAIT_MS, transactionScope } from "./transactionScope";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
 
 export function paramsToValues(params: (number | string | boolean | Date)[]) {
@@ -81,7 +83,13 @@ export async function dbExecute<T>(
   }
 
   try {
-    const result = await HELICONE_DB.any(query, parameters);
+    const scope = transactionScope.getStore();
+    if (!scope && isPoolerPostgres()) {
+      // The switch pooler is paused while it repoints: wait here (bounded)
+      // rather than queue a statement the pooler would hold anyway.
+      await poolerModeReader().waitUntilServing(POOLER_SWITCH_WAIT_MS);
+    }
+    const result = await (scope ? scope.t : HELICONE_DB).any(query, parameters);
 
     return { data: result, error: null };
   } catch (err) {
@@ -92,3 +100,4 @@ export async function dbExecute<T>(
     return { data: null, error: safeMessage };
   }
 }
+

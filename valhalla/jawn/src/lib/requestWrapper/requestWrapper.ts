@@ -23,7 +23,7 @@ import {
 } from "../../../../../packages/common/providerKeys/orgProviderKeyOwnership";
 import { nodeArgon2 } from "../../../../../packages/common/proxyKeys/nodeArgon2";
 import { verifyProxyKey } from "../../../../../packages/common/proxyKeys/sodiumPwhash";
-import { isExperientialPostgres } from "../db/experientialPostgres";
+import { postgresBackend } from "../db/experientialPostgres";
 
 export const HELICONE_RATE_LIMITED_API_KEY_REGEX = [
   /^sk-helicone-rl-[a-z0-9]{7}-[a-z0-9]{7}-[a-z0-9]{7}-[a-z0-9]{7}$/,
@@ -614,8 +614,9 @@ export async function getProviderKeyFromProxy(
     }
   }
 
-  if (isExperientialPostgres()) {
-    // No pgsodium on Experiential's Postgres: verify the stored libsodium hash
+  if (postgresBackend() !== "helicone") {
+    // No pgsodium on Experiential's Postgres, and the hash format is the same on
+    // both databases: behind the switch pooler (either database) verify the stored libsodium hash
     // in the app, and require an actual match.
     if (
       !(await verifyProxyKey(

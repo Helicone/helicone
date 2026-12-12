@@ -1,9 +1,9 @@
-import { dbExecute } from "@/lib/api/db/dbExecute";
+import { dbExecuteInMode } from "@/lib/api/db/dbExecute";
 import { getSupabaseServer } from "@/lib/supabaseServer";
 import { HeliconeAuthClient } from "../../auth/server/HeliconeAuthClient";
 import { AuthParams, HeliconeAuth, JwtAuth, OrgParams } from "../../auth/types";
 import { err, ok, Result } from "../../result";
-import { authUsersTable } from "@/lib/api/db/experientialPostgres";
+import { authUsersTable, PostgresMode } from "@/lib/api/db/experientialPostgres";
 
 export class SupabaseAuthWrapper implements HeliconeAuthClient {
   constructor() {}
@@ -27,13 +27,14 @@ export class SupabaseAuthWrapper implements HeliconeAuthClient {
   }
 
   async getUserByEmail(email: string): Promise<Result<any, string>> {
-    const getUserIdQuery = `
-      SELECT id FROM ${authUsersTable()} WHERE email = $1 LIMIT 1
+    const getUserIdQuery = (mode: PostgresMode) =>
+      `
+      SELECT id FROM ${authUsersTable(mode)} WHERE email = $1 LIMIT 1
     `;
-    let { data: userId, error: userIdError } = await dbExecute<{ id: string }>(
-      getUserIdQuery,
+    let { data: userId, error: userIdError } = await dbExecuteInMode<{ id: string }>((mode) => [
+      getUserIdQuery(mode),
       [email],
-    );
+    ]);
 
     if (userIdError) {
       return err(userIdError ?? "User not found");

@@ -37,7 +37,11 @@ import {
 import { IS_ON_PREM } from "./constants/IS_ON_PREM";
 import { toExpressRequest } from "./utils/expressHelpers";
 import { webSocketControlPlaneServer } from "./controlPlane/controlPlane";
-import { experientialPostgresConfigErrors } from "./lib/db/experientialPostgres";
+import {
+  experientialPostgresConfigErrors,
+  isPoolerPostgres,
+  poolerModeReader,
+} from "./lib/db/experientialPostgres";
 import { startDBListener } from "./controlPlane/dbListener";
 import { ValidateError } from "tsoa";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
@@ -136,6 +140,12 @@ const postgresConfigErrors = experientialPostgresConfigErrors();
 if (postgresConfigErrors.length > 0) {
   throw new Error(postgresConfigErrors.join("; "));
 }
+// Behind the switch pooler the Postgres mode is read live from its /state;
+// start reading now. Until the first answer the mode is unknown: /readyz says
+// so and mode-dependent work waits or fails, never guesses.
+if (isPoolerPostgres()) {
+  poolerModeReader();
+}
 
 // On Experiential's ClickHouse (lib/db/experientialClickhouse.ts) jawn is the
 // REST API only: Experiential's ingest writes every request, so a log
@@ -181,6 +191,10 @@ let draining = false;
 app.get("/readyz", (req, res) => {
   if (draining) {
     res.status(503).json({ status: "draining" });
+    return;
+  }
+  if (isPoolerPostgres() && poolerModeReader().mode() === null) {
+    res.status(503).json({ status: "postgres_mode_unknown" });
     return;
   }
   res.json({ status: "ready" });

@@ -17,11 +17,16 @@ const ssl =
           .join("\n"),
       }
     : undefined;
-// Initialize StripeSync. Not on Experiential's Postgres: stripe-sync-engine's
-// `stripe.*` tables were archived, not moved, so the engine is off there.
-const stripeSync = isExperientialPostgres()
-  ? null
-  : new StripeSync({
+// StripeSync, created on first use. Not on Experiential's Postgres:
+// stripe-sync-engine's `stripe.*` tables were archived, not moved, so the
+// engine is off there. Behind the switch pooler the mode is read per request.
+let stripeSyncEngine: StripeSync | null = null;
+function stripeSync(): StripeSync | null {
+  if (isExperientialPostgres()) {
+    return null;
+  }
+  if (stripeSyncEngine === null) {
+    stripeSyncEngine = new StripeSync({
       poolConfig: {
         connectionString: databaseUrl,
         ssl: ssl,
@@ -31,8 +36,12 @@ const stripeSync = isExperientialPostgres()
       backfillRelatedEntities: false,
       autoExpandLists: true,
     });
+  }
+  return stripeSyncEngine;
+}
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
-  if (stripeSync === null) {
+  const engine = stripeSync();
+  if (engine === null) {
     // Acknowledged so Stripe does not retry; nothing is written.
     res.status(200).json({ received: true, synced: false });
     return;
@@ -60,7 +69,7 @@ const handler = async (req: NextApiRequest, res: NextApiResponse) => {
     }
     const rawBody = Buffer.concat(chunks).toString();
 
-    await stripeSync.processWebhook(rawBody, stripeSignature);
+    await engine.processWebhook(rawBody, stripeSignature);
 
     res.status(200).json({ received: true });
   } catch (error) {
