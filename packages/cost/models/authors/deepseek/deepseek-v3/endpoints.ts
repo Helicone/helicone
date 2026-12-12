@@ -283,6 +283,37 @@ export const endpoints = {
       "*": {},
     },
   },
+  "deepseek-v3.2:inference-net": {
+    provider: "inference-net",
+    author: "deepseek",
+    providerModelId: "deepseek-v3.2",
+    pricing: [
+      {
+        threshold: 0,
+        input: 0.0000007, // $0.70 per 1M tokens
+        output: 0.000002, // $2.00 per 1M tokens
+        cacheMultipliers: {
+          cachedInput: 0.5, // $0.35 per 1M cached input tokens
+        },
+      },
+    ],
+    contextLength: 163_840,
+    maxCompletionTokens: 65_536,
+    supportedParameters: [
+      "max_tokens",
+      "temperature",
+      "top_p",
+      "stop",
+      "frequency_penalty",
+      "presence_penalty",
+      "seed",
+      "response_format",
+    ],
+    ptbEnabled: false,
+    endpointConfigs: {
+      "*": {},
+    },
+  },
 } satisfies Partial<
   Record<`${DeepSeekV3ModelName}:${ModelProviderName}`, ModelProviderConfig>
 >;

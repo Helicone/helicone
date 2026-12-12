@@ -59,6 +59,7 @@ const FIRST_PARTY_ORIGINS: Record<string, OriginRule[]> = {
   cerebras: ["https://api.cerebras.ai"],
   nebius: ["https://api.tokenfactory.nebius.com"],
   canopywave: ["https://inference.canopywave.io"],
+  "inference-net": ["https://api.inference.net", "https://us.api.inference.net"],
   chutes: ["https://llm.chutes.ai", "https://api.chutes.ai"],
   cohere: ["https://api.cohere.ai", "https://api.cohere.com"],
   llama: ["https://api.llama.com"],
@@ -83,6 +84,8 @@ const PROVIDER_ALIASES: Record<string, string> = {
   togetherai: "together",
   "azure-openai": "azure",
   azureopenai: "azure",
+  inference_net: "inference-net",
+  "inference.net": "inference-net",
 };
 
 export function normalizeVaultProviderName(
