@@ -3,12 +3,13 @@
 jawn (this REST API) can run on Experiential's cluster and read Experiential's
 ClickHouse and body storage instead of Helicone's ClickHouse, SQS and S3. The
 dashboard (`web/`) and the SDKs call it exactly as before. Two switches choose the
-backends; both default to Helicone's, so unsetting them is the rollback.
+backends; each defaults to Helicone's, so unsetting them is the rollback.
 
 | Switch | Default | Experiential |
 |---|---|---|
 | `CLICKHOUSE_BACKEND` | `helicone` | `experiential`: queries go to Experiential's Helicone compatibility database, each scoped to the caller's organization |
 | `HELICONE_BODY_STORE` | `s3` | `experiential`: request and response bodies come from Experiential's body route through signed links |
+| `POSTGRES_BACKEND` | `helicone` | `experiential`: jawn, web and the worker use Experiential's Postgres through its `helicone` compatibility schema (below) |
 
 ## What changes in experiential mode
 
@@ -79,6 +80,59 @@ experientialCompat.test.ts` compares every page query on both sides (same seed a
 
 The image is `valhalla/dockerfile_experiential` (API only, non-root).
 
+## Postgres: the compatibility schema (POSTGRES_BACKEND=experiential)
+
+Helicone's Postgres moves into Experiential's own tables; Helicone's apps keep their SQL
+and their supabase-js calls through a schema of views named `helicone`, one per Helicone
+table, with Helicone's column names and order (Experiential's
+`docs/helicone-native-postgres.md`, "Interface for the Helicone app PR"). One codebase
+serves both databases; `POSTGRES_BACKEND` chooses, per deployment, in jawn, web and the
+worker. Unset, nothing below changes anything.
+
+| Client | Variable | On the compatibility schema |
+|---|---|---|
+| jawn SQL (pg-promise), web direct `pg` | `SUPABASE_DATABASE_URL` / `DATABASE_URL` | a login that is a member of `helicone_compat_app`, with `search_path = helicone` on the role (unqualified names are the views) |
+| jawn `LISTEN connected_gateways` | `DATABASE_LISTEN_URL` (required) | a session-mode connection of the same login (a transaction pooler drops `LISTEN`); jawn refuses to boot without it |
+| supabase-js (jawn, web, worker) | `SUPABASE_URL` | the Helicone front: `/auth/v1` to Helicone's GoTrue unchanged, `/rest/v1` re-signed to the compatibility PostgREST (Experiential's `explabs/helicone_native/compat_front.py`) |
+| service key | `SUPABASE_SERVICE_ROLE_KEY` / `SUPABASE_SERVICE_KEY` | unchanged: Helicone's key; the front maps it to `helicone_compat_service` |
+
+What the code does differently in that mode (each site reads
+`lib/db/experientialPostgres.ts`, web's `lib/api/db/experientialPostgres.ts`, or the
+worker's `isExperientialPostgres(env)`):
+
+- **Accounts.** SQL reads `helicone.users` (id, email, created_at, last_sign_in_at,
+  raw_user_meta_data) instead of `auth.users`: `OrganizationStore`, `InAppThreadsManager`,
+  `AdminWalletManager`, `adminController`, both `SupabaseAuthWrapper`s, web's
+  `stats`, `public-stats` and Stripe event webhook. `users_view` is unqualified and
+  resolves to `helicone.users_view` through the search path.
+- **Terms acceptance** (`POST /v1/organization/user/accept_terms`) writes
+  `accepted_terms_date` into the user's metadata through GoTrue's admin API
+  (`auth.admin.updateUserById`): Helicone's GoTrue keeps the accounts until the dashboard
+  retires, so this is the same key `jawn_set_accepted_terms_date` wrote.
+- **`helicone_settings` upserts** (`StripeManager`, `adminController`) call
+  `helicone.set_system_setting(name, settings)`: the view writes through a trigger, where
+  `ON CONFLICT (name)` cannot work.
+- **`prompt_input_keys`** is never inserted (the view is read-only; input keys are derived
+  from the template).
+- **Prompt-2025 versions** are inserted with `prompt_body`, the body also stored in S3, so
+  Experiential's prompt registry serves it from the database.
+- **Proxy keys** (`sk-helicone-proxy-...`) are hashed and verified in the app, byte-for-byte
+  pgsodium's `crypto_pwhash_str` (Argon2id, 64 MiB, 2 passes; hex of the NUL-padded
+  string): `packages/common/proxyKeys/sodiumPwhash.ts`, with hash-wasm in jawn and web and
+  @noble/hashes in the worker (Workers cannot compile WASM from bytes; a verification
+  costs a few seconds of CPU once per key per cache period). A key hashed by pgsodium
+  verifies here and the reverse (tested against libsodium).
+- **Stripe.** `stripe.*` (stripe-sync-engine) was archived, not moved: the staff wallet
+  pages read zero payments and no deposit series, and `POST /api/stripe/sync`
+  acknowledges without writing.
+- **Boot checks.** jawn refuses `NEXT_PUBLIC_BETTER_AUTH=true` (Better Auth's tables are
+  not in the compatibility schema) and a missing `DATABASE_LISTEN_URL`.
+
+Writes through the reshaped views (`organization`, `organization_member`,
+`helicone_api_keys`, `provider_keys`, prompts, webhooks, integrations, settings, ...) land
+in Experiential's native tables; an API key insert must carry `user_id` (as on
+Helicone's table).
+
 ## The log consumer's side effects (lib/experiential/experientialConsumer.ts)
 
 At `LOG_SINK=experiential` neither the worker nor the async routes send an SQS
@@ -132,6 +186,10 @@ split. `worker/test/alerts/experientialCrons.spec.ts` covers the wrapper, the st
 the gating.
 
 ## Tests
+
+`src/lib/db/__tests__/experientialPostgres.test.ts` pins both SQL forms of every
+`POSTGRES_BACKEND` switch and the boot checks; `packages/__tests__/sodiumPwhash.test.ts`
+verifies a libsodium-made hash with both Argon2 primitives and pins the stored shape.
 
 `src/lib/db/__tests__/experientialCompat.test.ts` runs jawn's own request list,
 metrics, sessions, users and HQL code against Helicone's table and against the
