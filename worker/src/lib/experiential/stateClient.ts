@@ -106,7 +106,8 @@ export interface CacheSlots {
 export class StateClient {
   constructor(
     private readonly env: StateEnv,
-    private readonly fetcher: typeof fetch = fetch
+    // Bound at call time: workerd refuses a detached `fetch` ("Illegal invocation").
+    private readonly fetcher: typeof fetch = (input, init) => fetch(input, init)
   ) {}
 
   private async post<T>(path: string, body: unknown): Promise<T> {
