@@ -279,7 +279,10 @@ export class AdminController extends Controller {
       LEFT JOIN organization_member om ON o.id = om.organization
       LEFT JOIN ${authUsersTable()} u ON om.member = u.id
       WHERE o.id = ANY($1::uuid[])
-      GROUP BY o.id
+      -- Every selected column, not just the key: on the Experiential compatibility
+      -- views there is no primary key to make the others functionally dependent.
+      GROUP BY o.id, o.name, o.created_at, o.owner, o.tier,
+        o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status
     `;
 
     const orgResult = await dbExecute<{
@@ -704,7 +707,10 @@ export class AdminController extends Controller {
       LEFT JOIN organization_member om ON o.id = om.organization
       LEFT JOIN ${authUsersTable()} u ON om.member = u.id
       WHERE o.id IN (SELECT id FROM matching_orgs)
-      GROUP BY o.id
+      -- Every selected column, not just the key: on the Experiential compatibility
+      -- views there is no primary key to make the others functionally dependent.
+      GROUP BY o.id, o.name, o.created_at, o.owner, o.tier,
+        o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status
     `;
 
     const queryParams: any[] = [];
@@ -898,7 +904,10 @@ export class AdminController extends Controller {
       LEFT JOIN organization_member om ON o.id = om.organization
       LEFT JOIN ${authUsersTable()} u ON om.member = u.id
       WHERE o.id IN (SELECT id FROM matching_orgs)
-      GROUP BY o.id
+      -- Every selected column, not just the key: on the Experiential compatibility
+      -- views there is no primary key to make the others functionally dependent.
+      GROUP BY o.id, o.name, o.created_at, o.owner, o.tier,
+        o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status
       LIMIT 20
     `;
 

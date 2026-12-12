@@ -51,7 +51,7 @@ describe("HeliconeDatasetManager tenancy", () => {
     await manager.getDatasets({});
     const [sql] = mockDbExecute.mock.calls[0] as [string, any[]];
     expect(norm(sql)).toContain(
-      "ON hd.id = hdr.dataset_id AND hdr.organization_id = hd.organization"
+      "WHERE hdr.dataset_id = hd.id AND hdr.organization_id = hd.organization"
     );
   });
 });

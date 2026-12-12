@@ -133,6 +133,11 @@ worker's `isExperientialPostgres(env)`):
 - **Unqualified names.** The log outbox (`lib/experiential/experientialLogs.ts`) names
   `experiential_log_outbox` without `public.`, so it resolves to the view through the
   search path (and to `public` on Helicone's Postgres).
+- **No primary keys on views.** A query that selects more columns than it groups by
+  relies on the table's primary key (functional dependency), which a view does not
+  have. The dataset list counts rows with a correlated subquery, and the three staff
+  org searches in `adminController` group by every selected column. These rewrites give
+  the same answers on both databases, so they are not switched.
 - **Boot checks.** jawn refuses `NEXT_PUBLIC_BETTER_AUTH=true` (Better Auth's tables are
   not in the compatibility schema) and a missing `DATABASE_LISTEN_URL`.
 

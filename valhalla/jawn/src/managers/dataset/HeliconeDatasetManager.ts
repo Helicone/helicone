@@ -81,14 +81,15 @@ export class HeliconeDatasetManager extends BaseManager {
     datasetIds?: string[];
   }): Promise<Result<HeliconeDataset[], string>> {
     let sql = `
-      SELECT 
+      SELECT
         hd.*,
-        COUNT(hdr.id) AS requests_count
-      FROM 
+        -- A correlated count rather than GROUP BY hd.id: on the Experiential compatibility
+        -- views there is no primary key to group the rest by.
+        (SELECT COUNT(hdr.id) FROM helicone_dataset_row hdr
+          WHERE hdr.dataset_id = hd.id
+            AND hdr.organization_id = hd.organization) AS requests_count
+      FROM
         helicone_dataset hd
-      LEFT JOIN 
-        helicone_dataset_row hdr ON hd.id = hdr.dataset_id
-          AND hdr.organization_id = hd.organization
       WHERE
         hd.organization = $1
         AND hd.dataset_type = 'helicone'
@@ -103,7 +104,6 @@ export class HeliconeDatasetManager extends BaseManager {
     }
 
     sql += `
-      GROUP BY hd.id
       ORDER BY hd.created_at DESC
     `;
 
