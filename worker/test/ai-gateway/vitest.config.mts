@@ -15,6 +15,11 @@ export default defineWorkersConfig({
             // Force WORKER_TYPE for testing AI Gateway
             WORKER_TYPE: "AI_GATEWAY_API",
             HELICONE_ORG_ID: "0afe3a6e-d095-4ec0-bc1e-2af6f57bd2a5",
+            // wallet-move-preview.spec.ts only (a preview, never production);
+            // empty everywhere else, so the wallet's forwarder stays unconfigured.
+            EXPERIENTIAL_BILLING_BASE_URL: process.env.EXPERIENTIAL_PREVIEW_BASE_URL ?? "",
+            EXPERIENTIAL_BILLING_KEY: process.env.EXPERIENTIAL_PREVIEW_KEY ?? "",
+            EXPERIENTIAL_PREVIEW_ORG: process.env.EXPERIENTIAL_PREVIEW_ORG ?? "",
           },
           kvNamespaces: [
             "CACHE_KV",
