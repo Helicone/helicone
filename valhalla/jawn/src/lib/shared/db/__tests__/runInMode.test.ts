@@ -7,11 +7,24 @@ type Call = { tx: number | null; sql: string; params?: unknown[] };
 const calls: Call[] = [];
 let txCount = 0;
 let guardFails: number[] = [];
+// Statement failures to inject: [tx number, SQL substring, SQLSTATE].
+let statementFails: Array<[number, string, string]> = [];
+let commitFails: number[] = [];
+const commits: number[] = [];
+const rollbacks: number[] = [];
+
+function pgError(code: string, message: string) {
+  return Object.assign(new Error(message), { code });
+}
 
 function fakeTask(tx: number) {
   const t: any = {
     any: async (sql: string, params?: unknown[]) => {
       calls.push({ tx, sql, params });
+      const fail = statementFails.find(([n, text]) => n === tx && sql.includes(text));
+      if (fail) {
+        throw pgError(fail[2], "cannot execute INSERT in a read-only transaction");
+      }
       if (sql.includes("RETURNING id")) {
         return [{ id: `id-${calls.length}` }];
       }
@@ -46,7 +59,19 @@ jest.mock("../pgpClient", () => ({
     },
     tx: async (fn: (t: any) => Promise<unknown>) => {
       txCount += 1;
-      return fn(fakeTask(txCount));
+      const n = txCount;
+      let result: unknown;
+      try {
+        result = await fn(fakeTask(n));
+      } catch (error) {
+        rollbacks.push(n);
+        throw error;
+      }
+      if (commitFails.includes(n)) {
+        throw pgError("08006", "server closed the connection unexpectedly"); // during COMMIT
+      }
+      commits.push(n);
+      return result;
     },
   },
 }));
@@ -71,6 +96,10 @@ beforeEach(() => {
   calls.length = 0;
   txCount = 0;
   guardFails = [];
+  statementFails = [];
+  commitFails = [];
+  commits.length = 0;
+  rollbacks.length = 0;
   process.env.SUPABASE_DATABASE_URL = "postgres://pooler/helicone";
   process.env.POSTGRES_BACKEND = "pooler";
   state = { mode: "experiential", paused: false, epoch: 1 };
@@ -160,6 +189,82 @@ describe("runInMode on POSTGRES_BACKEND=pooler", () => {
   });
 });
 
+describe("runInMode failures on POSTGRES_BACKEND=pooler", () => {
+  const manager = () =>
+    new Prompt2025Manager({ organizationId: "11111111-1111-1111-1111-111111111111", userId: "u" } as any);
+  const create = () =>
+    manager().createPrompt({ name: "p", tags: [], promptBody: { model: "m", messages: [] } as any });
+
+  test("a statement failing mid-transaction with a switch SQLSTATE rolls back and the create is rebuilt", async () => {
+    await reader.poll();
+    const store = jest.spyOn(S3Client.prototype, "store").mockResolvedValue({ data: "ok", error: null });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    statementFails = [[1, "INSERT INTO prompts_2025_versions", "25006"]];
+    const result = await create();
+    expect(result.error).toBeNull();
+    expect(rollbacks).toEqual([1]);
+    expect(commits).toEqual([2]);
+    // The failed attempt wrote no S3 body; the retried one wrote exactly one.
+    expect(store).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls.some(([m]) => String(m).includes("sqlstate=25006"))).toBe(true);
+    // Nothing ran after the failed statement in the first transaction.
+    const firstTx = calls.filter((c) => c.tx === 1).map((c) => c.sql.replace(/\s+/g, " "));
+    expect(firstTx[firstTx.length - 1]).toContain("INSERT INTO prompts_2025_versions");
+  });
+
+  test("an ambiguous COMMIT is never retried: the caller sees the failure", async () => {
+    await reader.poll();
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    commitFails = [1];
+    let runs = 0;
+    await expect(
+      runInMode(async () => {
+        runs++;
+        await dbExecute("INSERT INTO a VALUES (1)", []);
+        return { data: "x", error: null };
+      })
+    ).rejects.toMatchObject({ code: "08006" });
+    expect(runs).toBe(1);
+    expect(txCount).toBe(1);
+  });
+
+  test("an S3 failure rolls the create back and is not retried", async () => {
+    await reader.poll();
+    jest.spyOn(S3Client.prototype, "store").mockResolvedValue({ data: null, error: "S3 unavailable" });
+    const result = await create();
+    expect(result.error).toBe("S3 unavailable");
+    expect(txCount).toBe(1);
+    expect(commits).toEqual([]);
+    expect(rollbacks).toEqual([1]);
+  });
+
+  test("an ordinary statement error rolls back and is returned, not retried", async () => {
+    await reader.poll();
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    statementFails = [[1, "INSERT INTO prompts_2025 ", "23505"]];
+    const store = jest.spyOn(S3Client.prototype, "store").mockResolvedValue({ data: "ok", error: null });
+    const result = await create();
+    expect(result.error).toBeTruthy();
+    expect(txCount).toBe(1);
+    expect(rollbacks).toEqual([1]);
+    expect(store).not.toHaveBeenCalled();
+  });
+
+  test("retries are capped", async () => {
+    await reader.poll();
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    statementFails = [1, 2, 3, 4, 5, 6].map((n) => [n, "INSERT INTO a", "57P01"] as [number, string, string]);
+    // Keep the bounded waits short: the mode never changes here.
+    jest.spyOn(reader, "waitForModeChange").mockResolvedValue(false);
+    await expect(
+      runInMode(async () => dbExecute("INSERT INTO a VALUES (1)", []))
+    ).rejects.toThrow("after 5 attempts");
+    expect(txCount).toBe(5);
+  });
+});
+
 describe("runInMode on Helicone's own deployment", () => {
   test("adds no transaction and no guard (unchanged)", async () => {
     process.env.POSTGRES_BACKEND = "helicone";
@@ -169,5 +274,60 @@ describe("runInMode on Helicone's own deployment", () => {
     });
     expect(txCount).toBe(0);
     expect(calls).toEqual([{ tx: null, sql: "SELECT id FROM auth.users", params: [] }]);
+  });
+});
+
+describe("PgBouncer's cached login failure after a resume", () => {
+  test("a refused BEGIN is retried; nothing ran in the refused attempt", async () => {
+    await reader.poll();
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const db = jest.requireMock("../pgpClient") as any;
+    const realTx = db.HELICONE_DB.tx;
+    let first = true;
+    db.HELICONE_DB.tx = async (fn: any) => {
+      if (first) {
+        first = false;
+        txCount += 1;
+        throw Object.assign(
+          new Error("server login has been failing, cached error: pause mode (server_login_retry)"),
+          { code: "08P01" }
+        );
+      }
+      return realTx(fn);
+    };
+    try {
+      let runs = 0;
+      await runInMode(async () => {
+        runs++;
+        await dbExecute("INSERT INTO a VALUES (1)", []);
+      });
+      expect(runs).toBe(1);
+      expect(txCount).toBe(2);
+      expect(commits).toEqual([2]);
+    } finally {
+      db.HELICONE_DB.tx = realTx;
+    }
+  });
+
+  test("a statement outside a transaction is sent once more", async () => {
+    await reader.poll();
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const db = jest.requireMock("../pgpClient") as any;
+    const realAny = db.HELICONE_DB.any;
+    let refused = 0;
+    db.HELICONE_DB.any = async (sql: string, params?: unknown[]) => {
+      if (refused === 0) {
+        refused++;
+        throw Object.assign(new Error("server login has been failing, cached error: pause mode"), { code: "08P01" });
+      }
+      return realAny(sql, params);
+    };
+    try {
+      const result = await dbExecute("SELECT 1", []);
+      expect(result.error).toBeNull();
+      expect(refused).toBe(1);
+    } finally {
+      db.HELICONE_DB.any = realAny;
+    }
   });
 });

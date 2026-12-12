@@ -116,24 +116,31 @@ worker's `isExperientialPostgres(env)`):
   from the template).
 - **Prompt-2025 versions** are inserted with `prompt_body`, the body also stored in S3, so
   Experiential's prompt registry serves it from the database.
-- **Proxy keys** (`sk-helicone-proxy-...`) are hashed and verified in the app, byte-for-byte
-  pgsodium's `crypto_pwhash_str` (Argon2id, 64 MiB, 2 passes; hex of the NUL-padded
-  string): `packages/common/proxyKeys/sodiumPwhash.ts`, with hash-wasm in jawn and web and
-  @noble/hashes in the worker (Workers cannot compile WASM from bytes; a verification
-  costs a few seconds of CPU once per key per cache period). A key hashed by pgsodium
-  verifies here and the reverse (tested against libsodium).
-  Parameters are pgsodium's `crypto_pwhash_str` defaults (argon2id, v=19, m=65536 KiB,
-  t=2, p=1, 16-byte salt, 32-byte hash); each hash or verification holds 64 MiB, so the
-  apps run at most `PROXY_KEY_HASH_CONCURRENCY` (default 1) at a time per process
-  (one per Worker isolate) and queue the rest: memory stays bounded under any burst and
-  no create or verification is refused. Verification runs on a cache miss of the
-  proxy-key lookup (jawn's bearer-proxy auth, jawn's vault proxy path when
-  `VAULT_ENABLED`, the worker's `getProviderKeyFromProxyCache`), not per request.
-- **Datasets.** After a dataset row's body is stored at its dataset key (the S3 copy,
-  read back, or the ClickHouse fallback) and in `updateDatasetRequest`, jawn also sets
-  `helicone_dataset_row.request_response_body` to that `{"request", "response"}`
-  document, so Experiential's datasets carry it. The insert, the S3 writes and dataset
-  create, rename and delete are unchanged.
+- **Proxy keys** (`sk-helicone-proxy-...`) are hashed and verified with libsodium itself,
+  the library pgsodium wraps: `crypto_pwhash_str` / `crypto_pwhash_str_verify` at
+  OPSLIMIT_INTERACTIVE (2) and MEMLIMIT_INTERACTIVE (64 MiB), stored as the hex of the
+  NUL-padded string, exactly what `encode(pgsodium.crypto_pwhash_str(key), 'hex')`
+  returns (`packages/common/proxyKeys/`). About 65-85 ms per hash.
+  - jawn and web run it in a pool of worker threads, one libsodium each
+    (`sodiumPool.ts`): size `min(CPUs from the cgroup quota, floor(memory headroom /
+    80 MiB))`, 1 to 8, logged at boot (`proxy_key_hash_pool size=...`), overridable with
+    `PROXY_KEY_HASH_CONCURRENCY`. Work over the bound queues (up to
+    `PROXY_KEY_HASH_QUEUE_TIMEOUT_MS`, 20 s); nothing is refused because of hashing.
+  - The worker cannot compile WebAssembly, so it asks jawn:
+    `POST /v1/internal/proxy-keys/verify` (`{proxyKey, storedHash}`, the manual access
+    key), answering `{verified}`.
+  - Verification runs on a cache miss of the proxy-key lookup (jawn's bearer-proxy auth,
+    jawn's vault path when `VAULT_ENABLED`, the worker's
+    `getProviderKeyFromProxyCache`), not per request. A key that failed is remembered by
+    its SHA-256 for 60 s (10k entries), in jawn, web and the worker, so a forged-key flood
+    costs one hash per distinct key per minute; creating a key forgets it.
+  - Measured in a 1 CPU / 1 GiB container: 3 creates/s for 60 s, 180/180, p50 84 ms,
+    p95 98 ms, p99 117 ms, cgroup peak 92 MiB (pool size 1).
+- **web's DATABASE_URL** must be a transaction-mode pooler (the switch pooler's
+  `helicone` alias, or Supavisor :6543): web opens a connection per query, and through
+  Supavisor's session mode (:5432) a burst exhausts the login's pool (FATAL XX000). web
+  refuses a Supavisor :5432 URL when `POSTGRES_BACKEND` is not `helicone`, and logs a
+  pg error's message and SQLSTATE.
 - **Stripe.** `stripe.*` (stripe-sync-engine) was archived, not moved: the staff wallet
   pages read zero payments and no deposit series, and `POST /api/stripe/sync`
   acknowledges without writing.

@@ -221,25 +221,50 @@ describe("proxy key resolution", () => {
     };
   }
 
-  it("verifies the stored libsodium hash in the worker on POSTGRES_BACKEND=experiential", async () => {
+  it("asks jawn to verify on POSTGRES_BACKEND=experiential, and remembers a forged key", async () => {
     const client = fakeSupabase(experientialTables(LIBSODIUM_HASH), []);
     const rpc = vi.fn(client.rpc);
     client.rpc = rpc;
-    const experientialEnv = { ...env, POSTGRES_BACKEND: "experiential" };
-    const verified = await getProviderKeyFromProxy(
-      PROXY_AUTH,
-      experientialEnv,
-      client as never
-    );
+    const asked: Array<{ url: string; body: any; auth: string | null }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      asked.push({ url, body, auth: new Headers(init.headers).get("Authorization") });
+      const verified = body.proxyKey === PROXY_AUTH.replace("Bearer ", "");
+      return new Response(JSON.stringify({ verified }), { status: 200 });
+    }) as never);
+    const experientialEnv = {
+      ...env,
+      POSTGRES_BACKEND: "experiential",
+      VALHALLA_URL: "http://jawn.test",
+      HELICONE_MANUAL_ACCESS_KEY: "manual-key",
+    };
+    const verified = await getProviderKeyFromProxy(PROXY_AUTH, experientialEnv, client as never);
     expect(verified.error).toBeNull();
     expect(rpc).not.toHaveBeenCalled();
+    expect(asked[0]).toEqual({
+      url: "http://jawn.test/v1/internal/proxy-keys/verify",
+      body: { proxyKey: PROXY_AUTH.replace("Bearer ", ""), storedHash: LIBSODIUM_HASH },
+      auth: "Bearer manual-key",
+    });
 
-    const forged = await getProviderKeyFromProxy(
-      PROXY_AUTH.replace("abcdefg", "abcdefh"),
-      experientialEnv,
+    const forgedAuth = PROXY_AUTH.replace("abcdefg", "abcdefh");
+    const forged = await getProviderKeyFromProxy(forgedAuth, experientialEnv, client as never);
+    expect(forged.error).toBe("Proxy key not verified");
+    const again = await getProviderKeyFromProxy(forgedAuth, experientialEnv, client as never);
+    expect(again.error).toBe("Proxy key not verified");
+    // The forged key was asked about once; the second answer came from the negative cache.
+    expect(asked.filter((a) => a.body.proxyKey.includes("abcdefh"))).toHaveLength(1);
+  });
+
+  it("does not take jawn being unreachable as a verdict", async () => {
+    const client = fakeSupabase(experientialTables(LIBSODIUM_HASH), []);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("", { status: 503 }) as never);
+    const result = await getProviderKeyFromProxy(
+      PROXY_AUTH.replace("1234567", "7654321"),
+      { ...env, POSTGRES_BACKEND: "experiential", VALHALLA_URL: "http://jawn.test", HELICONE_MANUAL_ACCESS_KEY: "k" },
       client as never
     );
-    expect(forged.error).toBe("Proxy key not verified");
+    expect(result.error).toContain("Proxy key verification unavailable");
   });
 
   it("only accepts a provider key from the proxy key's own organization", async () => {

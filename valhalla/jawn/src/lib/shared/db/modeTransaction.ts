@@ -6,7 +6,7 @@ import type { ITask } from "pg-promise";
 import { Result } from "../../../packages/common/result";
 import { HELICONE_DB } from "./pgpClient";
 import { dbExecute } from "./dbExecute";
-import { POOLER_SWITCH_WAIT_MS, transactionScope } from "./transactionScope";
+import { POOLER_SWITCH_WAIT_MS, TransactionScope, transactionScope } from "./transactionScope";
 import {
   PostgresMode,
   isPoolerPostgres,
@@ -16,13 +16,73 @@ import {
 } from "../../db/experientialPostgres";
 import {
   isModeMismatchError,
+  isPoolerLoginFailure,
   modeGuardSql,
 } from "../../../../../../packages/common/postgres/poolerMode";
 
 export { POOLER_SWITCH_WAIT_MS } from "./transactionScope";
 
-const MODE_ATTEMPTS = 3;
+const MODE_ATTEMPTS = 5;
+/** How long a non-mismatch retry waits for the pooler to repoint before trying again. */
+const RETRY_WAIT_MS = 4000;
 
+/**
+ * Failures that mean "not this database, or not right now": the pooler
+ * repointed (guard mismatch), the old database was fenced read-only, or a
+ * server connection was ended under the switch. A transaction that failed with
+ * one of these before COMMIT did not commit, so the operation is rebuilt and
+ * run again. Any other failure is the operation's own and is returned.
+ */
+const RETRYABLE_SQLSTATES = new Set([
+  "25006", // read_only_sql_transaction (fence)
+  "57P01", // admin_shutdown
+  "57P02", // crash_shutdown
+  "57P03", // cannot_connect_now
+  "08000", // connection_exception
+  "08003", // connection_does_not_exist
+  "08006", // connection_failure
+  "08P01", // protocol_violation: PgBouncer's cached "server login has been failing"
+]);
+
+function sqlstate(error: unknown): string | undefined {
+  return (error as { code?: string } | null)?.code;
+}
+
+function message(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  const text = (error as { message?: unknown } | null)?.message;
+  return typeof text === "string" ? text : String(error);
+}
+
+function isMismatch(error: unknown): boolean {
+  return isModeMismatchError(new Error(message(error)));
+}
+
+export function isRetryableSwitchFailure(error: unknown): boolean {
+  return (
+    isMismatch(error) ||
+    RETRYABLE_SQLSTATES.has(sqlstate(error) ?? "") ||
+    isPoolerLoginFailure(error)
+  );
+}
+
+/** Thrown inside the transaction callback to roll back (never escapes runInMode). */
+class RollBack<T> extends Error {
+  constructor(readonly result: T, readonly retry: { code?: string; message: string } | null) {
+    super("roll back");
+    Object.setPrototypeOf(this, RollBack.prototype);
+  }
+}
+
+function isErrorResult(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "error" in value &&
+    (value as { error: unknown }).error !== null &&
+    (value as { error: unknown }).error !== undefined
+  );
+}
 
 /**
  * Runs one logical database operation in one mode.
@@ -30,10 +90,21 @@ const MODE_ATTEMPTS = 3;
  * POSTGRES_BACKEND=pooler: the mode is read ONCE, every statement inside
  * `work` (its `dbExecute` and `dbTx` calls) runs in ONE transaction on one
  * server connection, and the transaction's first statement checks that the
- * database is the one the mode names. A switch that repointed the pooler after
- * the mode was read rolls the transaction back before anything ran; the work is
- * then rebuilt in the new mode and run again. While the pooler is paused the
- * work waits (bounded) before it starts. A call nested in another joins it.
+ * database is the one the mode names. While the pooler is paused the work
+ * waits (bounded) before it starts. A call nested in another joins it.
+ *
+ * The transaction commits only when `work` succeeds: a thrown error, or a
+ * returned Result carrying an error (a failed statement, a failed S3 write),
+ * rolls it back, so nothing of a failed operation lands. When the failure
+ * happened BEFORE COMMIT and is a switch failure (guard mismatch, read-only
+ * fence, connection ended), the operation is rebuilt in the pooler's current
+ * mode and run again, at most MODE_ATTEMPTS times, each retry logged with its
+ * SQLSTATE. A failure AT COMMIT is ambiguous (it may have committed) and is
+ * never retried: it reaches the caller.
+ *
+ * Side effects inside `work` must tolerate a rolled-back attempt: the prompt
+ * writers put S3 bodies only after their last statement succeeded, so a retried
+ * attempt never follows an attempt that wrote S3.
  *
  * POSTGRES_BACKEND unset, `helicone` or `experiential`: `work` runs with the
  * configured mode exactly as before (no transaction is added).
@@ -53,21 +124,62 @@ export async function runInMode<T>(
   for (let attempt = 1; ; attempt++) {
     await reader.waitUntilServing(POOLER_SWITCH_WAIT_MS);
     const mode = reader.requireMode();
+    let callbackFinished = false;
+    let retry: { code?: string; message: string } | null = null;
     try {
       return await HELICONE_DB.tx(async (t) => {
         await t.one(modeGuardSql(mode));
-        return transactionScope.run({ t, mode }, () =>
-          runWithPostgresMode(mode, () => work(mode))
-        );
+        const scope: TransactionScope = { t, mode };
+        let result: T;
+        try {
+          result = await transactionScope.run(scope, () =>
+            runWithPostgresMode(mode, () => work(mode))
+          );
+        } catch (error) {
+          if (scope.failure && isRetryableSwitchFailure(scope.failure)) {
+            throw new RollBack(undefined as unknown as T, scope.failure);
+          }
+          throw error;
+        }
+        if (scope.failure || isErrorResult(result)) {
+          const failure = scope.failure ?? null;
+          throw new RollBack(
+            result,
+            failure && isRetryableSwitchFailure(failure) ? failure : null
+          );
+        }
+        callbackFinished = true;
+        return result;
       });
     } catch (error) {
-      if (!isModeMismatchError(error) || attempt >= MODE_ATTEMPTS) {
+      if (error instanceof RollBack) {
+        if (error.retry === null) {
+          return error.result as T;
+        }
+        retry = error.retry;
+      } else if (callbackFinished) {
+        // COMMIT itself failed: it may have committed. Never retry.
+        console.error(
+          `postgres_mode_commit_ambiguous mode=${mode} sqlstate=${sqlstate(error) ?? "none"}`
+        );
+        throw error;
+      } else if (isRetryableSwitchFailure(error)) {
+        retry = { code: sqlstate(error), message: message(error) };
+      } else {
         throw error;
       }
+      if (attempt >= MODE_ATTEMPTS) {
+        throw new Error(`postgres switch failure after ${attempt} attempts: ${retry.message}`);
+      }
       console.warn(
-        `postgres_mode_mismatch mode=${mode} attempt=${attempt}: rebuilding in the pooler's new mode`
+        `postgres_mode_retry mode=${mode} attempt=${attempt} sqlstate=${retry.code ?? (isMismatch(retry) ? "mode_mismatch" : "none")}: rebuilding`
       );
-      await reader.waitForModeChange(mode, POOLER_SWITCH_WAIT_MS);
+      // A mismatch means the pooler already repointed; a fence or an ended
+      // connection usually precedes the repoint: wait (bounded) for it either way.
+      await reader.waitForModeChange(
+        mode,
+        isMismatch(retry) ? POOLER_SWITCH_WAIT_MS : RETRY_WAIT_MS
+      );
     }
   }
 }
@@ -100,7 +212,14 @@ export async function dbExecuteInMode<T>(
 export async function dbTx<T>(fn: (t: ITask<unknown>) => Promise<T>): Promise<T> {
   const scope = transactionScope.getStore();
   if (scope) {
-    return scope.t.tx((t) => fn(t));
+    try {
+      return await scope.t.tx((t) => fn(t));
+    } catch (error) {
+      // Statements run on `t` directly bypass dbExecute: record the failure so
+      // runInMode can roll back (and retry a switch failure).
+      scope.failure ??= { code: sqlstate(error), message: message(error) };
+      throw error;
+    }
   }
   if (isPoolerPostgres()) {
     await poolerModeReader().waitUntilServing(POOLER_SWITCH_WAIT_MS);

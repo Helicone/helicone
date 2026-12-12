@@ -22,8 +22,7 @@ import { hashAuth } from "../../../../lib/db/hash";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
 import { authenticateBearer } from "./common";
 import { authUsersTable, postgresBackend, PostgresMode } from "../../../../lib/db/experientialPostgres";
-import { nodeArgon2 } from "../../../../../../../packages/common/proxyKeys/nodeArgon2";
-import { verifyProxyKey } from "../../../../../../../packages/common/proxyKeys/sodiumPwhash";
+import { verifyProxyKey } from "../../../../../../../packages/common/proxyKeys/nodeProxyKeys";
 
 const kvCache = new KVCache(10 * 1000); // 10 seconds
 
@@ -242,9 +241,7 @@ export class SupabaseConnector {
       if (
         !(await verifyProxyKey(
           proxyKey,
-          storedProxyKey.data.helicone_proxy_key,
-          nodeArgon2
-        ))
+          storedProxyKey.data.helicone_proxy_key))
       ) {
         return err("Proxy key not verified");
       }

@@ -9,5 +9,15 @@ export const POOLER_SWITCH_WAIT_MS = 20000;
  * The transaction a `runInMode` call (modeTransaction.ts) opened, if any:
  * `dbExecute` inside it runs on that transaction.
  */
-export type TransactionScope = { t: ITask<unknown>; mode: PostgresMode };
+export type TransactionScope = {
+  t: ITask<unknown>;
+  mode: PostgresMode;
+  /**
+   * The first statement that failed in this transaction (Postgres aborts the
+   * rest). `dbExecute` returns errors as Results, so runInMode reads this to
+   * roll back, and to retry when the failure means "not this database / not
+   * now" rather than "this write is wrong".
+   */
+  failure?: { code?: string; message: string };
+};
 export const transactionScope = new AsyncLocalStorage<TransactionScope>();

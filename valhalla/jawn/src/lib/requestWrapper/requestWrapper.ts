@@ -21,8 +21,7 @@ import {
   checkOrgProviderKeyOwnership,
   needsResellerTypeCheck,
 } from "../../../../../packages/common/providerKeys/orgProviderKeyOwnership";
-import { nodeArgon2 } from "../../../../../packages/common/proxyKeys/nodeArgon2";
-import { verifyProxyKey } from "../../../../../packages/common/proxyKeys/sodiumPwhash";
+import { verifyProxyKey } from "../../../../../packages/common/proxyKeys/nodeProxyKeys";
 import { postgresBackend } from "../db/experientialPostgres";
 
 export const HELICONE_RATE_LIMITED_API_KEY_REGEX = [
@@ -621,9 +620,7 @@ export async function getProviderKeyFromProxy(
     if (
       !(await verifyProxyKey(
         proxyKey,
-        storedProxyKey.data?.[0]?.helicone_proxy_key,
-        nodeArgon2
-      ))
+        storedProxyKey.data?.[0]?.helicone_proxy_key))
     ) {
       return err("Proxy key not verified");
     }

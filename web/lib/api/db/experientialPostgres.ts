@@ -94,3 +94,33 @@ export function authUsersTable(
 ): "auth.users" | "helicone.users" {
   return mode === "experiential" ? "helicone.users" : "auth.users";
 }
+
+/**
+ * web opens a new connection per query (Helicone's own pattern). Through a
+ * session-mode pooler (Supavisor on :5432) each one holds a pooler slot for its
+ * life, so a burst exhausts the login's session pool (FATAL XX000). On
+ * Experiential's Postgres web's DATABASE_URL must be a transaction-mode pooler
+ * (the switch pooler's `helicone` alias, or Supavisor :6543). Helicone's own
+ * deployment (POSTGRES_BACKEND unset or helicone) is not checked.
+ */
+export function sessionModeDsnError(
+  url: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (postgresBackend(env) === "helicone" || !url) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.hostname.endsWith(".pooler.supabase.com") &&
+    (parsed.port === "5432" || parsed.port === "")
+  ) {
+    return "DATABASE_URL is Supavisor session mode (:5432); web needs a transaction-mode pooler (:6543 or helicone-sql-pooler)";
+  }
+  return null;
+}

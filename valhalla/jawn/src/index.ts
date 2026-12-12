@@ -41,7 +41,10 @@ import {
   experientialPostgresConfigErrors,
   isPoolerPostgres,
   poolerModeReader,
+  postgresBackend,
 } from "./lib/db/experientialPostgres";
+import { verifyProxyKeyRoute } from "./lib/proxyKeys/verifyRoute";
+import { sodiumPool } from "../../../packages/common/proxyKeys/sodiumPool";
 import { startDBListener } from "./controlPlane/dbListener";
 import { ValidateError } from "tsoa";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
@@ -146,6 +149,11 @@ if (postgresConfigErrors.length > 0) {
 if (isPoolerPostgres()) {
   poolerModeReader();
 }
+// Proxy keys are hashed in-process with libsodium on Experiential's Postgres:
+// size the bounded pool now so its size is in the boot log.
+if (postgresBackend() !== "helicone") {
+  sodiumPool();
+}
 
 // On Experiential's ClickHouse (lib/db/experientialClickhouse.ts) jawn is the
 // REST API only: Experiential's ingest writes every request, so a log
@@ -221,6 +229,12 @@ unAuthenticatedRouter.use(
 
 unAuthenticatedRouter.use("/download/swagger.json", (req, res) => {
   res.json(publicSwaggerDoc as any);
+});
+
+// The worker's proxy-key verification on Experiential's Postgres (manual
+// access key; lib/proxyKeys/verifyRoute.ts).
+unAuthenticatedRouter.post("/v1/internal/proxy-keys/verify", (req, res) => {
+  void verifyProxyKeyRoute(req, res);
 });
 
 v1APIRouter.use(

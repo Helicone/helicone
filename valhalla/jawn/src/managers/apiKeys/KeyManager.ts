@@ -17,8 +17,7 @@ import {
   CreateProviderKeyRequest,
   UpdateProviderKeyRequest,
 } from "../../controllers/public/apiKeyController";
-import { nodeArgon2 } from "../../../../../packages/common/proxyKeys/nodeArgon2";
-import { hashProxyKey } from "../../../../../packages/common/proxyKeys/sodiumPwhash";
+import { hashProxyKey } from "../../../../../packages/common/proxyKeys/nodeProxyKeys";
 import { postgresBackend } from "../../lib/db/experientialPostgres";
 
 export type ProviderKey = {
@@ -611,7 +610,7 @@ export class KeyManager extends BaseManager {
       const hashedResult = postgresBackend() !== "helicone"
         ? {
             data: [
-              { hashed_password: await hashProxyKey(proxyKey, nodeArgon2) },
+              { hashed_password: await hashProxyKey(proxyKey) },
             ] as HashedPasswordRow[],
             error: null,
           }

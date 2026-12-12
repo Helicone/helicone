@@ -15,8 +15,7 @@ import { logger } from "@/lib/telemetry/logger";
 import { Permission } from "../../../services/lib/user";
 import { withSameOrigin } from "@/lib/api/security/sameOrigin";
 import { postgresBackend } from "@/lib/api/db/experientialPostgres";
-import { nodeArgon2 } from "@helicone-package/common/proxyKeys/nodeArgon2";
-import { hashProxyKey } from "@helicone-package/common/proxyKeys/sodiumPwhash";
+import { hashProxyKey } from "@helicone-package/common/proxyKeys/nodeProxyKeys";
 
 type HashedPasswordRow = {
   hashed_password: string;
@@ -80,7 +79,7 @@ async function handler({
   const hashedResult = postgresBackend() !== "helicone"
     ? {
         data: [
-          { hashed_password: await hashProxyKey(proxyKey, nodeArgon2) },
+          { hashed_password: await hashProxyKey(proxyKey) },
         ] as HashedPasswordRow[],
         error: null,
       }

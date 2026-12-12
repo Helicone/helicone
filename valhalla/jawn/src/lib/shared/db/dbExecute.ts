@@ -4,6 +4,7 @@ import { clickhouseDb } from "../../db/ClickhouseWrapper";
 import { HELICONE_DB } from "./pgpClient";
 import { isPoolerPostgres, poolerModeReader } from "../../db/experientialPostgres";
 import { POOLER_SWITCH_WAIT_MS, transactionScope } from "./transactionScope";
+import { isPoolerLoginFailure } from "../../../../../../packages/common/postgres/poolerMode";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
 
 export function paramsToValues(params: (number | string | boolean | Date)[]) {
@@ -82,17 +83,43 @@ export async function dbExecute<T>(
     return { data: null, error: "DATABASE_URL not set" };
   }
 
+  const scope = transactionScope.getStore();
+  if (scope?.failure) {
+    // The transaction is already aborted: nothing more runs in it.
+    return { data: null, error: scope.failure.message };
+  }
   try {
-    const scope = transactionScope.getStore();
     if (!scope && isPoolerPostgres()) {
       // The switch pooler is paused while it repoints: wait here (bounded)
       // rather than queue a statement the pooler would hold anyway.
       await poolerModeReader().waitUntilServing(POOLER_SWITCH_WAIT_MS);
     }
-    const result = await (scope ? scope.t : HELICONE_DB).any(query, parameters);
+    let result;
+    try {
+      result = await (scope ? scope.t : HELICONE_DB).any(query, parameters);
+    } catch (error) {
+      // Behind the switch pooler, a statement outside a transaction refused
+      // before it ran (PgBouncer's cached login failure right after a resume)
+      // is sent once more when the pooler serves. Inside a transaction the
+      // whole operation is retried by runInMode instead.
+      if (scope || !isPoolerPostgres() || !isPoolerLoginFailure(error)) {
+        throw error;
+      }
+      console.warn(
+        `postgres_pooler_login_retry sqlstate=${(error as { code?: string }).code ?? "none"}`
+      );
+      await poolerModeReader().waitUntilServing(POOLER_SWITCH_WAIT_MS);
+      result = await HELICONE_DB.any(query, parameters);
+    }
 
     return { data: result, error: null };
   } catch (err) {
+    if (scope) {
+      scope.failure = {
+        code: (err as { code?: string } | null)?.code,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
     console.error("Error executing query: ", query);
     console.error(err);
     const safeMessage =

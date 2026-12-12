@@ -45,8 +45,7 @@ import {
   ValidRequestBody,
 } from "../RequestBodyBuffer/IRequestBodyBuffer";
 import { RequestBodyBufferBuilder } from "../RequestBodyBuffer/RequestBodyBufferBuilder";
-import { verifyProxyKey } from "../../../packages/common/proxyKeys/sodiumPwhash";
-import { workerArgon2 } from "./util/proxyKeyArgon2";
+import { verifyProxyKeyViaJawn } from "./util/proxyKeyVerify";
 
 /** POSTGRES_BACKEND=experiential: Experiential's compatibility PostgREST. */
 export function isExperientialPostgres(
@@ -1056,15 +1055,20 @@ export async function getProviderKeyFromProxy(
   }
 
   if (isExperientialPostgres(env)) {
-    // No pgsodium behind Experiential's compatibility PostgREST: verify the
-    // stored libsodium hash here (cached by getProviderKeyFromProxyCache).
-    if (
-      !(await verifyProxyKey(
+    // No pgsodium behind Experiential's compatibility PostgREST: jawn verifies
+    // with libsodium (cached by getProviderKeyFromProxyCache).
+    let verified: boolean;
+    try {
+      verified = await verifyProxyKeyViaJawn(
+        env,
         proxyKey,
-        storedProxyKey.data.helicone_proxy_key,
-        workerArgon2
-      ))
-    ) {
+        storedProxyKey.data.helicone_proxy_key
+      );
+    } catch (error) {
+      // Not a verdict (jawn unreachable): not cached, the request fails.
+      return err(`Proxy key verification unavailable: ${String(error)}`);
+    }
+    if (!verified) {
       return err("Proxy key not verified");
     }
   } else {

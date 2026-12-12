@@ -291,3 +291,23 @@ export function isModeMismatchError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return message.includes("postgres-mode-mismatch:");
 }
+
+/**
+ * A failure that happened before the server ran the statement: PgBouncer
+ * refusing the client while its server login is failing (it caches the error,
+ * e.g. "pause mode", for server_login_retry), or Postgres not accepting
+ * connections yet. Nothing executed, so the statement can be sent again once
+ * the pooler serves.
+ */
+export function isPoolerLoginFailure(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  const text =
+    error instanceof Error
+      ? error.message
+      : String((error as { message?: unknown } | null)?.message ?? error);
+  return (
+    code === "57P03" ||
+    text.includes("server login has been failing") ||
+    text.includes("cached error: pause mode")
+  );
+}
