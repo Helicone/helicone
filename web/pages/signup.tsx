@@ -1,3 +1,4 @@
+import { experientialSigninRedirect } from "@/lib/experientialSignin";
 import PublicMetaData from "../components/layout/public/publicMetaData";
 import { GetServerSidePropsContext } from "next";
 import { env } from "next-runtime-env";
@@ -30,7 +31,7 @@ const SignUp = () => {
               </Link>
             </div>
 
-            <div className="flex flex-col items-center text-center gap-4">
+            <div className="flex flex-col items-center gap-4 text-center">
               <h2 className="text-2xl font-semibold text-gray-900">
                 Sign ups are disabled
               </h2>
@@ -56,6 +57,9 @@ export default SignUp;
 export const getServerSideProps = async (
   context: GetServerSidePropsContext,
 ) => {
+  // After Helicone's dashboard retires: Experiential's sign-in (off by default).
+  const moved = experientialSigninRedirect(context, "signup");
+  if (moved) return moved;
   if (env("NEXT_PUBLIC_IS_ON_PREM") === "true") {
     return {
       props: {},
