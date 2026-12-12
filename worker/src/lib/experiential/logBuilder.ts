@@ -193,6 +193,11 @@ export async function buildHeliconeLog(input: LogBuildInput): Promise<HeliconeLo
   // The worker reads country from request.cf; the proxy passes it in.
   const loggableRequest = dbLoggableRequestFromProxyRequest(proxyRequest, startTime);
   loggableRequest.country_code = input.request.countryCode;
+  // A proxy-key request (setAuthorization set heliconeProxyKeyId on the wrapper);
+  // the proxy resolved the key, so it passes the id in.
+  if (input.auth.heliconeProxyKeyId) {
+    loggableRequest.heliconeProxyKeyId = input.auth.heliconeProxyKeyId;
+  }
 
   const endTime = new Date(input.response.endTime);
   const loggable = new DBLoggable({
