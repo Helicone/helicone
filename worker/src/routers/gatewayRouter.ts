@@ -103,7 +103,9 @@ async function getProvider(
   });
 }
 
-function getProviderFromTargetUrl(targetBaseUrl: string | null): Provider {
+export function getProviderFromTargetUrl(
+  targetBaseUrl: string | null
+): Provider {
   if (!targetBaseUrl) {
     return "CUSTOM";
   }
