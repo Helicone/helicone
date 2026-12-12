@@ -1,3 +1,5 @@
+import { experientialSigninRedirect } from "@/lib/experientialSignin";
+import type { GetServerSidePropsContext } from "next";
 import { useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
@@ -37,7 +39,7 @@ const SSO = () => {
     if (error) {
       setNotification(
         "Error logging in with SSO. Please try again or contact your administrator or Helicone.",
-        "error"
+        "error",
       );
       logger.error({ error }, "SSO sign in failed");
       setIsLoading(false);
@@ -130,5 +132,9 @@ const SSO = () => {
     </PublicMetaData>
   );
 };
+
+// After Helicone's dashboard retires: Experiential's sign-in (off by default).
+export const getServerSideProps = async (context: GetServerSidePropsContext) =>
+  experientialSigninRedirect(context, "sso") ?? { props: {} };
 
 export default SSO;

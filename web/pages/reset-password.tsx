@@ -1,3 +1,5 @@
+import { experientialSigninRedirect } from "@/lib/experientialSignin";
+import type { GetServerSidePropsContext } from "next";
 import { useRouter } from "next/router";
 import useNotification from "../components/shared/notification/useNotification";
 import AuthForm from "../components/templates/auth/authForm";
@@ -27,5 +29,9 @@ const ResetPassword = () => {
     />
   );
 };
+
+// After Helicone's dashboard retires: Experiential's sign-in (off by default).
+export const getServerSideProps = async (context: GetServerSidePropsContext) =>
+  experientialSigninRedirect(context, "reset") ?? { props: {} };
 
 export default ResetPassword;

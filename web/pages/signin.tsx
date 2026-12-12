@@ -1,3 +1,4 @@
+import { experientialSigninRedirect } from "@/lib/experientialSignin";
 import LoadingAnimation from "@/components/shared/loadingAnimation";
 import { useHeliconeAuthClient } from "@/packages/common/auth/client/AuthClientFactory";
 import { GetServerSidePropsContext } from "next";
@@ -180,7 +181,7 @@ const SignIn = ({
                   </Link>
                 </div>
 
-                <div className="flex flex-col items-center text-center gap-6">
+                <div className="flex flex-col items-center gap-6 text-center">
                   <div className="flex flex-col gap-3">
                     <h2 className="text-2xl font-semibold text-gray-900">
                       Helicone is no longer part of Mintlify
@@ -192,7 +193,7 @@ const SignIn = ({
 
                   <button
                     onClick={() => setShowSignIn(true)}
-                    className="flex items-center justify-center gap-2 rounded-md bg-sky-500 px-6 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-sky-600 transition-colors"
+                    className="flex items-center justify-center gap-2 rounded-md bg-sky-500 px-6 py-2.5 text-sm font-medium text-white shadow-sm transition-colors hover:bg-sky-600"
                   >
                     🔑 Existing user? Sign in
                   </button>
@@ -209,6 +210,9 @@ const SignIn = ({
 export const getServerSideProps = async (
   context: GetServerSidePropsContext,
 ) => {
+  // After Helicone's dashboard retires: Experiential's sign-in (off by default).
+  const moved = experientialSigninRedirect(context, "signin");
+  if (moved) return moved;
   if (env("NEXT_PUBLIC_IS_ON_PREM") === "true") {
     return {
       props: {},
