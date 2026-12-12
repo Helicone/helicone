@@ -388,7 +388,9 @@ describe("llmmapper", () => {
           duplex: "half",
         });
         expect(answer.status).toBe(200);
-        expect(await answer.text()).toBe(expected);
+        // The converter stamps each chunk's `created` with the current second.
+        const unstamped = (text: string) => text.replace(/"created":\d+/g, '"created":0');
+        expect(unstamped(await answer.text())).toBe(unstamped(expected));
       }
       const request = await fetch(`http://127.0.0.1:${port}/v1/llmmapper/request`, {
         method: "POST",
