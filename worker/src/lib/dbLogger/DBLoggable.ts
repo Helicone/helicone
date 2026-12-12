@@ -1026,7 +1026,10 @@ export class DBLoggable {
       consumer_message:
         facts.forConsumer && !sampledOut ? consumerMessage(message) : undefined,
     };
-    const outcome = await deliverLog(experiential.env, log);
+    const outcome = await (experiential.deliver ?? deliverLog)(
+      experiential.env,
+      log
+    );
     if (outcome === "lost" || outcome === "permanent") {
       console.error(`Experiential log ${request.id} not delivered: ${outcome}`);
     }

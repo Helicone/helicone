@@ -87,6 +87,9 @@ export interface IngestEnv extends IngestTarget {
 export interface ExperientialLogEnv {
   mode: LogSinkMode;
   env: IngestEnv;
+  // Replaces deliverLog: the Experiential log builder (logBuilder.ts) captures
+  // the assembled log instead of posting it. Unset everywhere in the worker.
+  deliver?: (env: IngestEnv, log: HeliconeLog) => Promise<PostOutcome | "parked" | "lost">;
 }
 
 /** The worker env's Experiential log settings (EU env forces "sqs", see index.ts). */

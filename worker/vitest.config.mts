@@ -11,6 +11,7 @@ export default defineConfig({
       "./test/rate-limit/vitest.config.mts",
       "./test/security/vitest.config.mts",
       "./test/experiential/vitest.config.mts",
+      "./test/log-builder/vitest.config.mts",
     ],
   },
 });
