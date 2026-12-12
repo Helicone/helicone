@@ -130,6 +130,9 @@ worker's `isExperientialPostgres(env)`):
 - **Stripe.** `stripe.*` (stripe-sync-engine) was archived, not moved: the staff wallet
   pages read zero payments and no deposit series, and `POST /api/stripe/sync`
   acknowledges without writing.
+- **Unqualified names.** The log outbox (`lib/experiential/experientialLogs.ts`) names
+  `experiential_log_outbox` without `public.`, so it resolves to the view through the
+  search path (and to `public` on Helicone's Postgres).
 - **Boot checks.** jawn refuses `NEXT_PUBLIC_BETTER_AUTH=true` (Better Auth's tables are
   not in the compatibility schema) and a missing `DATABASE_LISTEN_URL`.
 
