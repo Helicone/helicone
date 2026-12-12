@@ -19,7 +19,7 @@ import {
 } from "../../controllers/public/prompt2025Controller";
 import { Prompt2025, Prompt2025Version } from "@helicone-package/prompts/types";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
-import { runInMode, dbTx } from "../../lib/shared/db/modeTransaction";
+import { runInMode, dbTx, afterCommit } from "../../lib/shared/db/modeTransaction";
 import { FilterNode } from "@helicone-package/filters/filterDefs";
 import { buildFilterPostgres } from "@helicone-package/filters/filters";
 import { Result, err, ok, resultMap } from "../../packages/common/result";
@@ -532,8 +532,8 @@ export class Prompt2025Manager extends BaseManager {
     tags: string[],
     promptBody: OpenAIChatRequest,
   }): Promise<Result<PromptCreateResponse, string>> {
-    // One logical write: one mode, one transaction (runInMode).
-    return runInMode(async () => {
+    // One logical write: one mode, one transaction (runInMode); S3 after it.
+    const created = await runInMode(async (): Promise<Result<PromptCreateResponse, string>> => {
     // Create prompt
     let attempts = 0;
     let insertPromptResult = null;
@@ -608,13 +608,23 @@ export class Prompt2025Manager extends BaseManager {
       return err(updateProductionVersionResult.error);
     }
 
-    const s3Result = await this.storePromptBody(promptId, promptVersionId, params.promptBody);
+    return ok({ id: promptId, versionId: promptVersionId });
+  });
+    if (created.error !== null) {
+      return created;
+    }
+    // Helicone's order: the rows first, then the body in S3 (an S3 failure
+    // answers an error and leaves the rows, as on Helicone's Postgres). Outside
+    // the transaction, so it never holds a pooled connection across S3.
+    const s3Result = await this.storePromptBody(
+      created.data.id,
+      created.data.versionId,
+      params.promptBody
+    );
     if (s3Result.error) {
       return err(s3Result.error);
     }
-
-    return ok({ id: promptId, versionId: promptVersionId });
-  });
+    return created;
   }
 
   async newPromptVersion(params: {
@@ -625,8 +635,8 @@ export class Prompt2025Manager extends BaseManager {
     commitMessage: string;
     promptBody: OpenAIChatRequest;
   }): Promise<Result<{ id: string }, string>> {
-    // One logical write: one mode, one transaction (runInMode).
-    return runInMode(async () => {
+    // One logical write: one mode, one transaction (runInMode); S3 after it.
+    const created = await runInMode(async (): Promise<Result<{ id: string }, string>> => {
     const currentVersionInfo = await dbExecute<{
       major_version: number;
       minor_version: number;
@@ -724,13 +734,17 @@ export class Prompt2025Manager extends BaseManager {
       }
     }
 
-    const s3Result = await this.storePromptBody(params.promptId, promptVersionId, params.promptBody);
+    return ok({ id: promptVersionId });
+  });
+    if (created.error !== null) {
+      return created;
+    }
+    // Helicone's order: the rows first, then the body in S3 (see createPrompt).
+    const s3Result = await this.storePromptBody(params.promptId, created.data.id, params.promptBody);
     if (s3Result.error) {
       return err(s3Result.error);
     }
-
-    return ok({ id: promptVersionId });
-  });
+    return created;
   }
 
   async setPromptVersionEnvironment(params: {
@@ -777,10 +791,12 @@ export class Prompt2025Manager extends BaseManager {
         );
       });
 
-      await this.resetPromptCache({
-        promptId: params.promptId,
-        environment: params.environment,
-      });
+      await afterCommit(() =>
+        this.resetPromptCache({
+          promptId: params.promptId,
+          environment: params.environment,
+        })
+      );
 
       return ok(null);
     } catch (error: any) {
@@ -820,10 +836,12 @@ export class Prompt2025Manager extends BaseManager {
         );
       });
 
-      await this.resetPromptCache({
-        promptId: params.promptId,
-        environment: params.environment,
-      });
+      await afterCommit(() =>
+        this.resetPromptCache({
+          promptId: params.promptId,
+          environment: params.environment,
+        })
+      );
 
       return ok(null);
     } catch (error: any) {
@@ -834,8 +852,6 @@ export class Prompt2025Manager extends BaseManager {
   async deletePrompt(params: {
     promptId: string;
   }): Promise<Result<null, string>> {
-    // One logical write: one mode, one transaction (runInMode).
-    return runInMode(async () => {
     const versionsResult = await dbExecute<{ id: string }>(
       `SELECT id FROM prompts_2025_versions WHERE prompt_id = $1 AND organization = $2 AND soft_delete is false`,
       [params.promptId, this.authParams.organizationId]
@@ -845,6 +861,8 @@ export class Prompt2025Manager extends BaseManager {
       return err(versionsResult.error);
     }
 
+    // Helicone's order: the S3 bodies first, then the rows; S3 stays outside
+    // the transaction below.
     const versionIds = versionsResult.data || [];
     for (const version of versionIds) {
       const s3Result = await this.deletePromptBody(params.promptId, version.id);
@@ -853,6 +871,9 @@ export class Prompt2025Manager extends BaseManager {
         // continue with other deletions even if one fails
       }
     }
+
+    // One logical write: one mode, one transaction (runInMode).
+    return runInMode(async () => {
 
     // this will happen on cascade anyways when we delete the source prompt.
     const versionResult = await dbExecute<null>(
@@ -873,10 +894,12 @@ export class Prompt2025Manager extends BaseManager {
       return err(result.error);
     }
 
-    // remove prod cache
-    await this.resetPromptCache({
-      promptId: params.promptId,
-    });
+    // remove prod cache, once the rows are committed
+    await afterCommit(() =>
+      this.resetPromptCache({
+        promptId: params.promptId,
+      })
+    );
 
     return ok(null);
   });

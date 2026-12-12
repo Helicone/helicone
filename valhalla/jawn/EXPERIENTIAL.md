@@ -201,6 +201,17 @@ The URLs and credentials never change across a switch.
   create and owner change; member role change and org deletion (staff); in-app thread
   upsert; invoice create; evaluator delete; proxy-key create; dataset row add and body
   update; terms acceptance.
+- **A transaction holds its connection for its own statements only.** Inside a
+  `runInMode` callback, every statement runs on the transaction's client (`dbExecute`,
+  `dbTx`); using the pool there throws `PoolUseInTransactionError` (`pgpClient.ts`),
+  because a second checkout cannot be served under a pause, and the pause waits for this
+  transaction. Non-database work runs outside: prompt bodies go to S3 after COMMIT, in
+  Helicone's order (rows, then S3; an S3 failure answers an error and leaves the rows,
+  as on Helicone's Postgres; deletes remove the S3 bodies first), dataset copies after
+  the row insert, proxy-key hashing before the insert (not in a transaction), terms to
+  GoTrue after, and cache resets and Slack forwarding through `afterCommit` (run once
+  the transaction committed, never if it rolled back). `modeCallbacks.lint.test.ts`
+  fails on any new await in a callback that is not a reviewed statement helper.
 - **Proxy keys** are hashed and verified in the app whenever the backend is not
   `helicone` (the stored format is the same on both databases).
 - **LISTEN** (`controlPlane/dbListener.ts`) reconnects with backoff (250 ms doubling to

@@ -3,7 +3,6 @@ import { uuid } from "uuidv4";
 import { Database, Json } from "../../lib/db/database.types";
 import { AuthParams } from "../../packages/common/auth/types";
 import { dbExecute } from "../../lib/shared/db/dbExecute";
-import { runInMode } from "../../lib/shared/db/modeTransaction";
 import { Result, err, isError, ok } from "../../packages/common/result";
 import { hashAuth } from "../../utils/hash";
 import { maskProviderSecret } from "../../utils/providerKeyAccess";
@@ -573,8 +572,6 @@ export class KeyManager extends BaseManager {
     proxyKeyName: string;
     experimentUse?: boolean;
   }): Promise<Result<{ proxyKey: string; proxyKeyId: string }, string>> {
-    // One logical write: one mode, one transaction (runInMode).
-    return runInMode(async () => {
     try {
       const { providerKeyId, proxyKeyName, experimentUse = false } = data;
       const hasAccess = await this.hasAccessToProviderKey(providerKeyId);
@@ -662,7 +659,6 @@ export class KeyManager extends BaseManager {
     } catch (error) {
       return err(`Failed to create proxy key: ${error}`);
     }
-  });
   }
 
   /**

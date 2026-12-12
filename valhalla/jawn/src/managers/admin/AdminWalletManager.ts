@@ -191,8 +191,6 @@ export class AdminWalletManager extends BaseManager {
     page: number = 0,
     pageSize: number = 100
   ): Promise<Result<DashboardData, string>> {
-    // One logical write: one mode, one transaction (runInMode).
-    return runInMode(async () => {
     const clickhouseSpendResult = await clickhouseDb.dbQuery<{
       organization_id: string;
       total_cost: number;
@@ -220,61 +218,65 @@ export class AdminWalletManager extends BaseManager {
     });
 
     // Build search filter for SQL
-    const searchFilter = search
-      ? `AND (
-          organization.name ILIKE $2 OR
-          organization.id::text ILIKE $2 OR
-          organization.stripe_customer_id ILIKE $2 OR
-          ${authUsersTable(currentPostgresMode())}.email ILIKE $2
-        )`
-      : "";
+    // The org query's SQL depends on the mode (accounts, Stripe): built and run
+    // in that mode (runInMode); the ClickHouse and wallet reads stay outside it.
+    const allOrgsResult = await runInMode(async () => {
+      const searchFilter = search
+        ? `AND (
+            organization.name ILIKE $2 OR
+            organization.id::text ILIKE $2 OR
+            organization.stripe_customer_id ILIKE $2 OR
+            ${authUsersTable(currentPostgresMode())}.email ILIKE $2
+          )`
+        : "";
 
-    // Build query parameters
-    const queryParams: string[] = [];
-    queryParams.push(tokenUsageProductId);
-    if (search) {
-      queryParams.push(`%${search}%`);
-    }
+      // Build query parameters
+      const queryParams: string[] = [];
+      queryParams.push(tokenUsageProductId);
+      if (search) {
+        queryParams.push(`%${search}%`);
+      }
 
-    const payments = stripePaymentsSql(currentPostgresMode(), "$1");
-    const allOrgsResult = await dbExecute<{
-      org_id: string;
-      org_name: string;
-      stripe_customer_id: string;
-      tier: string;
-      owner_email: string;
-      allow_negative_balance: boolean;
-      credit_limit: string;
-      total_amount_received: number;
-      payments_count: number;
-      last_payment_date: string | null;
-    }>(
-      `
-        SELECT
-          organization.id as org_id,
-          organization.name as org_name,
-          organization.stripe_customer_id,
-          organization.tier,
-          ${authUsersTable(currentPostgresMode())}.email as owner_email,
-          organization.allow_negative_balance,
-          organization.credit_limit,
-          ${payments.columns}
-        FROM organization
-        LEFT JOIN ${authUsersTable(currentPostgresMode())} ON organization.owner = ${authUsersTable(currentPostgresMode())}.id
-        ${payments.join}
-        WHERE organization.soft_delete = false
-        ${searchFilter}
-        GROUP BY
-          organization.id,
-          organization.name,
-          organization.stripe_customer_id,
-          organization.tier,
-          ${authUsersTable(currentPostgresMode())}.email,
-          organization.allow_negative_balance,
-          organization.credit_limit
-        `,
-      queryParams
-    );
+      const payments = stripePaymentsSql(currentPostgresMode(), "$1");
+      return await dbExecute<{
+        org_id: string;
+        org_name: string;
+        stripe_customer_id: string;
+        tier: string;
+        owner_email: string;
+        allow_negative_balance: boolean;
+        credit_limit: string;
+        total_amount_received: number;
+        payments_count: number;
+        last_payment_date: string | null;
+      }>(
+        `
+          SELECT
+            organization.id as org_id,
+            organization.name as org_name,
+            organization.stripe_customer_id,
+            organization.tier,
+            ${authUsersTable(currentPostgresMode())}.email as owner_email,
+            organization.allow_negative_balance,
+            organization.credit_limit,
+            ${payments.columns}
+          FROM organization
+          LEFT JOIN ${authUsersTable(currentPostgresMode())} ON organization.owner = ${authUsersTable(currentPostgresMode())}.id
+          ${payments.join}
+          WHERE organization.soft_delete = false
+          ${searchFilter}
+          GROUP BY
+            organization.id,
+            organization.name,
+            organization.stripe_customer_id,
+            organization.tier,
+            ${authUsersTable(currentPostgresMode())}.email,
+            organization.allow_negative_balance,
+            organization.credit_limit
+          `,
+        queryParams
+      );
+    });
 
     if (allOrgsResult.error) {
       return err(allOrgsResult.error);
@@ -382,7 +384,6 @@ export class AdminWalletManager extends BaseManager {
       },
       isProduction: ENVIRONMENT === "production",
     });
-  });
   }
 
   async getDashboardWithPostgresSort(
@@ -397,95 +398,97 @@ export class AdminWalletManager extends BaseManager {
     page: number = 0,
     pageSize: number = 100
   ): Promise<Result<DashboardData, string>> {
-    // One logical write: one mode, one transaction (runInMode).
-    return runInMode(async () => {
     // Build search filter
-    const searchFilter = search
-      ? `AND (
-          organization.name ILIKE $1 OR
-          organization.id::text ILIKE $1 OR
-          organization.stripe_customer_id ILIKE $1 OR
-          ${authUsersTable(currentPostgresMode())}.email ILIKE $1
-        )`
-      : "";
+    // The org query's SQL depends on the mode (accounts, Stripe): built and run
+    // in that mode (runInMode); the ClickHouse and wallet reads stay outside it.
+    const orgsResult = await runInMode(async () => {
+      const searchFilter = search
+        ? `AND (
+            organization.name ILIKE $1 OR
+            organization.id::text ILIKE $1 OR
+            organization.stripe_customer_id ILIKE $1 OR
+            ${authUsersTable(currentPostgresMode())}.email ILIKE $1
+          )`
+        : "";
 
-    // Build query parameters
-    const queryParams = search ? [`%${search}%`] : [];
-    queryParams.push(tokenUsageProductId);
+      // Build query parameters
+      const queryParams = search ? [`%${search}%`] : [];
+      queryParams.push(tokenUsageProductId);
 
-    function getOrderClause() {
-      if (!sortBy) {
-        return "ORDER BY organization.created_at DESC"; // Default sorting
+      function getOrderClause() {
+        if (!sortBy) {
+          return "ORDER BY organization.created_at DESC"; // Default sorting
+        }
+
+        let column: string;
+        switch (sortBy) {
+          case "org_created_at":
+            column = "organization.created_at";
+            break;
+          case "total_payments":
+            column = "total_amount_received";
+            break;
+          case "credit_limit":
+            column = "organization.credit_limit";
+            break;
+          case "amount_received":
+            column = "total_amount_received";
+            break;
+          default:
+            column = "organization.created_at";
+        }
+
+        const order = sortOrder === "asc" ? "ASC" : "DESC"; // Default to DESC if not specified
+        return `ORDER BY ${column} ${order}`;
       }
 
-      let column: string;
-      switch (sortBy) {
-        case "org_created_at":
-          column = "organization.created_at";
-          break;
-        case "total_payments":
-          column = "total_amount_received";
-          break;
-        case "credit_limit":
-          column = "organization.credit_limit";
-          break;
-        case "amount_received":
-          column = "total_amount_received";
-          break;
-        default:
-          column = "organization.created_at";
-      }
+      const orderClause = getOrderClause();
 
-      const order = sortOrder === "asc" ? "ASC" : "DESC"; // Default to DESC if not specified
-      return `ORDER BY ${column} ${order}`;
-    }
-
-    const orderClause = getOrderClause();
-
-    // Get ALL organizations with payment data in a single query
-    // This allows admins to manage wallets even without Stripe integration
-    const payments = stripePaymentsSql(currentPostgresMode(), `$${search ? 2 : 1}`);
-    const orgsResult = await dbExecute<{
-      org_id: string;
-      org_name: string;
-      stripe_customer_id: string;
-      tier: string;
-      owner_email: string;
-      allow_negative_balance: boolean;
-      credit_limit: string;
-      total_amount_received: number;
-      payments_count: number;
-      last_payment_date: string | null;
-    }>(
-      `
-        SELECT
-          organization.id as org_id,
-          organization.name as org_name,
-          organization.stripe_customer_id,
-          organization.tier,
-          ${authUsersTable(currentPostgresMode())}.email as owner_email,
-          organization.allow_negative_balance,
-          organization.credit_limit,
-          ${payments.columns}
-        FROM organization
-        LEFT JOIN ${authUsersTable(currentPostgresMode())} ON organization.owner = ${authUsersTable(currentPostgresMode())}.id
-        ${payments.join}
-        WHERE organization.soft_delete = false
-        ${searchFilter}
-        GROUP BY
-          organization.id,
-          organization.name,
-          organization.stripe_customer_id,
-          organization.tier,
-          ${authUsersTable(currentPostgresMode())}.email,
-          organization.allow_negative_balance,
-          organization.credit_limit,
-          organization.created_at
-        ${orderClause}
-        LIMIT ${pageSize} OFFSET ${page * pageSize}
-        `,
-      queryParams
-    );
+      // Get ALL organizations with payment data in a single query
+      // This allows admins to manage wallets even without Stripe integration
+      const payments = stripePaymentsSql(currentPostgresMode(), `$${search ? 2 : 1}`);
+      return await dbExecute<{
+        org_id: string;
+        org_name: string;
+        stripe_customer_id: string;
+        tier: string;
+        owner_email: string;
+        allow_negative_balance: boolean;
+        credit_limit: string;
+        total_amount_received: number;
+        payments_count: number;
+        last_payment_date: string | null;
+      }>(
+        `
+          SELECT
+            organization.id as org_id,
+            organization.name as org_name,
+            organization.stripe_customer_id,
+            organization.tier,
+            ${authUsersTable(currentPostgresMode())}.email as owner_email,
+            organization.allow_negative_balance,
+            organization.credit_limit,
+            ${payments.columns}
+          FROM organization
+          LEFT JOIN ${authUsersTable(currentPostgresMode())} ON organization.owner = ${authUsersTable(currentPostgresMode())}.id
+          ${payments.join}
+          WHERE organization.soft_delete = false
+          ${searchFilter}
+          GROUP BY
+            organization.id,
+            organization.name,
+            organization.stripe_customer_id,
+            organization.tier,
+            ${authUsersTable(currentPostgresMode())}.email,
+            organization.allow_negative_balance,
+            organization.credit_limit,
+            organization.created_at
+          ${orderClause}
+          LIMIT ${pageSize} OFFSET ${page * pageSize}
+          `,
+        queryParams
+      );
+    });
 
     if (orgsResult.error) {
       return err(orgsResult.error);
@@ -590,6 +593,5 @@ export class AdminWalletManager extends BaseManager {
       },
       isProduction: ENVIRONMENT === "production",
     });
-  });
   }
 }

@@ -111,8 +111,6 @@ export class InvoicingManager {
     endDate: Date,
     daysUntilDue: number = 30
   ): Promise<Result<CreateInvoiceResponse, string>> {
-    // One logical write: one mode, one transaction (runInMode).
-    return runInMode(async () => {
     try {
       // 1. Get org's Stripe customer ID
       const orgResult = await dbExecute<{
@@ -289,7 +287,6 @@ export class InvoicingManager {
     } catch (error: any) {
       return err(`Error creating invoice: ${error.message}`);
     }
-  });
   }
 
   /**

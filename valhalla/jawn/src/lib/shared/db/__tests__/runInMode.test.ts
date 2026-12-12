@@ -86,6 +86,7 @@ import {
 } from "../../../db/experientialPostgres";
 import { PoolerModeReader, PoolerState } from "../../../../../../../packages/common/postgres/poolerMode";
 import { S3Client } from "../s3Client";
+import { transactionScope } from "../transactionScope";
 import { Prompt2025Manager } from "../../../../managers/prompt/PromptManager";
 
 const saved = { ...process.env };
@@ -229,14 +230,37 @@ describe("runInMode failures on POSTGRES_BACKEND=pooler", () => {
     expect(txCount).toBe(1);
   });
 
-  test("an S3 failure rolls the create back and is not retried", async () => {
+  test("S3 runs after COMMIT, outside the transaction, in Helicone's order", async () => {
+    await reader.poll();
+    const order: string[] = [];
+    const db = jest.requireMock("../pgpClient") as any;
+    const realTx = db.HELICONE_DB.tx;
+    db.HELICONE_DB.tx = async (fn: any) => {
+      const value = await realTx(fn);
+      order.push("commit");
+      return value;
+    };
+    jest.spyOn(S3Client.prototype, "store").mockImplementation(async () => {
+      order.push(transactionScope.getStore() ? "s3-inside-transaction" : "s3");
+      return { data: "ok", error: null };
+    });
+    try {
+      const result = await create();
+      expect(result.error).toBeNull();
+      expect(order).toEqual(["commit", "s3"]);
+    } finally {
+      db.HELICONE_DB.tx = realTx;
+    }
+  });
+
+  test("an S3 failure answers the error and leaves the committed rows, as on Helicone", async () => {
     await reader.poll();
     jest.spyOn(S3Client.prototype, "store").mockResolvedValue({ data: null, error: "S3 unavailable" });
     const result = await create();
     expect(result.error).toBe("S3 unavailable");
     expect(txCount).toBe(1);
-    expect(commits).toEqual([]);
-    expect(rollbacks).toEqual([1]);
+    expect(commits).toEqual([1]);
+    expect(rollbacks).toEqual([]);
   });
 
   test("an ordinary statement error rolls back and is returned, not retried", async () => {

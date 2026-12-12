@@ -1,5 +1,6 @@
 import pgPromise from "pg-promise";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
+import { transactionScope } from "./transactionScope";
 
 export const HELICONE_PGP = pgPromise();
 
@@ -18,7 +19,7 @@ const poolerTimeouts =
       }
     : {};
 
-export const HELICONE_DB = HELICONE_PGP({
+const POOL = HELICONE_PGP({
   ...poolerTimeouts,
   connectionString: SecretManager.getSecret(
     "SUPABASE_DATABASE_URL", // TODO remove supabase URL eventually
@@ -33,4 +34,37 @@ export const HELICONE_DB = HELICONE_PGP({
             .join("\n"),
         }
       : undefined,
+});
+
+/**
+ * Methods that check a connection out of the pool. Inside a `runInMode`
+ * transaction (modeTransaction.ts) every statement must run on that
+ * transaction's client: a second checkout cannot be served while the switch
+ * pooler is paused (it waits for the pause, and the pause waits for this
+ * transaction), which deadlocks until the pause bound. So using the pool there
+ * throws, at once and by name, instead of hanging.
+ */
+const POOL_CHECKOUT_METHODS = new Set<string | symbol>([
+  "any", "one", "none", "many", "oneOrNone", "manyOrNone", "query", "result",
+  "multi", "multiResult", "tx", "task", "txIf", "taskIf", "connect", "func",
+  "proc", "map", "each", "stream",
+]);
+
+export class PoolUseInTransactionError extends Error {
+  constructor(method: string) {
+    super(
+      `HELICONE_DB.${method} inside a runInMode transaction: use dbExecute/dbTx (the transaction's client), never a second pool checkout`
+    );
+    this.name = "PoolUseInTransactionError";
+    Object.setPrototypeOf(this, PoolUseInTransactionError.prototype);
+  }
+}
+
+export const HELICONE_DB: typeof POOL = new Proxy(POOL, {
+  get(target, property, receiver) {
+    if (POOL_CHECKOUT_METHODS.has(property) && transactionScope.getStore()) {
+      throw new PoolUseInTransactionError(String(property));
+    }
+    return Reflect.get(target, property, receiver);
+  },
 });

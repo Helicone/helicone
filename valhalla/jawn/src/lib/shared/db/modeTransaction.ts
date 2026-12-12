@@ -126,10 +126,12 @@ export async function runInMode<T>(
     const mode = reader.requireMode();
     let callbackFinished = false;
     let retry: { code?: string; message: string } | null = null;
+    let committed: TransactionScope | null = null;
     try {
-      return await HELICONE_DB.tx(async (t) => {
+      const value = await HELICONE_DB.tx(async (t) => {
         await t.one(modeGuardSql(mode));
-        const scope: TransactionScope = { t, mode };
+        const scope: TransactionScope = { t, mode, afterCommit: [] };
+        committed = scope;
         let result: T;
         try {
           result = await transactionScope.run(scope, () =>
@@ -151,6 +153,8 @@ export async function runInMode<T>(
         callbackFinished = true;
         return result;
       });
+      await runAfterCommit(committed);
+      return value;
     } catch (error) {
       if (error instanceof RollBack) {
         if (error.retry === null) {
@@ -182,6 +186,31 @@ export async function runInMode<T>(
       );
     }
   }
+}
+
+async function runAfterCommit(scope: TransactionScope | null): Promise<void> {
+  for (const task of scope?.afterCommit ?? []) {
+    try {
+      await task();
+    } catch (error) {
+      console.error(`after_commit_failed ${String(error)}`);
+    }
+  }
+}
+
+/**
+ * Runs `task` once the enclosing runInMode transaction has committed (never if
+ * it rolls back), or at once outside one. For work that is not a database
+ * statement (a cache reset, a notification): it must not hold the transaction,
+ * and it must not see a write that did not land.
+ */
+export async function afterCommit(task: () => Promise<void> | void): Promise<void> {
+  const scope = transactionScope.getStore();
+  if (scope) {
+    scope.afterCommit.push(task);
+    return;
+  }
+  await task();
 }
 
 /**

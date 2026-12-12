@@ -1,7 +1,7 @@
 import { BaseManager } from "./BaseManager";
 import { Result, ok, err } from "../packages/common/result";
 import { dbExecute } from "../lib/shared/db/dbExecute";
-import { dbExecuteInMode, runInMode } from "../lib/shared/db/modeTransaction";
+import { dbExecuteInMode, runInMode, afterCommit } from "../lib/shared/db/modeTransaction";
 import { AuthParams } from "../packages/common/auth/types";
 import OpenAI from "openai";
 import { SlackService } from "../services/SlackService";
@@ -162,7 +162,8 @@ export class InAppThreadsManager extends BaseManager {
           updatedThread.escalated &&
           updatedThread.metadata?.slack_thread_ts
         ) {
-          await this.forwardUserMessageToSlack(updatedThread, messages);
+          // Slack after the thread is committed; never inside the transaction.
+          await afterCommit(() => this.forwardUserMessageToSlack(updatedThread, messages));
         }
 
         return ok(updatedThread);

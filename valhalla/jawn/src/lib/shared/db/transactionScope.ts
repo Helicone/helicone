@@ -19,5 +19,7 @@ export type TransactionScope = {
    * now" rather than "this write is wrong".
    */
   failure?: { code?: string; message: string };
+  /** Work to run once the transaction committed (cache resets, notifications). */
+  afterCommit: Array<() => Promise<void> | void>;
 };
 export const transactionScope = new AsyncLocalStorage<TransactionScope>();

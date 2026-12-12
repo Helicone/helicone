@@ -26,17 +26,31 @@ const MIB = 1024 * 1024;
 export const PER_THREAD_BYTES = 80 * MIB;
 const MAX_THREADS = 8;
 
-/** The libsodium-wrappers-sumo entry, resolved from the process (not the bundler). */
-function sodiumEntry(): string {
-  const bases = [`${process.cwd()}/`, typeof __filename === "string" ? __filename : ""];
-  for (const base of bases.filter(Boolean)) {
+// webpack (web's Next.js server) rewrites require.resolve and createRequire into
+// module ids; its __non_webpack_require__ is Node's own require.
+declare const __non_webpack_require__: NodeRequire | undefined;
+
+/** The libsodium-wrappers-sumo entry as a file path, resolved by Node (not a bundler). */
+export function sodiumEntry(): string {
+  const resolvers: Array<() => unknown> = [];
+  if (typeof __non_webpack_require__ === "function") {
+    resolvers.push(() => __non_webpack_require__!.resolve("libsodium-wrappers-sumo"));
+  }
+  resolvers.push(() => createRequire(`${process.cwd()}/`).resolve("libsodium-wrappers-sumo"));
+  if (typeof __filename === "string") {
+    resolvers.push(() => createRequire(__filename).resolve("libsodium-wrappers-sumo"));
+  }
+  for (const resolve of resolvers) {
     try {
-      return createRequire(base).resolve("libsodium-wrappers-sumo");
+      const entry = resolve();
+      if (typeof entry === "string") {
+        return entry;
+      }
     } catch {
-      // try the next base
+      // try the next resolver
     }
   }
-  throw new Error("libsodium-wrappers-sumo is not installed");
+  throw new Error("libsodium-wrappers-sumo is not installed (or not resolvable as a file)");
 }
 
 // The worker thread: one libsodium; hash or verify one request at a time.
@@ -220,10 +234,24 @@ export class SodiumPool {
       });
       worker.on("error", (error) => {
         this.log(`proxy_key_hash_worker_error ${String(error)}`);
+        const failure = error instanceof Error ? error : new Error(String(error));
         for (const [id, running] of Array.from(this.inFlight.entries())) {
           if (running.worker === worker) {
             this.inFlight.delete(id);
-            running.job.reject(error instanceof Error ? error : new Error(String(error)));
+            running.job.reject(failure);
+          }
+        }
+        this.workers = this.workers.filter((w) => w !== worker);
+        this.idle = this.idle.filter((w) => w !== worker);
+        if (this.workers.length === 0) {
+          // No thread left (e.g. libsodium failed to load): fail what waits now
+          // rather than at the queue timeout, and start afresh on the next call.
+          this.started = false;
+          for (const job of this.queue.splice(0)) {
+            if (job.timer) {
+              clearTimeout(job.timer);
+            }
+            job.reject(failure);
           }
         }
       });

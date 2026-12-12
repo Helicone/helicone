@@ -37,7 +37,6 @@ import { cacheResultCustom } from "../../utils/cacheResult";
 import { dbQueryClickhouse } from "../../lib/shared/db/dbExecute";
 import { organizationClientSelect } from "../../lib/stores/OrganizationStore";
 import { authorizeOrgActor, ORG_ADMIN_ROLES } from "../../utils/orgAuthz";
-import { isExperientialPostgres } from "../../lib/db/experientialPostgres";
 import { SupabaseConnector } from "../../packages/common/toImplement/server/SupabaseAuthWrapper";
 
 const kvCache = new KVCache(12 * 60 * 60 * 1000);
@@ -221,41 +220,37 @@ export class OrganizationController extends Controller {
   public async acceptTerms(
     @Request() request: JawnAuthenticatedRequest
   ): Promise<Result<null, string>> {
-    // One logical write: one mode, one transaction (runInMode).
-    return runInMode(async () => {
     if (!request.authParams.userId) {
       return err("User not found");
     }
-
+    const userId = request.authParams.userId;
     const acceptedAt = new Date().toISOString();
-    if (isExperientialPostgres()) {
-      // Experiential's Postgres holds no Helicone account metadata: the
-      // acceptance goes to Helicone's GoTrue, which keeps owning accounts
-      // until the dashboard retires (the same raw_user_meta_data key the
-      // function below writes).
-      const { error } = await new SupabaseConnector().client.auth.admin.updateUserById(
-        request.authParams.userId,
-        { user_metadata: { accepted_terms_date: acceptedAt } }
-      );
-      if (error) {
-        return err(error.message);
+
+    // Helicone's Postgres: one SECURITY DEFINER statement (jawn's login has no
+    // write access to auth.users), in the mode it was built for. Experiential's
+    // Postgres holds no Helicone account metadata: the acceptance goes to
+    // Helicone's GoTrue (the same raw_user_meta_data key), after and outside
+    // any transaction.
+    const viaDatabase = await runInMode(
+      async (mode): Promise<Result<null, string> | "gotrue"> => {
+        if (mode === "experiential") {
+          return "gotrue";
+        }
+        const result = await dbExecute(
+          `SELECT public.jawn_set_accepted_terms_date($2::uuid, $1::jsonb)`,
+          [JSON.stringify(acceptedAt), userId]
+        );
+        return result.error ? err(result.error) : ok(null);
       }
-      return ok(null);
-    }
-
-    // Jawn's database login has no write access to auth.users, so the update
-    // goes through a SECURITY DEFINER function.
-    const result = await dbExecute(
-      `SELECT public.jawn_set_accepted_terms_date($2::uuid, $1::jsonb)`,
-      [JSON.stringify(acceptedAt), request.authParams.userId]
     );
-
-    if (result.error) {
-      return err(result.error);
+    if (viaDatabase !== "gotrue") {
+      return viaDatabase;
     }
-
-    return ok(null);
-  });
+    const { error } = await new SupabaseConnector().client.auth.admin.updateUserById(
+      userId,
+      { user_metadata: { accepted_terms_date: acceptedAt } }
+    );
+    return error ? err(error.message) : ok(null);
   }
 
   @Post("/create")

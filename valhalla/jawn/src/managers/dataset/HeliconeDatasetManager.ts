@@ -215,8 +215,6 @@ export class HeliconeDatasetManager extends BaseManager {
       responseBody: Json;
     }
   ): Promise<Result<null, string>> {
-    // One logical write: one mode, one transaction (runInMode).
-    return runInMode(async () => {
     if (!requestId) return err("Request ID is required");
     if (!datasetId) return err("Dataset ID is required");
     const key = this.s3Client.getDatasetKey(
@@ -235,7 +233,6 @@ export class HeliconeDatasetManager extends BaseManager {
     if (s3result.error) return err(s3result.error);
 
     return await this.recordDatasetRowBody(datasetId, requestId, updatedData);
-  });
   }
 
   /**
@@ -248,15 +245,19 @@ export class HeliconeDatasetManager extends BaseManager {
     rowId: string,
     document: string
   ): Promise<Result<null, string>> {
-    if (!isExperientialPostgres()) {
-      return ok(null);
-    }
-    const result = await dbExecute(
-      `update helicone_dataset_row set request_response_body = $1::jsonb
-       where id = $2 and dataset_id = $3 and organization_id = $4`,
-      [document, rowId, datasetId, this.authParams.organizationId]
-    );
-    return result.error ? err(result.error) : ok(null);
+    // A statement that exists only on Experiential's Postgres: built in the
+    // mode it runs in (its own short transaction behind the switch pooler).
+    return runInMode(async (mode): Promise<Result<null, string>> => {
+      if (mode !== "experiential") {
+        return ok(null);
+      }
+      const result = await dbExecute(
+        `update helicone_dataset_row set request_response_body = $1::jsonb
+         where id = $2 and dataset_id = $3 and organization_id = $4`,
+        [document, rowId, datasetId, this.authParams.organizationId]
+      );
+      return result.error ? err(result.error) : ok(null);
+    });
   }
 
   /** The document stored at a dataset key (read back after an S3 copy). */
@@ -282,8 +283,11 @@ export class HeliconeDatasetManager extends BaseManager {
     datasetId: string,
     addRequests: string[]
   ): Promise<Result<null, string>> {
-    // One logical write: one mode, one transaction (runInMode).
-    return runInMode(async () => {
+    // The rows: one logical write, one mode, one transaction (runInMode). The
+    // S3 copies run after it, so S3 never holds a pooled connection.
+    const inserted = await runInMode(async (): Promise<
+      Result<{ id: string; origin_request_id: string }[], string>
+    > => {
     // The target dataset must belong to the caller's org; otherwise rows (and
     // copied request bodies) could be attached to another org's dataset.
     const owned = await this.isOwnedDataset(datasetId);
@@ -330,9 +334,18 @@ export class HeliconeDatasetManager extends BaseManager {
       if (result.error || !result.data) {
         return err(result.error ?? "Failed to add requests to dataset");
       }
+      return ok(result.data);
+    } catch (error) {
+      return err(`Failed to add requests to dataset: ${error}`);
+    }
+  });
+    if (inserted.error !== null) {
+      return err(inserted.error);
+    }
 
+    try {
       const results = await Promise.all(
-        result.data.map(async (row) => {
+        inserted.data.map(async (row) => {
           const key = this.s3Client.getRequestResponseKey(
             row.origin_request_id,
             this.authParams.organizationId
@@ -386,7 +399,6 @@ export class HeliconeDatasetManager extends BaseManager {
     } catch (error) {
       return err(`Failed to add requests to dataset: ${error}`);
     }
-  });
   }
 
   /**
