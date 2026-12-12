@@ -47,6 +47,7 @@ import {
   isTargetAllowedForPin,
   pinnedTargetRejection,
 } from "../security/credentialPin";
+import { localProviderTargetAllowed } from "../security/localProviderTargets";
 
 export async function proxyForwarder(
   request: RequestWrapper,
@@ -76,7 +77,9 @@ export async function proxyForwarder(
   const credentialPin = request.getCredentialPin();
   if (
     credentialPin &&
-    !isTargetAllowedForPin(credentialPin, proxyRequest.targetUrl)
+    !isTargetAllowedForPin(credentialPin, proxyRequest.targetUrl) &&
+    // Preview only: the loopback mock (see ProviderClient's same check).
+    !localProviderTargetAllowed(env, proxyRequest.targetUrl.origin)
   ) {
     return pinnedTargetRejection(credentialPin, proxyRequest.targetUrl);
   }
