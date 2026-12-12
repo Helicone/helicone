@@ -19,33 +19,20 @@ import {
   EscrowInfo,
 } from "./types";
 import { DisallowListKVSync } from "./DisallowListKVSync";
-import { ant2oaiResponse } from "../clients/llmmapper/router/oai2ant/nonStream";
-import { ant2oaiStreamResponse } from "../clients/llmmapper/router/oai2ant/stream";
-import { goog2oaiResponse } from "../clients/llmmapper/router/oai2google/nonStream";
-import { goog2oaiStreamResponse } from "../clients/llmmapper/router/oai2google/stream";
 import {
-  validateOpenAIChatPayload,
-  validateOpenAIResponsePayload,
-} from "./validators/openaiRequestValidator";
+  gateGatewayAttempt,
+  mapGatewayResponse,
+  prepareGatewayBody,
+  requiresReasoningOptions,
+  summarizeGatewayErrors,
+} from "./gatewayPure";
 import {
   RequestParams,
   BodyMappingType,
 } from "@helicone-package/cost/models/types";
 import { SecureCacheProvider } from "../util/cache/secureCache";
 import { GatewayMetrics } from "./GatewayMetrics";
-import {
-  toOpenAIResponse,
-  toOpenAIStreamResponse,
-} from "@helicone-package/llm-mapper/transform/providers/normalizeResponse";
 import { DataDogTracer, TraceContext } from "../monitoring/DataDogTracer";
-import {
-  ResponsesAPIEnabledProviders,
-  ContextEditingEnabledProviders,
-  nativelySupportsResponsesAPI,
-} from "@helicone-package/cost/models/providers";
-import { oaiChat2responsesResponse } from "../clients/llmmapper/router/oaiChat2responses/nonStream";
-import { oaiChat2responsesStreamResponse } from "../clients/llmmapper/router/oaiChat2responses/stream";
-import { validateProvider } from "@helicone-package/cost/models/provider-helpers";
 import { ModelProviderName } from "@helicone-package/cost/models/providers";
 
 export interface AuthContext {
@@ -173,7 +160,7 @@ export class SimpleAIGateway {
       finalBody = expandResult.data.body;
     }
 
-    if (!this.requiresReasoningOptions(finalBody.model)) {
+    if (!requiresReasoningOptions(finalBody.model)) {
       // Both Responses API and Chat Completions format contain optional reasoning_options
       // Strip it before sending to provider that doesn't support it
       delete finalBody.reasoning_options;
@@ -247,7 +234,9 @@ export class SimpleAIGateway {
       const attempt = this.requestWrapper.getGatewayAttempt();
       if (attempt) {
         const previous = this.lastForwarded;
-        attempt.finality = new AttemptFinality(previous ? previous.index + 1 : 0);
+        attempt.finality = new AttemptFinality(
+          previous ? previous.index + 1 : 0
+        );
         previous?.resolve(false);
         this.lastForwarded = attempt.finality;
       }
@@ -267,64 +256,19 @@ export class SimpleAIGateway {
 
     // Step 6: Try each attempt in order
     for (const attempt of attempts) {
-      // temporarily disable Responses API calls for non-OpenAI endpoints
-      if (
-        bodyMapping === "RESPONSES" &&
-        !ResponsesAPIEnabledProviders.includes(attempt.endpoint.provider)
-      ) {
-        errors.push({
-          source: attempt.source,
-          message: `The Responses API is only supported for the providers: ${ResponsesAPIEnabledProviders.join(", ")}`,
-          type: "invalid_format",
-          statusCode: 400,
-        });
-        continue;
-      }
-      if (
-        attempt.authType === "ptb" &&
-        (bodyMapping === "OPENAI" || bodyMapping === "RESPONSES")
-      ) {
-        let validationResult: Result<void, string>;
-        if (bodyMapping === "RESPONSES") {
-          validationResult = validateOpenAIResponsePayload(finalBody);
-        } else {
-          validationResult = validateOpenAIChatPayload(finalBody);
-        }
-        if (isErr(validationResult)) {
-          errors.push({
-            type: "invalid_format",
-            statusCode: 400,
-            message: validationResult.error,
-          });
-          continue;
-        }
-      }
-
-      // Check disallow list (only for PTB attempts)
-      if (
-        attempt.authType === "ptb" &&
-        this.isDisallowed(attempt, disallowList)
-      ) {
-        errors.push({
-          source: attempt.source,
-          message:
-            "Cloud billing is disabled for this model and provider. Please contact support@helicone.ai for help",
-          type: "disallowed",
-          statusCode: 400,
-        });
+      const gate = gateGatewayAttempt(
+        attempt,
+        finalBody,
+        bodyMapping,
+        disallowList
+      );
+      if (gate.error) {
+        errors.push(gate.error);
         continue;
       }
       // Set gateway attempt to request wrapper
       this.requestWrapper.setGatewayAttempt(attempt);
-
-      // Strip context_editing for providers that don't support it
-      if (
-        finalBody.context_editing &&
-        !ContextEditingEnabledProviders.includes(attempt.endpoint.provider)
-      ) {
-        const { context_editing, ...bodyWithoutContextEditing } = finalBody;
-        finalBody = bodyWithoutContextEditing;
-      }
+      finalBody = gate.body;
 
       const result = await this.attemptExecutor.execute({
         attempt,
@@ -354,7 +298,7 @@ export class SimpleAIGateway {
         errors.push(attemptError);
         // Continue to next attempt otherwise (e.g., provider 429)
       } else {
-        const mappedResponse = await this.mapResponse(
+        const mappedResponse = await mapGatewayResponse(
           attempt,
           result.data,
           bodyMapping
@@ -401,84 +345,10 @@ export class SimpleAIGateway {
       parsedBody.model = modelResult.data;
     }
 
-    if (!parsedBody || !parsedBody.model) {
-      return err(
-        new Response(
-          "Invalid body or missing model. See supported models at https://helicone.ai/models",
-          { status: 400 }
-        )
-      );
-    }
-
-    // Forces usage data for streaming requests
-    if (
-      parsedBody.stream === true &&
-      this.requestWrapper.heliconeHeaders.gatewayConfig.bodyMapping === "OPENAI"
-    ) {
-      parsedBody.stream_options = {
-        ...(parsedBody.stream_options || {}),
-        include_usage: true,
-      };
-    }
-
-    // Parse comma-separated models for fallback
-    // Validate that model is a string before splitting
-    if (typeof parsedBody.model !== "string") {
-      return err(
-        new Response(
-          "Invalid model type. Model must be a string. See supported models at https://helicone.ai/models",
-          { status: 400 }
-        )
-      );
-    }
-
-    const plugins = parsedBody.plugins || [];
-
-    const rawModelStrings = parsedBody.model
-      .split(",")
-      .map((m: string) => m.trim());
-
-    const globalIgnoreProvidersSet = new Set<ModelProviderName>();
-    const modelStrings: string[] = [];
-
-    for (const modelString of rawModelStrings) {
-      if (modelString.startsWith("!")) {
-        // Global ignore provider
-        const provider = modelString.slice(1);
-        if (!provider) {
-          return err(
-            new Response(
-              "Invalid global ignore syntax. Use !provider (e.g., !openai)",
-              { status: 400 }
-            )
-          );
-        }
-        // Validate provider name
-        if (!validateProvider(provider)) {
-          return err(
-            new Response(
-              `Invalid provider in global ignore list: ${provider}. See supported providers at https://helicone.ai/models`,
-              { status: 400 }
-            )
-          );
-        }
-        globalIgnoreProvidersSet.add(provider);
-      } else {
-        modelStrings.push(modelString);
-      }
-    }
-
-    delete parsedBody.plugins;
-
-    return ok({
-      modelStrings,
-      body: parsedBody,
-      plugins,
-      globalIgnoreProviders:
-        globalIgnoreProvidersSet.size > 0
-          ? globalIgnoreProvidersSet
-          : undefined,
-    });
+    return prepareGatewayBody(
+      parsedBody,
+      this.requestWrapper.heliconeHeaders.gatewayConfig.bodyMapping
+    );
   }
 
   private hasPromptFields(body: any): boolean {
@@ -541,13 +411,6 @@ export class SimpleAIGateway {
     }
 
     return ok(modelResult.data);
-  }
-
-  // reasoning_options reserved for providers with custom reasoning logic
-  private requiresReasoningOptions(providerModelId: string): boolean {
-    return (
-      providerModelId.includes("claude") || providerModelId.includes("gemini")
-    );
   }
 
   private async expandPrompt(
@@ -681,175 +544,12 @@ export class SimpleAIGateway {
     }
   }
 
-  private isDisallowed(
-    attempt: Attempt,
-    disallowList: DisallowListEntry[]
-  ): boolean {
-    return disallowList.some(
-      (entry) =>
-        (entry.provider === attempt.endpoint.provider &&
-          entry.model === attempt.endpoint.providerModelId) ||
-        (entry.provider === attempt.endpoint.provider && entry.model === "*")
-    );
-  }
-
-  private async mapResponse(
-    attempt: Attempt,
-    response: Response,
-    bodyMapping?: BodyMappingType
-  ): Promise<Result<Response, string>> {
-    if (response.status >= 400) {
-      return ok(response);
-    }
-
-    if (bodyMapping === "NO_MAPPING") {
-      return ok(response); // do not map response
-    }
-
-    const mappingType = attempt.endpoint.modelConfig.responseFormat ?? "OPENAI";
-    const provider = attempt.endpoint.provider;
-    const providerModelId = attempt.endpoint.providerModelId;
-    const contentType = response.headers.get("content-type");
-    const isStream =
-      contentType?.includes("text/event-stream") ||
-      contentType?.includes("application/vnd.amazon.eventstream");
-
-    let finalMappedResponse = response;
-    try {
-      if (mappingType === "OPENAI") {
-        // Otherwise, response is already in OpenAI format; normalize usage
-        if (isStream) {
-          finalMappedResponse = toOpenAIStreamResponse(
-            finalMappedResponse,
-            provider,
-            providerModelId
-          );
-        } else {
-          finalMappedResponse = await toOpenAIResponse(
-            finalMappedResponse,
-            provider,
-            providerModelId,
-            isStream
-          );
-        }
-      } else if (mappingType === "ANTHROPIC") {
-        if (isStream) {
-          finalMappedResponse = ant2oaiStreamResponse(finalMappedResponse);
-        } else {
-          finalMappedResponse = await ant2oaiResponse(finalMappedResponse);
-        }
-      } else if (mappingType === "GOOGLE") {
-        if (isStream) {
-          finalMappedResponse = goog2oaiStreamResponse(finalMappedResponse);
-        } else {
-          finalMappedResponse = await goog2oaiResponse(finalMappedResponse);
-        }
-      }
-
-      // Output now is in Chat Completions format
-      if (bodyMapping === "RESPONSES" && !nativelySupportsResponsesAPI(provider, providerModelId)) {
-        if (isStream) {
-          finalMappedResponse =
-            oaiChat2responsesStreamResponse(finalMappedResponse);
-        } else {
-          finalMappedResponse =
-            await oaiChat2responsesResponse(finalMappedResponse);
-        }
-      }
-
-      return ok(finalMappedResponse);
-    } catch (error) {
-      console.error("Failed to map response:", error);
-      return err(
-        error instanceof Error ? error.message : "Failed to map response"
-      );
-    }
-  }
-
   private async createErrorResponse(
     errors: Array<AttemptError>
   ): Promise<Response> {
     this.requestWrapper.setBaseURLOverride("https://ai-gateway.helicone.ai");
 
-    // Determine the appropriate status code based on error types
-    let statusCode = 500;
-    let message = "All attempts failed";
-    let code = "all_attempts_failed";
-
-    // Priority order for status codes:
-    // 1. If ANY error is 403 (wallet suspended, etc), return 403 with upstream message
-    // 2. If ANY error is 401 (authentication), return 401
-    // 3. If ANY non-429 error exists (BYOK provider errors), return it (normalized to 500)
-    // 4. If first error is 400 (invalid_format), return 400
-    // 5. If ALL errors are disallowed (400), return 400
-    // 6. If ALL errors are 429 (insufficient credits), return 429
-    // 7. Otherwise return 500
-
-    const first403 = errors.find((e) => e.statusCode === 403);
-    const has401 = errors.some((e) => e.statusCode === 401);
-    const firstInvalid = errors.find(
-      (e) => e.statusCode === 400 && e.type === "invalid_format"
-    );
-    const allDisallowed =
-      errors.length > 0 && errors.every((e) => e.type === "disallowed");
-
-    // Find any non-429 error (BYOK errors) that should be prioritized
-    const firstNon429Error = errors.find(
-      (e) =>
-        e.statusCode !== 429 &&
-        e.statusCode !== 403 &&
-        e.statusCode !== 401 &&
-        e.type !== "invalid_format" &&
-        e.type !== "disallowed"
-    );
-
-    const all429 =
-      errors.length > 0 && errors.every((e) => e.statusCode === 429);
-
-    if (first403) {
-      statusCode = 403;
-      message = first403.message;
-      code = "request_failed";
-    } else if (has401) {
-      statusCode = 401;
-      message = "Authentication failed";
-      code = "request_failed";
-    } else if (firstNon429Error) {
-      // Prefer BYOK provider errors over our own validation errors
-      // This ensures users see what's wrong with their configured provider keys
-      // Only preserve actionable authentication/access errors:
-      // - 401 (Unauthorized): User needs to fix API key
-      // - 403 (Forbidden): Access denied
-      // All other provider errors normalize to 500 for consistency
-      const isActionableAuthError =
-        firstNon429Error.statusCode === 401 ||
-        firstNon429Error.statusCode === 403;
-      statusCode = isActionableAuthError ? firstNon429Error.statusCode : 500;
-      message = firstNon429Error.message || "Request failed";
-      code = "request_failed";
-    } else if (firstInvalid) {
-      statusCode = 400;
-      message = firstInvalid.message;
-      code = "request_failed";
-    } else if (allDisallowed) {
-      statusCode = 400;
-      message =
-        "Cloud billing is disabled for all requested models. Please contact support@helicone.ai for help";
-      code = "request_failed";
-    } else if (all429) {
-      // Only return 429 if ALL attempts failed with 429
-      statusCode = 429;
-      const insufficient = errors.some(
-        (e) => e.type === "insufficient_credit_limit"
-      );
-      if (insufficient) {
-        message = "Insufficient credits";
-        code = "request_failed";
-      } else {
-        message = "Rate limited";
-        code = "rate_limited";
-      }
-    }
+    const { statusCode, message, code } = summarizeGatewayErrors(errors);
 
     const errorResponse = await errorForwarder(
       this.requestWrapper,

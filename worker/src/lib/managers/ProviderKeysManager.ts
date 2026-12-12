@@ -1,5 +1,6 @@
 import { ModelProviderName } from "@helicone-package/cost/models/providers";
 import { ProviderKey, ProviderKeysStore } from "../db/ProviderKeysStore";
+import { chooseProviderKey } from "./chooseProviderKey";
 import { getFromKVCacheOnly, storeInCache } from "../util/cache/secureCache";
 import {
   AUTH_CACHE_TTL_SECONDS,
@@ -103,34 +104,7 @@ export class ProviderKeysManager {
     providerModelId: string,
     keyCuid?: string
   ): ProviderKey | null {
-    // Filter out null sentinel keys (empty decrypted_provider_key)
-    const validKeys = keys.filter((key) => key.decrypted_provider_key !== "");
-
-    if (keyCuid) {
-      const cuidKey = validKeys.filter((key) => key.cuid === keyCuid);
-      if (cuidKey.length === 0) {
-        return null;
-      }
-      return cuidKey[0];
-    }
-    let filteredKeys = validKeys.filter((key) => key.provider === provider);
-
-    // For Azure OpenAI, filter by heliconeModelId
-    filteredKeys = filteredKeys.filter((key) => {
-      if (key.config && typeof key.config === "object" && key.config !== null) {
-        const config = key.config as { heliconeModelId?: string };
-        if (config.heliconeModelId) {
-          return config.heliconeModelId === providerModelId;
-        }
-      }
-      return true;
-    });
-
-    if (filteredKeys.length === 0) {
-      return null;
-    }
-
-    return filteredKeys[0];
+    return chooseProviderKey(keys, provider, providerModelId, keyCuid);
   }
 
   private async getProviderKeysFromCache(
