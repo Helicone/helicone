@@ -4,12 +4,12 @@
  * With LOG_SINK=experiential, jawn's async-log routes post the log to
  * Experiential's ingest instead of the queue, so jawn's StripeLogHandler never
  * sees it. Experiential meters live requests created at or after the shared
- * cutover T (STRIPE_METER_CUTOVER_AT) and records the rest as jawn's. A
- * caller stamps an async log's requestCreatedAt itself, so a log created
- * before T can arrive after the switch: jawn meters it here, with the same
- * identifiers StripeLogHandler uses, so a request both paths see is billed
- * once (Stripe deduplicates identifiers for 24 hours). Created at or after T,
- * or no cutover set: nothing here (Experiential, or the queue path, meters it).
+ * meter windows (meterWindows.ts) and records the rest as jawn's. A caller
+ * stamps an async log's requestCreatedAt itself, so a log created before T can
+ * arrive after the switch: jawn meters it here, with the same identifiers
+ * StripeLogHandler uses, so a request both paths see is billed once (Stripe
+ * deduplicates identifiers for 24 hours). Created inside a window, or no
+ * window at all (before the move: the queue path meters it): nothing here.
  */
 import { HeliconeLog } from "@helicone-package/cost/experiential/heliconeLog";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
@@ -17,13 +17,13 @@ import { StripeManager } from "../../managers/stripe/StripeManager";
 import {
   StripeMeterEvent,
   cachedStripeCustomerId,
-  jawnMetersRequest,
-  meterCutoverAt,
   meterEventsFor,
 } from "../handlers/StripeLogHandler";
+import { MeterWindow, jawnMetersRequest, meterWindows } from "./meterWindows";
 
 export interface AsyncLogMeterDeps {
-  cutoverAt: Date | null;
+  // null: the windows are not known (meter it, overlap-safe); [] no cutover.
+  windows: MeterWindow[] | null;
   customerId: (organizationId: string) => Promise<string | null>;
   send: (events: StripeMeterEvent[]) => Promise<void>;
 }
@@ -40,7 +40,7 @@ async function sendToStripe(events: StripeMeterEvent[]): Promise<void> {
 
 export function defaultAsyncLogMeterDeps(): AsyncLogMeterDeps {
   return {
-    cutoverAt: meterCutoverAt(),
+    windows: meterWindows(),
     customerId: cachedStripeCustomerId,
     send: sendToStripe,
   };
@@ -52,7 +52,10 @@ export async function meterAsyncLogBeforeCutover(
   deps: AsyncLogMeterDeps = defaultAsyncLogMeterDeps()
 ): Promise<"metered" | "not_jawns" | "no_customer" | "failed"> {
   const createdAt = new Date(log.request_created_at);
-  if (deps.cutoverAt === null || !jawnMetersRequest(createdAt, deps.cutoverAt)) {
+  if (
+    (deps.windows !== null && deps.windows.length === 0) ||
+    !jawnMetersRequest(createdAt, deps.windows)
+  ) {
     return "not_jawns";
   }
   try {
