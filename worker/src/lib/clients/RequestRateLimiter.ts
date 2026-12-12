@@ -1,10 +1,12 @@
 import { AuthParams } from "../dbLogger/DBLoggable";
+import { StateClient, StateEnv } from "../experiential/stateClient";
 import { Result, err, ok } from "../util/results";
 
 export class RateLimiter {
   constructor(
     private rateLimiter: Env["RATE_LIMITER"],
-    private authParams: AuthParams
+    private authParams: AuthParams,
+    private state?: StateEnv
   ) {}
 
   async checkRateLimit(tier: string): Promise<
@@ -17,6 +19,26 @@ export class RateLimiter {
       string
     >
   > {
+    // EXPERIENTIAL_TIER_LIMIT_MODE=experiential: the same sliding log on
+    // Experiential's MemoryDB (state_service.py TIER_SCRIPT); the object is the
+    // fallback when Experiential does not answer.
+    if (this.state?.tierMode === "experiential") {
+      try {
+        const limited = await new StateClient(this.state).tier(
+          this.authParams.organizationId,
+          60,
+          getRPMFromTier(tier),
+          Date.now()
+        );
+        return ok({
+          isRateLimited: limited,
+          shouldLogInDB: false,
+          rlIncrementDB: 0,
+        });
+      } catch (error) {
+        console.error("[cf-state] tier check failed; using the object", error);
+      }
+    }
     try {
       const rateLimiterId = this.rateLimiter.idFromName(
         this.authParams.organizationId

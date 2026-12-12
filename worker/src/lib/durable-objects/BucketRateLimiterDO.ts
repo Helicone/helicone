@@ -58,6 +58,12 @@ export interface BucketRequest {
   policyString: string;
   /** If true, only check without consuming */
   checkOnly?: boolean;
+  /**
+   * The instant to judge at (Unix ms). The Experiential shadow passes the same
+   * instant to this object and to its MemoryDB copy, so both refill alike;
+   * omitted, the object's own clock (unchanged behavior).
+   */
+  nowMs?: number;
 }
 
 export interface BucketResponse {
@@ -73,7 +79,7 @@ export interface BucketResponse {
   policy: string;
 }
 
-interface BucketState {
+export interface BucketState {
   /** Current token count */
   tokens: number;
   /** Timestamp of last refill in ms */
@@ -123,7 +129,7 @@ export class BucketRateLimiterDO extends DurableObject {
       };
     }
 
-    const now = Date.now();
+    const now = typeof req.nowMs === "number" ? req.nowMs : Date.now();
     const policyHash = this.hashPolicy(req.policyString);
 
     // Use blockConcurrencyWhile for atomic read-modify-write
@@ -195,6 +201,17 @@ export class BucketRateLimiterDO extends DurableObject {
    */
   async getState(): Promise<BucketState | null> {
     return await this.loadState();
+  }
+
+  /**
+   * Overwrite the bucket with a state the Experiential store reported: the
+   * reconcile that keeps this object current while MemoryDB decides, so a
+   * rollback to it carries no wrongly allowed or denied burst.
+   */
+  async setState(state: BucketState): Promise<void> {
+    await this.state.blockConcurrencyWhile(async () => {
+      await this.saveState(state);
+    });
   }
 
   /**

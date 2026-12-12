@@ -19,6 +19,7 @@ import {
   LOGGING_AUTH_TTL_SECONDS,
   withLoggingFallback,
 } from "./loggingAuth";
+import { stateEnv } from "../experiential/stateClient";
 import { RateLimiter } from "../clients/RequestRateLimiter";
 
 export interface InternalAuthParams {
@@ -195,7 +196,11 @@ export class DBWrapper {
     if (authParams.error !== null) {
       return err(authParams.error);
     }
-    this.rateLimiter = new RateLimiter(this.atomicRateLimiter, authParams.data);
+    this.rateLimiter = new RateLimiter(
+      this.atomicRateLimiter,
+      authParams.data,
+      stateEnv(this.env)
+    );
 
     return ok(this.rateLimiter);
   }

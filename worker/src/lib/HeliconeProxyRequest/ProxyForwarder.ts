@@ -5,6 +5,7 @@ import { createClient } from "@supabase/supabase-js";
 import {
   checkBucketRateLimit,
   recordBucketUsage,
+  type BucketStateRouting,
 } from "../rate-limit/bucketClient";
 import {
   createDataDogTracer,
@@ -29,6 +30,8 @@ import {
 import { RequestWrapper } from "../RequestWrapper";
 import { ResponseBuilder } from "../ResponseBuilder";
 import { getCachedResponse, saveToCache } from "../util/cache/cacheFunctions";
+import { StateClient, stateEnv } from "../experiential/stateClient";
+import { responseCacheStore } from "../experiential/cacheStores";
 import { CacheSettings, getCacheSettings } from "../util/cache/cacheSettings";
 import { DBQueryTimer } from "../util/loggers/DBQueryTimer";
 import { Result } from "../util/results";
@@ -101,6 +104,19 @@ export async function proxyForwarder(
     });
   }
 
+  // Where the rate-limit buckets and the response cache live while they move to
+  // Experiential (experiential/stateClient.ts). Every mode defaults to "off".
+  const stateSettings = stateEnv(env);
+  const stateClient = new StateClient(stateSettings);
+  const waitUntil = (work: Promise<unknown>) => ctx.waitUntil(work);
+  const bucketRouting = bucketRoutingFor(env, ctx);
+  const cacheStore = responseCacheStore(
+    env.CACHE_KV,
+    stateSettings.cacheMode,
+    stateClient,
+    waitUntil
+  );
+
   let rateLimited = false;
   if (cacheSettings.shouldReadFromCache) {
     const { data: auth, error: authError } = await request.auth();
@@ -119,7 +135,7 @@ export async function proxyForwarder(
           const cachedResponse = await getCachedResponse(
             proxyRequest,
             cacheSettings.bucketSettings,
-            env.CACHE_KV,
+            cacheStore,
             cacheSettings.cacheSeed,
             orgData.organizationId
           );
@@ -215,9 +231,16 @@ export async function proxyForwarder(
             },
             tracer,
             traceContext,
+            routing: bucketRouting,
           });
 
           responseBuilder.addTokenBucketRateLimitHeaders(bucketResult.headers);
+          if (stateSettings.shadowHeader && bucketResult.shadow) {
+            responseBuilder.setHeader(
+              "Helicone-State-Shadow",
+              bucketResult.shadow
+            );
+          }
 
           if (!bucketResult.allowed) {
             rateLimited = true;
@@ -413,7 +436,7 @@ export async function proxyForwarder(
                   settings: cacheSettings.bucketSettings,
                   responseLatencyMs:
                     responseBody.endTime.getTime() - loggable.getTimingStart(),
-                  cacheKv: env.CACHE_KV,
+                  cacheKv: cacheStore,
                   cacheSeed: cacheSettings.cacheSeed ?? null,
                   organizationId: orgData.organizationId,
                 });
@@ -478,6 +501,23 @@ export async function proxyForwarder(
     inheritFrom: response,
     status: response.status,
   });
+}
+
+/** Where Helicone's bucket decisions are made (experiential/stateClient.ts modes). */
+function bucketRoutingFor(
+  env: Env,
+  ctx: ExecutionContext
+): BucketStateRouting | undefined {
+  const settings = stateEnv(env);
+  if (settings.rateLimitMode === "off") {
+    return undefined;
+  }
+  return {
+    client: new StateClient(settings),
+    mode: settings.rateLimitMode,
+    waitUntil: (work) => ctx.waitUntil(work),
+    awaitShadow: settings.shadowHeader,
+  };
 }
 
 async function parseLatestMessage(
@@ -738,6 +778,7 @@ async function log(
             costCents: costInCents,
             tracer,
             traceContext,
+            routing: bucketRoutingFor(env, ctx),
           });
         }
       }
