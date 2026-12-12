@@ -1,6 +1,7 @@
 import { NotificationResponseMessage } from "pg-protocol/dist/messages";
 import { HELICONE_DB, HELICONE_PGP } from "../lib/shared/db/pgpClient";
 import { listenDatabaseUrl } from "../lib/db/experientialPostgres";
+import { SecretManager } from "@helicone-package/secrets/SecretManager";
 import { websocketListeners } from "./controlPlane";
 import { dbExecute } from "../lib/shared/db/dbExecute";
 import { getKeys } from "./managers/keys";
@@ -17,9 +18,13 @@ interface BroadcastPayload {
 // session-mode connection (DATABASE_LISTEN_URL).
 export const startDBListener = async () => {
   const listenUrl = listenDatabaseUrl();
-  const client = listenUrl
-    ? await HELICONE_PGP({ connectionString: listenUrl }).connect()
-    : await HELICONE_DB.connect();
+  const poolUrl = SecretManager.getSecret("SUPABASE_DATABASE_URL", "DATABASE_URL");
+  // A session-mode pool URL can carry LISTEN itself; only a different URL
+  // needs its own database object.
+  const client =
+    listenUrl && listenUrl !== poolUrl
+      ? await HELICONE_PGP({ connectionString: listenUrl }).connect()
+      : await HELICONE_DB.connect();
   await client.client
     .on("notification", async (message: NotificationResponseMessage) => {
       const payload: BroadcastPayload = JSON.parse(message.payload);
