@@ -37,6 +37,41 @@ function tryGetBodyAndRemoveKeys(text: string, ignoreKeys: string[]): string {
  * hash, e.g. Google OAuth or gateway-injected keys) can never read each
  * other's cached responses. The version prefix abandons pre-scoping entries.
  */
+/**
+ * The per-slot digest, from plain values. Experiential computes the same value
+ * (explabs/helicone/cache_parity.py `slot_digest`); both replay the shared
+ * vectors in test/experiential/state/helicone_cache_vectors.json.
+ */
+export async function responseCacheDigest(params: {
+  cacheSeed: string | null;
+  url: string;
+  bodyText: string;
+  headers: Headers;
+  ignoreKeys: string[];
+  freeIndex: number;
+}): Promise<string> {
+  const keyHeaders = new Headers();
+  for (const [key, value] of params.headers.entries()) {
+    if (key.toLowerCase().startsWith("helicone-cache")) {
+      keyHeaders.set(key, value);
+    }
+    if (key.toLowerCase() === "helicone-auth") {
+      keyHeaders.set(key, value);
+    }
+    if (key.toLowerCase() === "authorization" && !isGoogleAuthHeader(value)) {
+      keyHeaders.set(key, value);
+    }
+  }
+  const body = tryGetBodyAndRemoveKeys(params.bodyText, params.ignoreKeys);
+  return await hash(
+    (params.cacheSeed ?? "") +
+      params.url +
+      body +
+      JSON.stringify([...keyHeaders.entries()]) +
+      (params.freeIndex >= 1 ? params.freeIndex.toString() : "")
+  );
+}
+
 export async function kvKeyFromRequest(
   request: HeliconeProxyRequest,
   freeIndex: number,
@@ -46,35 +81,68 @@ export async function kvKeyFromRequest(
   if (!organizationId) {
     throw new Error("Response cache requires an organization id");
   }
-  const headers = new Headers();
-  for (const [key, value] of request.requestWrapper.getHeaders().entries()) {
-    if (key.toLowerCase().startsWith("helicone-cache")) {
-      headers.set(key, value);
-    }
-    if (key.toLowerCase() === "helicone-auth") {
-      headers.set(key, value);
-    }
-    if (key.toLowerCase() === "authorization" && !isGoogleAuthHeader(value)) {
-      headers.set(key, value);
-    }
-  }
-  const ignoreKeys =
-    request.requestWrapper.heliconeHeaders.cacheHeaders.cacheIgnoreKeys ?? [];
-
-  // TODO: change to use safelyGetBody
-  const body = tryGetBodyAndRemoveKeys(
-    await request.requestWrapper.unsafeGetBodyText(),
-    ignoreKeys
-  );
-
-  const digest = await hash(
-    (cacheSeed ?? "") +
-      request.url +
-      body +
-      JSON.stringify([...headers.entries()]) +
-      (freeIndex >= 1 ? freeIndex.toString() : "")
-  );
+  const digest = await responseCacheDigest({
+    cacheSeed,
+    url: `${request.url}`,
+    // TODO: change to use safelyGetBody
+    bodyText: await request.requestWrapper.unsafeGetBodyText(),
+    headers: request.requestWrapper.getHeaders(),
+    ignoreKeys:
+      request.requestWrapper.heliconeHeaders.cacheHeaders.cacheIgnoreKeys ?? [],
+    freeIndex,
+  });
   return `${RESPONSE_CACHE_KEY_VERSION}:${organizationId}:${digest}`;
+}
+
+export interface CachedEntry {
+  headers: Record<string, string>;
+  latency: number;
+  body: string[];
+}
+
+/**
+ * Where a bucket's slots live: Workers KV (CACHE_KV, today) or Experiential's
+ * store while the cache moves (experiential/cacheStores.ts). Keys are always
+ * this file's KV keys, `v2:<org>:<slot digest>`.
+ */
+export interface CacheSlotStore {
+  read(keys: string[]): Promise<(CachedEntry | null)[]>;
+  write(
+    key: string,
+    entry: CachedEntry,
+    expirationTtl: number
+  ): Promise<boolean>;
+}
+
+export class KvSlotStore implements CacheSlotStore {
+  constructor(private readonly kv: KVNamespace) {}
+
+  async read(keys: string[]): Promise<(CachedEntry | null)[]> {
+    return await Promise.all(
+      keys.map((key) => this.kv.get<CachedEntry>(key, { type: "json" }))
+    );
+  }
+
+  async write(
+    key: string,
+    entry: CachedEntry,
+    expirationTtl: number
+  ): Promise<boolean> {
+    const result = await safePut({
+      key: this.kv,
+      keyName: key,
+      value: JSON.stringify(entry),
+      options: { expirationTtl },
+    });
+    if (!result.success) {
+      console.error("Error saving to cache:", result.error);
+    }
+    return result.success;
+  }
+}
+
+function slotStore(store: KVNamespace | CacheSlotStore): CacheSlotStore {
+  return "read" in store && "write" in store ? store : new KvSlotStore(store);
 }
 
 interface SaveToCacheOptions {
@@ -84,7 +152,7 @@ interface SaveToCacheOptions {
   responseLatencyMs: number;
   cacheControl: string;
   settings: { bucketSize: number };
-  cacheKv: KVNamespace;
+  cacheKv: KVNamespace | CacheSlotStore;
   cacheSeed: string | null;
   organizationId: string;
 }
@@ -112,27 +180,20 @@ async function trySaveToCache(options: SaveToCacheOptions): Promise<boolean> {
       organizationId
     );
     if (freeIndexes.length > 0) {
-      const result = await safePut({
-        key: cacheKv,
-        keyName: await kvKeyFromRequest(
+      return await slotStore(cacheKv).write(
+        await kvKeyFromRequest(
           request,
           freeIndexes[0],
           cacheSeed,
           organizationId
         ),
-        value: JSON.stringify({
+        {
           headers: Object.fromEntries(response.headers.entries()),
           latency: options.responseLatencyMs,
           body: responseBody,
-        }),
-        options: {
-          expirationTtl,
         },
-      });
-      if (!result.success) {
-        console.error("Error saving to cache:", result.error);
-      }
-      return result.success;
+        expirationTtl
+      );
     } else {
       return false;
     }
@@ -162,7 +223,7 @@ export async function saveToCache(
 export async function getCachedResponse(
   request: HeliconeProxyRequest,
   settings: { bucketSize: number },
-  cacheKv: KVNamespace,
+  cacheKv: KVNamespace | CacheSlotStore,
   cacheSeed: string | null,
   organizationId: string
 ): Promise<Response | null> {
@@ -240,25 +301,16 @@ export async function getCachedResponse(
 async function getMaxCachedResponses(
   request: HeliconeProxyRequest,
   { bucketSize: bucketSize }: { bucketSize: number },
-  cacheKv: KVNamespace,
+  cacheKv: KVNamespace | CacheSlotStore,
   cacheSeed: string | null,
   organizationId: string
 ) {
-  const previouslyCachedReqs = await Promise.all(
-    Array.from(Array(bucketSize).keys()).map(async (idx) => {
-      const requestCache = await kvKeyFromRequest(
-        request,
-        idx,
-        cacheSeed,
-        organizationId
-      );
-      return cacheKv.get<{
-        headers: Record<string, string>;
-        latency: number;
-        body: string[];
-      }>(requestCache, { type: "json" });
-    })
+  const keys = await Promise.all(
+    Array.from(Array(bucketSize).keys()).map((idx) =>
+      kvKeyFromRequest(request, idx, cacheSeed, organizationId)
+    )
   );
+  const previouslyCachedReqs = await slotStore(cacheKv).read(keys);
 
   return {
     requests: previouslyCachedReqs.filter((r) => r !== null) as {

@@ -28,8 +28,15 @@
 
 import {
   BucketRateLimiterDO,
+  BucketRequest,
   BucketResponse,
 } from "../durable-objects/BucketRateLimiterDO";
+import {
+  RateLimitMode,
+  StateClient,
+  doState,
+  sameDecision,
+} from "../experiential/stateClient";
 import {
   parseRateLimitPolicy,
   ParsedRateLimitPolicy,
@@ -47,6 +54,107 @@ import { DataDogTracer, TraceContext } from "../monitoring/DataDogTracer";
 /**
  * Result of a rate limit check
  */
+/**
+ * Where a bucket's decision is made while it moves to Experiential's MemoryDB
+ * (see experiential/stateClient.ts for the modes). Absent: the Durable Object
+ * alone, unchanged.
+ */
+export interface BucketStateRouting {
+  client: StateClient;
+  mode: RateLimitMode;
+  /** Runs the comparison after the response (ctx.waitUntil). */
+  waitUntil: (work: Promise<unknown>) => void;
+  /** Preview only: wait for the comparison and report it on the result. */
+  awaitShadow?: boolean;
+}
+
+export interface ConsumeOutcome {
+  response: BucketResponse;
+  /** "match" | "mismatch" | "warm" | "error", when a comparison ran and was awaited. */
+  shadow?: string;
+}
+
+/**
+ * One consume, routed by mode. `off`: the object, exactly as before. `shadow`:
+ * the object decides; Experiential runs the same call at the same instant and is
+ * overwritten with the object's state when it was new (warm start) or
+ * disagreed. `experiential`: Experiential decides; the object follows and is
+ * overwritten on disagreement; an unreachable Experiential falls back to the
+ * object (current, since it saw every call).
+ */
+export async function consumeBucket(
+  namespace: DurableObjectNamespace<BucketRateLimiterDO>,
+  name: string,
+  req: BucketRequest,
+  routing?: BucketStateRouting
+): Promise<ConsumeOutcome> {
+  const stub = namespace.get(namespace.idFromName(name));
+  if (!routing || routing.mode === "off") {
+    return { response: await stub.consume(req) };
+  }
+  const nowMs = Date.now();
+  const timed: BucketRequest = { ...req, nowMs };
+  const finish = async (work: Promise<string>): Promise<string | undefined> => {
+    if (routing.awaitShadow) {
+      return await work;
+    }
+    routing.waitUntil(work);
+    return undefined;
+  };
+  if (routing.mode === "shadow") {
+    const response = await stub.consume(timed);
+    const compare = (async (): Promise<string> => {
+      try {
+        const ours = await routing.client.bucketConsume(name, req, nowMs);
+        const match = sameDecision(response, ours);
+        if (ours.created || !match) {
+          const objectState = await stub.getState();
+          if (objectState) {
+            await routing.client.bucketSet(name, objectState);
+          }
+        }
+        const verdict = ours.created ? "warm" : match ? "match" : "mismatch";
+        if (verdict === "mismatch") {
+          console.log(JSON.stringify({ cf_state: "rate_limit_mismatch", name_hash: await nameHash(name) }));
+        }
+        return verdict;
+      } catch (error) {
+        console.error("[cf-state] shadow bucket call failed", error);
+        return "error";
+      }
+    })();
+    return { response, shadow: await finish(compare) };
+  }
+  let ours: Awaited<ReturnType<StateClient["bucketConsume"]>>;
+  try {
+    ours = await routing.client.bucketConsume(name, req, nowMs);
+  } catch (error) {
+    console.error("[cf-state] Experiential bucket call failed; the object decides", error);
+    return { response: await stub.consume(timed), shadow: "fallback" };
+  }
+  const follow = (async (): Promise<string> => {
+    try {
+      const theirs = await stub.consume(timed);
+      if (sameDecision(theirs, ours)) {
+        return "match";
+      }
+      await stub.setState(doState(req, ours.state));
+      return "mismatch";
+    } catch (error) {
+      console.error("[cf-state] follower object call failed", error);
+      return "error";
+    }
+  })();
+  return { response: ours, shadow: await finish(follow) };
+}
+
+async function nameHash(name: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(name));
+  return Array.from(new Uint8Array(digest).slice(0, 8))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 export interface RateLimitCheckResult {
   /** Whether the request should be allowed */
   allowed: boolean;
@@ -58,6 +166,8 @@ export interface RateLimitCheckResult {
   policy: ParsedRateLimitPolicy | null;
   /** Any errors that occurred (request may still be allowed if fail-open) */
   error?: string;
+  /** The Experiential comparison's verdict, when it ran and was awaited. */
+  shadow?: string;
 }
 
 export interface RateLimitHeaders {
@@ -140,6 +250,8 @@ export async function checkBucketRateLimit(params: {
   tracer?: DataDogTracer;
   /** Optional trace context for span correlation */
   traceContext?: TraceContext | null;
+  /** Where the decision is made while buckets move to Experiential. */
+  routing?: BucketStateRouting;
 }): Promise<RateLimitCheckResult> {
   const config = { ...DEFAULT_CONFIG, ...params.config };
 
@@ -246,19 +358,21 @@ export async function checkBucketRateLimit(params: {
 
   // Call the Durable Object
   try {
-    const doId = params.rateLimiterDO.idFromName(doKey);
-    const doStub = params.rateLimiterDO.get(doId);
-
-    const response = await doStub.consume({
-      capacity: policy.quota,
-      windowSeconds: policy.windowSeconds,
-      unit: policy.unit,
-      cost: cost.data!,
-      policyString: policy.policyString,
-      // For cents without explicit cost: check-only (don't consume tokens yet)
-      // Actual consumption happens post-request via recordBucketUsage
-      checkOnly: isCentsWithoutCost,
-    });
+    const { response, shadow } = await consumeBucket(
+      params.rateLimiterDO,
+      doKey,
+      {
+        capacity: policy.quota,
+        windowSeconds: policy.windowSeconds,
+        unit: policy.unit,
+        cost: cost.data!,
+        policyString: policy.policyString,
+        // For cents without explicit cost: check-only (don't consume tokens yet)
+        // Actual consumption happens post-request via recordBucketUsage
+        checkOnly: isCentsWithoutCost,
+      },
+      params.routing
+    );
 
     // Add result tags to span
     if (params.tracer && spanId) {
@@ -275,7 +389,7 @@ export async function checkBucketRateLimit(params: {
       params.tracer.finishSpan(spanId);
     }
 
-    return createSuccessResult(response, policy);
+    return { ...createSuccessResult(response, policy), shadow };
   } catch (error) {
     const errorMessage =
       error instanceof Error ? error.message : "Unknown DO error";
@@ -387,6 +501,8 @@ export async function recordBucketUsage(params: {
   tracer?: DataDogTracer;
   /** Optional trace context for span correlation */
   traceContext?: TraceContext | null;
+  /** Where the decision is made while buckets move to Experiential. */
+  routing?: BucketStateRouting;
 }): Promise<void> {
   const policyResult = parseRateLimitPolicy(params.policyHeader);
   if (policyResult.error || !policyResult.data) {
@@ -450,18 +566,20 @@ export async function recordBucketUsage(params: {
   );
 
   try {
-    const doId = params.rateLimiterDO.idFromName(doKey);
-    const doStub = params.rateLimiterDO.get(doId);
-
     // Consume the actual cost
-    const response = await doStub.consume({
-      capacity: policy.quota,
-      windowSeconds: policy.windowSeconds,
-      unit: policy.unit,
-      cost: params.costCents,
-      policyString: policy.policyString,
-      checkOnly: false,
-    });
+    const { response } = await consumeBucket(
+      params.rateLimiterDO,
+      doKey,
+      {
+        capacity: policy.quota,
+        windowSeconds: policy.windowSeconds,
+        unit: policy.unit,
+        cost: params.costCents,
+        policyString: policy.policyString,
+        checkOnly: false,
+      },
+      params.routing
+    );
 
     // Add result tags to span
     if (params.tracer && spanId) {
