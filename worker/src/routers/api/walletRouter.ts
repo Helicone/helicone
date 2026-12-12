@@ -13,6 +13,13 @@ import { RequestWrapper } from "../../lib/RequestWrapper";
 import { StripeManager } from "../../lib/managers/StripeManager";
 import { InternalResponse } from "../../api/lib/internalResponse";
 import { createAPIClient } from "../../api/lib/apiClient";
+import { Wallet } from "../../lib/durable-objects/Wallet";
+import { forwarderEnv } from "../../lib/experiential/walletForwarder";
+import {
+  HOME_EXPERIENTIAL,
+  WALLET_HOME_KEY,
+  walletCaller,
+} from "../../lib/experiential/walletLedger";
 
 /**
  * Validates admin authentication using the manual access key.
@@ -64,6 +71,40 @@ function creditLinePausedResponse(): Response {
 
 // The organization's credit line from Helicone's Postgres, the row the AI
 // gateway admits against. Null when it cannot be read (never handed off then).
+// After the handoff: book the opening on Experiential (forward until the
+// queue is empty), copy the wallet's disallow list, then point the worker's
+// home key at Experiential. Returns null when done, else what is missing (the
+// caller repeats the handoff call, every step is idempotent).
+async function completeMove(
+  env: Env,
+  walletStub: DurableObjectStub<Wallet>,
+  orgId: string
+): Promise<string | null> {
+  for (let i = 0; i < 5; i++) {
+    if (await walletStub.forwardMovements(orgId)) {
+      break;
+    }
+  }
+  const state = await walletStub.getMigrationState();
+  if (state.forwardedMovements === 0) {
+    return `the opening is not booked yet: ${state.lastForwardError ?? "pending"}`;
+  }
+  const call = walletCaller(forwarderEnv(env));
+  for (const entry of await walletStub.getDisallowListWithRequests()) {
+    const answer = await call(orgId, {
+      op: "disallow_add",
+      provider: entry.provider,
+      model: entry.model,
+      helicone_request_id: entry.helicone_request_id,
+    });
+    if (answer.status !== "ok") {
+      return `the disallow list was not copied (${answer.status})`;
+    }
+  }
+  await env.WALLET_KV.put(WALLET_HOME_KEY(orgId), HOME_EXPERIENTIAL);
+  return null;
+}
+
 export async function readOrgCreditLine(
   env: Env,
   orgId: string
@@ -418,9 +459,17 @@ export function getWalletRouter(
           }
           return InternalResponse.newError(result.error, 409);
         }
-        const migration = result.data;
-        console.log(`Wallet handed off to Experiential: orgId=${orgId}`);
-        return InternalResponse.successJSON(migration);
+        // The opening must be booked before new requests go to Experiential;
+        // then the disallow list follows and the worker's home key flips.
+        const moved = await completeMove(env, walletStub, orgId);
+        if (moved !== null) {
+          return InternalResponse.newError(
+            `Handed off; finish the move by repeating this call (${moved})`,
+            409
+          );
+        }
+        console.log(`Wallet moved to Experiential: orgId=${orgId}`);
+        return InternalResponse.successJSON(await walletStub.getMigrationState());
       } catch (e) {
         return InternalResponse.newError(
           e instanceof Error ? e.message : "Failed to hand off wallet",
@@ -449,7 +498,12 @@ export function getWalletRouter(
         if (result.error !== null) {
           return InternalResponse.newError(result.error, 409);
         }
-        console.log(`Wallet handoff undone: orgId=${orgId}`);
+        // The wallet admits again (with what Experiential handed back so far):
+        // send this org's requests to it. Experiential's open leases drain there.
+        await env.WALLET_KV.put(WALLET_HOME_KEY(orgId), "helicone");
+        console.log(
+          `Wallet undo ${result.data.returning ? "in progress (Experiential's leases drain)" : "finished"}: orgId=${orgId}`
+        );
         return InternalResponse.successJSON(result.data);
       } catch (e) {
         return InternalResponse.newError(

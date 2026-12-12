@@ -5,6 +5,15 @@ import { SYNC_STALENESS_THRESHOLD, Wallet } from "../durable-objects/Wallet";
 import { HeliconeProxyRequest } from "../models/HeliconeProxyRequest";
 import { createDataDogTracer } from "../monitoring/DataDogTracer";
 import { err, ok, Result } from "../util/results";
+import {
+  leasePool,
+  NANO_PER_CENT,
+  topoffCheckDue,
+  walletCaller,
+  walletOnExperiential,
+} from "../experiential/walletLedger";
+import { forwarderEnv } from "../experiential/walletForwarder";
+import { AutoTopoffManager } from "./AutoTopoffManager";
 
 const RETRY_CONFIG = {
   retries: 3,
@@ -121,6 +130,16 @@ export class WalletManager {
     statusCode: number,
     escrowId: string
   ): Promise<Result<{ remainingBalance: number }, string>> {
+    const pool = leasePool(this.env);
+    if (pool.isOurs(escrowId)) {
+      return this.finalizeOnExperiential(
+        organizationId,
+        proxyRequest,
+        cost,
+        statusCode,
+        escrowId
+      );
+    }
     const { clickhouseLastCheckedAt, remainingBalance, staleEscrowsCleared } =
       await this.retryWalletOperation(
         () =>
@@ -150,6 +169,75 @@ export class WalletManager {
     }
 
     return ok({ remainingBalance });
+  }
+
+  // A moved wallet: the request's actual cost becomes a line on Experiential's
+  // ledger (keyed by its request id and start time, applied once), then the
+  // top-off is decided on the balance that answers it. Cost is in cents.
+  private async finalizeOnExperiential(
+    organizationId: string,
+    proxyRequest: HeliconeProxyRequest,
+    cost: number | undefined,
+    statusCode: number,
+    escrowId: string
+  ): Promise<Result<{ remainingBalance: number }, string>> {
+    const pool = leasePool(this.env);
+    const balanceNano = await this.retryWalletOperation(
+      () =>
+        pool.finish(
+          escrowId,
+          proxyRequest.requestId,
+          proxyRequest.startTime.getTime(),
+          (cost ?? 0) * NANO_PER_CENT
+        ),
+      "finishLine"
+    );
+    await this.handleDisallowListIfNeeded(
+      organizationId,
+      proxyRequest,
+      cost,
+      statusCode
+    );
+    const remainingBalance = (balanceNano ?? 0) / NANO_PER_CENT;
+    if (balanceNano !== null) {
+      await this.topoffOnExperiential(organizationId, remainingBalance);
+    }
+    return ok({ remainingBalance });
+  }
+
+  // One isolate per organization per minute asks Helicone's top-off rule; the
+  // one that wins Experiential's five-minute claim charges.
+  private async topoffOnExperiential(
+    organizationId: string,
+    balanceCents: number
+  ): Promise<void> {
+    if (!topoffCheckDue(organizationId)) {
+      return;
+    }
+    try {
+      const topoff = new AutoTopoffManager(this.env);
+      if (!(await topoff.shouldTriggerTopoff(organizationId, balanceCents))) {
+        return;
+      }
+      const claim = await walletCaller(forwarderEnv(this.env))(organizationId, {
+        op: "topoff",
+      });
+      if (claim.claimed === true) {
+        await topoff.initiateTopoff(organizationId);
+      }
+    } catch (error) {
+      console.error(`Auto top-off on Experiential failed for ${organizationId}:`, error);
+    }
+  }
+
+  /** Cancel an escrow on whichever wallet holds it. */
+  async cancelEscrow(escrowId: string): Promise<void> {
+    const pool = leasePool(this.env);
+    if (pool.isOurs(escrowId)) {
+      await pool.cancel(escrowId);
+      return;
+    }
+    await this.walletStub.cancelEscrow(escrowId);
   }
 
   private async retryWalletOperation<T>(
@@ -206,12 +294,20 @@ export class WalletManager {
       return;
     }
 
-    await this.walletStub.addToDisallowList(
-      proxyRequest.requestId,
-      proxyRequest.escrowInfo.endpoint.provider,
+    const provider = proxyRequest.escrowInfo.endpoint.provider;
+    const model =
       proxyRequest.requestWrapper.getGatewayAttempt()?.endpoint
-        .providerModelId ?? "*"
-    );
+        .providerModelId ?? "*";
+    await this.walletStub.addToDisallowList(proxyRequest.requestId, provider, model);
+    // A moved wallet's list lives on Experiential (the gateway reads it there).
+    if (await walletOnExperiential(this.env.WALLET_KV, organizationId)) {
+      await walletCaller(forwarderEnv(this.env))(organizationId, {
+        op: "disallow_add",
+        provider,
+        model,
+        helicone_request_id: proxyRequest.requestId,
+      });
+    }
 
     const disallowKVSync = new DisallowListKVSync(
       this.env.WALLET_KV,
