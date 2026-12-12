@@ -60,6 +60,8 @@ export interface LogBuildInput {
     threat: boolean | null;
     // Properties the worker injects at runtime (Helicone-Rate-Limit-Status).
     extraProperties: Record<string, string>;
+    // The generate route's prompt inputs (forwardRequestWrapper.setPromptInputs).
+    promptInputs?: Record<string, string> | null;
   };
   response: {
     status: number;
@@ -139,6 +141,9 @@ export async function buildHeliconeLog(input: LogBuildInput): Promise<HeliconeLo
   }
   for (const [key, value] of Object.entries(input.request.extraProperties)) {
     wrapper.injectCustomProperty(key, value);
+  }
+  if (input.request.promptInputs) {
+    wrapper.setPromptInputs(input.request.promptInputs);
   }
   const gateway = input.gateway ?? null;
   if (gateway) {

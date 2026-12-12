@@ -18,7 +18,7 @@ import { LLMRequestBody } from "@helicone-package/llm-mapper/types";
 import { gatewayForwarder } from "./gatewayRouter";
 
 // Type definition for generate parameters
-interface GenerateParams {
+export interface GenerateParams {
   promptId: string;
   version?: number | "production";
   inputs?: Record<string, string>;
@@ -32,7 +32,7 @@ interface GenerateParams {
 }
 
 // Manual validation function
-function validateGenerateParams(
+export function validateGenerateParams(
   data: any
 ): { success: true; data: GenerateParams } | { success: false; error: any } {
   const errors: any = {};
@@ -361,7 +361,7 @@ export const getGenerateRouter = (router: RouterType): RouterType => {
  * This implementation uses the new unified cost package to get provider configuration
  * and build target URLs, which provides a more consistent and maintainable approach.
  */
-function getProviderConfig(
+export function getProviderConfig(
   metadata: PromptMetadata,
   headers?: Headers,
   template?: LLMRequestBody
@@ -449,7 +449,7 @@ function getProviderConfig(
  * @param {number | "production"} [params.version="production"] - The version to fetch. If "production", fetches the latest production version
  * @returns {Promise<Result<Database["public"]["Tables"]["prompts_versions"]["Row"], string>>} A Result containing either the prompt version or an error message
  */
-async function getPromptVersion({
+export async function getPromptVersion({
   supabaseClient,
   orgId,
   promptId,
@@ -516,7 +516,7 @@ async function getPromptVersion({
 
   return ok(promptVersion);
 }
-type PromptMetadata = {
+export type PromptMetadata = {
   provider?: Provider;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   [key: string]: any;
@@ -562,7 +562,7 @@ export function createErrorResponse(
  * @param chatMessages Array of chat message strings to add
  * @returns The updated template with new messages added
  */
-function addChatMessagesToTemplate(
+export function addChatMessagesToTemplate(
   template: LLMRequestBody,
   chatMessages: string[]
 ): LLMRequestBody {
