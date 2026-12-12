@@ -7,8 +7,9 @@ import { GatewayMetrics } from "../lib/ai-gateway/GatewayMetrics";
 import { getDataDogClient } from "../lib/monitoring/DataDogClient";
 import { DBWrapper } from "../lib/db/DBWrapper";
 import { createDataDogTracer } from "../lib/monitoring/DataDogTracer";
-import { registry } from "@helicone-package/cost/models/registry";
 import { redactSecretsFromUrl } from "../lib/security/redact";
+import { configurePreviewProviderOrigin } from "../lib/security/previewProviderOrigin";
+import { aiGatewayModelsResponse } from "../lib/ai-gateway/modelsList";
 
 export const getAIGatewayRouter = (router: BaseRouter) => {
   router.post(
@@ -20,6 +21,7 @@ export const getAIGatewayRouter = (router: BaseRouter) => {
       ctx: ExecutionContext
     ) => {
       requestWrapper.setRequestReferrer("ai-gateway");
+      configurePreviewProviderOrigin(env);
 
       // Proxy keys and customer-portal keys grant one stored provider key.
       // The AI Gateway authenticates the org and then routes across every
@@ -175,93 +177,7 @@ export const getAIGatewayRouter = (router: BaseRouter) => {
   );
 
   // GET /v1/models endpoint - OpenAI compatible
-  router.get("/v1/models", async () => {
-    try {
-      const allModelsResult = registry.getAllModelsWithIds();
-      if (allModelsResult.error) {
-        return new Response(
-          JSON.stringify({
-            error: {
-              message: "Failed to fetch models from registry",
-              type: "internal_error",
-            },
-          }),
-          {
-            status: 500,
-            headers: { "Content-Type": "application/json" },
-          }
-        );
-      }
-
-      interface OAIModel {
-        id: string;
-        object: "model";
-        created: number;
-        owned_by: string;
-      }
-
-      const dateToUnixTimestamp = (dateString?: string): number => {
-        if (!dateString) {
-          return Math.floor(new Date("2024-01-01").getTime() / 1000);
-        }
-        return Math.floor(new Date(dateString).getTime() / 1000);
-      };
-
-      const oaiModels: OAIModel[] = [];
-
-      for (const [modelId, modelConfig] of Object.entries(
-        allModelsResult.data!
-      )) {
-        const endpointsResult = registry.getEndpointsByModel(modelId);
-        if (
-          !endpointsResult.data ||
-          endpointsResult.data.length === 0 ||
-          endpointsResult.error
-        ) {
-          continue;
-        }
-
-        const allEndpointsRequireExplicitRouting = endpointsResult.data.every(
-          (ep: any) => ep.modelConfig.requireExplicitRouting === true
-        );
-        if (allEndpointsRequireExplicitRouting) {
-          continue;
-        }
-
-        oaiModels.push({
-          id: modelId,
-          object: "model",
-          created: dateToUnixTimestamp((modelConfig as any).created),
-          owned_by: (modelConfig as any).author,
-        });
-      }
-
-      return new Response(
-        JSON.stringify({
-          object: "list",
-          data: oaiModels,
-        }),
-        {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }
-      );
-    } catch (error) {
-      console.error("Error fetching models:", error);
-      return new Response(
-        JSON.stringify({
-          error: {
-            message: "Internal server error while fetching models",
-            type: "internal_error",
-          },
-        }),
-        {
-          status: 500,
-          headers: { "Content-Type": "application/json" },
-        }
-      );
-    }
-  });
+  router.get("/v1/models", async () => aiGatewayModelsResponse());
 
   // Catch-all for non-POST methods
   router.all("*", async () => {

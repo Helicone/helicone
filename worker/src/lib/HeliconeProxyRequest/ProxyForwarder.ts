@@ -39,6 +39,7 @@ import {
 import { WalletManager } from "../managers/WalletManager";
 import { costOfPrompt } from "@helicone-package/cost";
 import { EscrowInfo } from "../ai-gateway/types";
+import { gatewayAttemptCostUsd } from "../ai-gateway/attemptCost";
 import { getUsageProcessor } from "@helicone-package/cost/usage/getUsageProcessor";
 import { modelCostBreakdownFromRegistry } from "@helicone-package/cost/costCalc";
 import { heliconeProviderToModelProviderName } from "@helicone-package/cost/models/provider-helpers";
@@ -582,35 +583,12 @@ async function log(
         const attemptModel = gatewayAttempt.endpoint.providerModelId;
         const attemptProvider = gatewayAttempt.endpoint.provider;
 
-        const usageProcessor = getUsageProcessor(attemptProvider);
-
-        if (usageProcessor) {
-          const usage = await usageProcessor.parse({
-            responseBody: rawResponse,
-            isStream: proxyRequest.isStream,
-            model: attemptModel,
-          });
-
-          if (usage.data) {
-            const breakdown = modelCostBreakdownFromRegistry({
-              modelUsage: usage.data,
-              providerModelId: attemptModel,
-              provider: attemptProvider,
-            });
-
-            if (breakdown) {
-              cost = breakdown.totalCost;
-            }
-          } else {
-            console.error(
-              `No usage data found for AI Gateway model ${attemptModel} with provider ${attemptProvider}`
-            );
-          }
-        } else {
-          console.error(
-            `No usage processor available for provider ${attemptProvider}`
-          );
-        }
+        cost = await gatewayAttemptCostUsd(
+          attemptProvider,
+          attemptModel,
+          rawResponse,
+          proxyRequest.isStream
+        );
       } else {
         // for non AI Gateway requests, we need to fall back to legacy methods when applicable
         // parse response body to help get usage (legacy method compatibility)

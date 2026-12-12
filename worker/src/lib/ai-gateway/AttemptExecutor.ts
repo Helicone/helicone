@@ -6,6 +6,7 @@ import {
 } from "@helicone-package/cost/models/provider-helpers";
 import {
   AuthContext,
+  BodyMappingType,
   Endpoint,
   Plugin,
   RequestParams,
@@ -22,6 +23,11 @@ import { RequestWrapper } from "../RequestWrapper";
 import { err, isErr, ok, Result } from "../util/results";
 import { GatewayMetrics } from "./GatewayMetrics";
 import { Attempt, AttemptError, EscrowInfo, PendingEscrow } from "./types";
+import {
+  buildProviderRequest,
+  providerErrorToAttemptError,
+  worstCaseCostUsd,
+} from "./providerRequest";
 import { toChatCompletions } from "@helicone-package/llm-mapper/transform/providers/responses/request/toChatCompletions";
 import { WalletKVSync } from "./WalletKVSync";
 import { FeatureFlagManager } from "../managers/FeatureFlagManager";
@@ -316,56 +322,23 @@ export class AttemptExecutor {
       endpoint.userConfig.gatewayMapping ||
       requestWrapper.heliconeHeaders.gatewayConfig.bodyMapping;
     try {
-      const bodyResult = await buildRequestBody(endpoint, {
-        parsedBody,
-        bodyMapping: bodyMapping,
-        toAnthropic: (body, modelId, options) =>
-          toAnthropic(body, modelId, plugins, options),
-        toChatCompletions: (body) => toChatCompletions(body),
-      });
-
-      if (isErr(bodyResult) || !bodyResult.data) {
-        return err({
-          type: "request_failed",
-          message: bodyResult.error || "Failed to build request body",
-          statusCode: 400,
-        });
-      }
-
-      requestParams.apiKey = providerKey.decrypted_provider_key;
-      const urlResult = buildEndpointUrl(endpoint, requestParams);
-
-      if (isErr(urlResult)) {
-        return err({
-          type: "request_failed",
-          message: urlResult.error,
-          statusCode: 400,
-        });
-      }
-
-      const authContext: AuthContext = {
-        apiKey: providerKey.decrypted_provider_key,
-        secretKey: providerKey.decrypted_provider_secret_key || undefined,
-        orgId: orgId,
-        bodyMapping: bodyMapping,
-        requestMethod: requestWrapper.getMethod(),
-        requestUrl: urlResult.data,
-        requestBody: bodyResult.data,
-      };
-
-      const authResult = await authenticateRequest(
+      const prepared = await buildProviderRequest(
         endpoint,
-        authContext,
+        providerKey,
+        parsedBody,
+        bodyMapping,
+        requestParams,
+        requestWrapper.getMethod(),
+        orgId,
+        plugins,
         this.cacheProvider
       );
-
-      if (authResult.error) {
-        return err({
-          type: "request_failed",
-          message: `Authentication failed: ${authResult.error}`,
-          statusCode: 401,
-        });
+      if (isErr(prepared)) {
+        return err(prepared.error);
       }
+      const urlResult = { data: prepared.data.url };
+      const bodyResult = { data: prepared.data.body };
+      const authResult = { data: { headers: prepared.data.authHeaders } };
 
       // Apply headers and body to request wrapper
       requestWrapper.setHeader(
@@ -455,29 +428,7 @@ export class AttemptExecutor {
       }
 
       if (!response.ok) {
-        // Detect Helicone-generated rate limit responses
-        const heliconeError = response.headers.get("X-Helicone-Error");
-        const errorMessageResult = await buildErrorMessage(endpoint, response);
-        if (isErr(errorMessageResult)) {
-          return err({
-            type:
-              response.status === 429 && heliconeError === "rate_limited"
-                ? "rate_limited"
-                : "request_failed",
-            message: errorMessageResult.error,
-            statusCode: response.status,
-          });
-        }
-
-        return err({
-          type:
-            response.status === 429 && heliconeError === "rate_limited"
-              ? "rate_limited"
-              : "request_failed",
-          message: errorMessageResult.data.message,
-          statusCode: response.status,
-          details: errorMessageResult.data.details,
-        });
+        return err(await providerErrorToAttemptError(endpoint, response));
       }
 
       return ok(response);
@@ -501,32 +452,11 @@ export class AttemptExecutor {
   ): Promise<
     Result<{ escrowId: string }, { statusCode?: number; message: string }>
   > {
-    const { endpoint } = attempt;
-
-    // Calculate max cost using first pricing tier
-    const firstTierPricing = endpoint.pricing?.[0];
-    if (
-      !firstTierPricing ||
-      !endpoint.contextLength ||
-      !endpoint.maxCompletionTokens ||
-      firstTierPricing.input === 0 ||
-      firstTierPricing.output === 0
-    ) {
-      return err({
-        message: `Cost not supported for ${endpoint.provider}/${endpoint.providerModelId}`,
-      });
+    const worstCase = worstCaseCostUsd(attempt.endpoint);
+    if (isErr(worstCase)) {
+      return err(worstCase.error);
     }
-
-    const maxPromptCost = endpoint.contextLength * firstTierPricing.input;
-    const maxCompletionCost =
-      endpoint.maxCompletionTokens * firstTierPricing.output;
-    const worstCaseCost = maxPromptCost + maxCompletionCost;
-
-    if (worstCaseCost <= 0) {
-      return err({
-        message: `Invalid cost calculation for ${endpoint.provider}/${endpoint.providerModelId}`,
-      });
-    }
+    const worstCaseCost = worstCase.data;
 
     try {
       const walletId = this.env.WALLET.idFromName(orgId);

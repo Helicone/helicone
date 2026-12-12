@@ -162,6 +162,25 @@ export const dbProviderToProvider = (
   return null;
 };
 
+// Preview only: a loopback provider origin every endpoint URL is rewritten to,
+// so a preview's AI gateway reaches its mock provider. Null (the default and
+// the only production value): URLs are the providers' own. Set only through
+// the worker's configurePreviewProviderOrigin, which refuses it outside
+// development/preview/test (src/lib/security/localProviderTargets.ts).
+let previewProviderOrigin: string | null = null;
+
+export function setPreviewProviderOrigin(origin: string | null): void {
+  previewProviderOrigin = origin;
+}
+
+function withPreviewOrigin(url: string): string {
+  if (previewProviderOrigin === null) {
+    return url;
+  }
+  const parsed = new URL(url);
+  return `${previewProviderOrigin}${parsed.pathname}${parsed.search}`;
+}
+
 export function buildEndpointUrl(
   endpoint: Endpoint,
   requestParams: RequestParams,
@@ -178,7 +197,7 @@ export function buildEndpointUrl(
 
   try {
     const url = provider.buildUrl(endpoint, requestParams);
-    return ok(url);
+    return ok(withPreviewOrigin(url));
   } catch (error) {
     return err(error instanceof Error ? error.message : "Failed to build URL");
   }
