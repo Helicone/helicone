@@ -36,6 +36,8 @@ import { cacheResultCustom } from "../../utils/cacheResult";
 import { dbQueryClickhouse } from "../../lib/shared/db/dbExecute";
 import { organizationClientSelect } from "../../lib/stores/OrganizationStore";
 import { authorizeOrgActor, ORG_ADMIN_ROLES } from "../../utils/orgAuthz";
+import { isExperientialPostgres } from "../../lib/db/experientialPostgres";
+import { SupabaseConnector } from "../../packages/common/toImplement/server/SupabaseAuthWrapper";
 
 const kvCache = new KVCache(12 * 60 * 60 * 1000);
 
@@ -222,11 +224,27 @@ export class OrganizationController extends Controller {
       return err("User not found");
     }
 
+    const acceptedAt = new Date().toISOString();
+    if (isExperientialPostgres()) {
+      // Experiential's Postgres holds no Helicone account metadata: the
+      // acceptance goes to Helicone's GoTrue, which keeps owning accounts
+      // until the dashboard retires (the same raw_user_meta_data key the
+      // function below writes).
+      const { error } = await new SupabaseConnector().client.auth.admin.updateUserById(
+        request.authParams.userId,
+        { user_metadata: { accepted_terms_date: acceptedAt } }
+      );
+      if (error) {
+        return err(error.message);
+      }
+      return ok(null);
+    }
+
     // Jawn's database login has no write access to auth.users, so the update
     // goes through a SECURITY DEFINER function.
     const result = await dbExecute(
       `SELECT public.jawn_set_accepted_terms_date($2::uuid, $1::jsonb)`,
-      [JSON.stringify(new Date().toISOString()), request.authParams.userId]
+      [JSON.stringify(acceptedAt), request.authParams.userId]
     );
 
     if (result.error) {

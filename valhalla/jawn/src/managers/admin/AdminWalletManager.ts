@@ -9,6 +9,7 @@ import {
   PTB_BILLING_FILTER,
   ptbSpendSql,
 } from "../../utils/cacheTokenAdjustments";
+import { authUsersTable, stripePaymentsSql } from "../../lib/db/experientialPostgres";
 
 // Timeout constants for wallet API calls
 const WALLET_STATE_FETCH_TIMEOUT = 3000; // 3 seconds for batch wallet state fetching
@@ -221,7 +222,7 @@ export class AdminWalletManager extends BaseManager {
           organization.name ILIKE $2 OR
           organization.id::text ILIKE $2 OR
           organization.stripe_customer_id ILIKE $2 OR
-          auth.users.email ILIKE $2
+          ${authUsersTable()}.email ILIKE $2
         )`
       : "";
 
@@ -232,6 +233,7 @@ export class AdminWalletManager extends BaseManager {
       queryParams.push(`%${search}%`);
     }
 
+    const payments = stripePaymentsSql("$1");
     const allOrgsResult = await dbExecute<{
       org_id: string;
       org_name: string;
@@ -250,18 +252,13 @@ export class AdminWalletManager extends BaseManager {
           organization.name as org_name,
           organization.stripe_customer_id,
           organization.tier,
-          auth.users.email as owner_email,
+          ${authUsersTable()}.email as owner_email,
           organization.allow_negative_balance,
           organization.credit_limit,
-          COALESCE(SUM(stripe.payment_intents.amount_received), 0) as total_amount_received,
-          COALESCE(COUNT(stripe.payment_intents.id), 0) as payments_count,
-          MAX(stripe.payment_intents.created) as last_payment_date
+          ${payments.columns}
         FROM organization
-        LEFT JOIN auth.users ON organization.owner = auth.users.id
-        LEFT JOIN stripe.payment_intents ON
-          organization.stripe_customer_id = stripe.payment_intents.customer
-          AND stripe.payment_intents.metadata->>'productId' = $1
-          AND stripe.payment_intents.status = 'succeeded'
+        LEFT JOIN ${authUsersTable()} ON organization.owner = ${authUsersTable()}.id
+        ${payments.join}
         WHERE organization.soft_delete = false
         ${searchFilter}
         GROUP BY
@@ -269,7 +266,7 @@ export class AdminWalletManager extends BaseManager {
           organization.name,
           organization.stripe_customer_id,
           organization.tier,
-          auth.users.email,
+          ${authUsersTable()}.email,
           organization.allow_negative_balance,
           organization.credit_limit
         `,
@@ -402,7 +399,7 @@ export class AdminWalletManager extends BaseManager {
           organization.name ILIKE $1 OR
           organization.id::text ILIKE $1 OR
           organization.stripe_customer_id ILIKE $1 OR
-          auth.users.email ILIKE $1
+          ${authUsersTable()}.email ILIKE $1
         )`
       : "";
 
@@ -441,6 +438,7 @@ export class AdminWalletManager extends BaseManager {
 
     // Get ALL organizations with payment data in a single query
     // This allows admins to manage wallets even without Stripe integration
+    const payments = stripePaymentsSql(`$${search ? 2 : 1}`);
     const orgsResult = await dbExecute<{
       org_id: string;
       org_name: string;
@@ -459,18 +457,13 @@ export class AdminWalletManager extends BaseManager {
           organization.name as org_name,
           organization.stripe_customer_id,
           organization.tier,
-          auth.users.email as owner_email,
+          ${authUsersTable()}.email as owner_email,
           organization.allow_negative_balance,
           organization.credit_limit,
-          COALESCE(SUM(stripe.payment_intents.amount_received), 0) as total_amount_received,
-          COALESCE(COUNT(stripe.payment_intents.id), 0) as payments_count,
-          MAX(stripe.payment_intents.created) as last_payment_date
+          ${payments.columns}
         FROM organization
-        LEFT JOIN auth.users ON organization.owner = auth.users.id
-        LEFT JOIN stripe.payment_intents ON
-          organization.stripe_customer_id = stripe.payment_intents.customer
-          AND stripe.payment_intents.metadata->>'productId' = $${search ? 2 : 1}
-          AND stripe.payment_intents.status = 'succeeded'
+        LEFT JOIN ${authUsersTable()} ON organization.owner = ${authUsersTable()}.id
+        ${payments.join}
         WHERE organization.soft_delete = false
         ${searchFilter}
         GROUP BY
@@ -478,7 +471,7 @@ export class AdminWalletManager extends BaseManager {
           organization.name,
           organization.stripe_customer_id,
           organization.tier,
-          auth.users.email,
+          ${authUsersTable()}.email,
           organization.allow_negative_balance,
           organization.credit_limit,
           organization.created_at

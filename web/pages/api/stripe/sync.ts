@@ -1,6 +1,7 @@
 import { NextApiRequest, NextApiResponse } from "next";
 import { StripeSync } from "@supabase/stripe-sync-engine";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
+import { isExperientialPostgres } from "@/lib/api/db/experientialPostgres";
 
 // Load secrets from environment variables
 const databaseUrl = SecretManager.getSecret("SUPABASE_DATABASE_URL");
@@ -16,18 +17,26 @@ const ssl =
           .join("\n"),
       }
     : undefined;
-// Initialize StripeSync
-const stripeSync = new StripeSync({
-  poolConfig: {
-    connectionString: databaseUrl,
-    ssl: ssl,
-  },
-  stripeWebhookSecret,
-  stripeSecretKey,
-  backfillRelatedEntities: false,
-  autoExpandLists: true,
-});
+// Initialize StripeSync. Not on Experiential's Postgres: stripe-sync-engine's
+// `stripe.*` tables were archived, not moved, so the engine is off there.
+const stripeSync = isExperientialPostgres()
+  ? null
+  : new StripeSync({
+      poolConfig: {
+        connectionString: databaseUrl,
+        ssl: ssl,
+      },
+      stripeWebhookSecret,
+      stripeSecretKey,
+      backfillRelatedEntities: false,
+      autoExpandLists: true,
+    });
 const handler = async (req: NextApiRequest, res: NextApiResponse) => {
+  if (stripeSync === null) {
+    // Acknowledged so Stripe does not retry; nothing is written.
+    res.status(200).json({ received: true, synced: false });
+    return;
+  }
   try {
     // TODO: Uncomment and run once locally when pointing to production
     // await stripeSync.syncBackfill({

@@ -31,6 +31,7 @@ import { BaseManager } from "../BaseManager";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
 import { SettingsManager } from "../../utils/settings";
 import { sendMeteredBatch } from "./sendBatchEvent";
+import { upsertSystemSettingSql } from "../../lib/db/experientialPostgres";
 
 type StripeMeterEvent = Stripe.V2.Billing.MeterEventStreamCreateParams.Event;
 
@@ -71,9 +72,7 @@ const getProProductPrices = async (): Promise<
           if (defaultPriceId) {
             // Populate with default prices
             dbExecute(
-              `INSERT INTO helicone_settings (name, settings)
-             VALUES ($1, $2)
-             ON CONFLICT (name) DO UPDATE SET settings = $2`,
+              upsertSystemSettingSql(),
               [`price:${productId}`, JSON.stringify(defaultPriceId)],
             );
           }

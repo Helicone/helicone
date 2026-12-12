@@ -12,12 +12,13 @@ import { buffer } from "micro";
 import { NextApiRequest, NextApiResponse } from "next";
 import Stripe from "stripe";
 import { logger } from "@/lib/telemetry/logger";
+import { authUsersTable } from "@/lib/api/db/experientialPostgres";
 
 async function getUserIdFromEmail(email: string): Promise<string | null> {
   try {
     const query = `
       SELECT id 
-      FROM auth.users 
+      FROM ${authUsersTable()} 
       WHERE email = $1
       LIMIT 1
     `;

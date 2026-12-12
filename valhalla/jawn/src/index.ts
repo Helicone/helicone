@@ -37,6 +37,7 @@ import {
 import { IS_ON_PREM } from "./constants/IS_ON_PREM";
 import { toExpressRequest } from "./utils/expressHelpers";
 import { webSocketControlPlaneServer } from "./controlPlane/controlPlane";
+import { experientialPostgresConfigErrors } from "./lib/db/experientialPostgres";
 import { startDBListener } from "./controlPlane/dbListener";
 import { ValidateError } from "tsoa";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
@@ -128,6 +129,13 @@ app.use(
 app.use(bodyParser.raw({ verify: rawBodySaver, type: "*/*", limit: "10mb" }));
 
 const SQS_ENABLED = SecretManager.getSecret("SQS_ENABLED") === "true";
+
+// On Experiential's Postgres (lib/db/experientialPostgres.ts) refuse to boot
+// with configuration that cannot work there.
+const postgresConfigErrors = experientialPostgresConfigErrors();
+if (postgresConfigErrors.length > 0) {
+  throw new Error(postgresConfigErrors.join("; "));
+}
 
 // On Experiential's ClickHouse (lib/db/experientialClickhouse.ts) jawn is the
 // REST API only: Experiential's ingest writes every request, so a log

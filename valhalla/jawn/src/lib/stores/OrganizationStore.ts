@@ -13,6 +13,7 @@ import { setupDemoOrganizationRequests } from "../onboarding";
 import { dbExecute } from "../shared/db/dbExecute";
 import { err, ok, Result } from "../../packages/common/result";
 import { BaseStore } from "./baseStore";
+import { authUsersTable } from "../db/experientialPostgres";
 
 /**
  * Organization columns that may be returned to API clients. Billing
@@ -274,7 +275,7 @@ export class OrganizationStore extends BaseStore {
 
   async getUserByEmail(email: string): Promise<Result<string | null, string>> {
     const getUserIdQuery = `
-      SELECT id FROM auth.users WHERE email = $1 LIMIT 1
+      SELECT id FROM ${authUsersTable()} WHERE email = $1 LIMIT 1
     `;
     let { data: userId, error: userIdError } = await dbExecute<{ id: string }>(
       getUserIdQuery,
@@ -432,14 +433,14 @@ export class OrganizationStore extends BaseStore {
     if (process.env.NEXT_PUBLIC_BETTER_AUTH === "true") {
       query = `
       select pu.email, member, org_role, created_at from organization_member om 
-        left join auth.users u on u.id = om.member
+        left join ${authUsersTable()} u on u.id = om.member
         left join public.user pu on pu.auth_user_id = u.id
         where om.organization = $1
     `;
     } else {
       query = `
       select u.email, member, org_role, om.created_at from organization_member om 
-        left join auth.users u on u.id = om.member
+        left join ${authUsersTable()} u on u.id = om.member
         where om.organization = $1
       `;
     }
@@ -461,7 +462,7 @@ export class OrganizationStore extends BaseStore {
         us.tier as tier,
         email
         from organization o 
-        left join auth.users u on u.id = o.owner
+        left join ${authUsersTable()} u on u.id = o.owner
         left join user_settings us on us.user = u.id
         where o.id = $1 AND (
           -- Auth check

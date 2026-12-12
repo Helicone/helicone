@@ -33,6 +33,7 @@ import { InAppThread } from "../../managers/InAppThreadsManager";
 import { HeliconeSqlManager } from "../../managers/HeliconeSqlManager";
 import { SlackService } from "../../services/SlackService";
 import { validate as uuidValidate } from "uuid";
+import { authUsersTable, upsertSystemSettingSql } from "../../lib/db/experientialPostgres";
 
 export interface HelixThreadSummary {
   id: string;
@@ -276,7 +277,7 @@ export class AdminController extends Controller {
         ) AS members
       FROM organization o
       LEFT JOIN organization_member om ON o.id = om.organization
-      LEFT JOIN auth.users u ON om.member = u.id
+      LEFT JOIN ${authUsersTable()} u ON om.member = u.id
       WHERE o.id = ANY($1::uuid[])
       GROUP BY o.id
     `;
@@ -677,7 +678,7 @@ export class AdminController extends Controller {
         SELECT DISTINCT o.id
         FROM organization o
         LEFT JOIN organization_member om ON o.id = om.organization
-        LEFT JOIN auth.users u ON om.member = u.id OR o.owner = u.id
+        LEFT JOIN ${authUsersTable()} u ON om.member = u.id OR o.owner = u.id
         WHERE ${
           organizationId
             ? "o.id = $1"
@@ -701,7 +702,7 @@ export class AdminController extends Controller {
         ) AS members
       FROM organization o
       LEFT JOIN organization_member om ON o.id = om.organization
-      LEFT JOIN auth.users u ON om.member = u.id
+      LEFT JOIN ${authUsersTable()} u ON om.member = u.id
       WHERE o.id IN (SELECT id FROM matching_orgs)
       GROUP BY o.id
     `;
@@ -873,7 +874,7 @@ export class AdminController extends Controller {
         SELECT DISTINCT o.id
         FROM organization o
         LEFT JOIN organization_member om ON o.id = om.organization
-        LEFT JOIN auth.users u ON om.member = u.id OR o.owner = u.id
+        LEFT JOIN ${authUsersTable()} u ON om.member = u.id OR o.owner = u.id
         WHERE
           o.id::text = $1
           OR o.name ILIKE '%' || $1 || '%'
@@ -895,7 +896,7 @@ export class AdminController extends Controller {
         ) AS members
       FROM organization o
       LEFT JOIN organization_member om ON o.id = om.organization
-      LEFT JOIN auth.users u ON om.member = u.id
+      LEFT JOIN ${authUsersTable()} u ON om.member = u.id
       WHERE o.id IN (SELECT id FROM matching_orgs)
       GROUP BY o.id
       LIMIT 20
@@ -1060,11 +1061,11 @@ export class AdminController extends Controller {
             -- Exact email match
             WHEN EXISTS (
               SELECT 1 FROM organization_member om2
-              LEFT JOIN auth.users u2 ON om2.member = u2.id
+              LEFT JOIN ${authUsersTable()} u2 ON om2.member = u2.id
               WHERE om2.organization = o.id
               AND LOWER(u2.email) = LOWER($1)
             ) OR EXISTS (
-              SELECT 1 FROM auth.users u2
+              SELECT 1 FROM ${authUsersTable()} u2
               WHERE u2.id = o.owner
               AND LOWER(u2.email) = LOWER($1)
             ) THEN 3
@@ -1079,11 +1080,11 @@ export class AdminController extends Controller {
             -- Email starts with query (e.g., query is email prefix or domain)
             WHEN EXISTS (
               SELECT 1 FROM organization_member om2
-              LEFT JOIN auth.users u2 ON om2.member = u2.id
+              LEFT JOIN ${authUsersTable()} u2 ON om2.member = u2.id
               WHERE om2.organization = o.id
               AND u2.email ILIKE $1 || '%'
             ) OR EXISTS (
-              SELECT 1 FROM auth.users u2
+              SELECT 1 FROM ${authUsersTable()} u2
               WHERE u2.id = o.owner
               AND u2.email ILIKE $1 || '%'
             ) THEN 6
@@ -1092,11 +1093,11 @@ export class AdminController extends Controller {
             -- Email contains query (e.g., partial email or domain)
             WHEN EXISTS (
               SELECT 1 FROM organization_member om2
-              LEFT JOIN auth.users u2 ON om2.member = u2.id
+              LEFT JOIN ${authUsersTable()} u2 ON om2.member = u2.id
               WHERE om2.organization = o.id
               AND u2.email ILIKE '%' || $1 || '%'
             ) OR EXISTS (
-              SELECT 1 FROM auth.users u2
+              SELECT 1 FROM ${authUsersTable()} u2
               WHERE u2.id = o.owner
               AND u2.email ILIKE '%' || $1 || '%'
             ) THEN 8
@@ -1111,12 +1112,12 @@ export class AdminController extends Controller {
             OR o.name ILIKE '%' || $1 || '%'
             OR EXISTS (
               SELECT 1 FROM organization_member om2
-              LEFT JOIN auth.users u2 ON om2.member = u2.id
+              LEFT JOIN ${authUsersTable()} u2 ON om2.member = u2.id
               WHERE om2.organization = o.id
               AND (u2.email ILIKE '%' || $1 || '%' OR om2.member::text = $1)
             )
             OR EXISTS (
-              SELECT 1 FROM auth.users u2
+              SELECT 1 FROM ${authUsersTable()} u2
               WHERE u2.id = o.owner
               AND (u2.email ILIKE '%' || $1 || '%' OR o.owner::text = $1)
             )
@@ -1140,7 +1141,7 @@ export class AdminController extends Controller {
       FROM organization o
       INNER JOIN matching_orgs m ON o.id = m.id
       LEFT JOIN organization_member om ON o.id = om.organization
-      LEFT JOIN auth.users u ON om.member = u.id
+      LEFT JOIN ${authUsersTable()} u ON om.member = u.id
       GROUP BY o.id, o.name, o.created_at, o.owner, o.tier,
                o.stripe_customer_id, o.stripe_subscription_id, o.subscription_status,
                o.gateway_discount_enabled, m.match_score
@@ -1160,12 +1161,12 @@ export class AdminController extends Controller {
             OR o.name ILIKE '%' || $1 || '%'
             OR EXISTS (
               SELECT 1 FROM organization_member om2
-              LEFT JOIN auth.users u2 ON om2.member = u2.id
+              LEFT JOIN ${authUsersTable()} u2 ON om2.member = u2.id
               WHERE om2.organization = o.id
               AND (u2.email ILIKE '%' || $1 || '%' OR om2.member::text = $1)
             )
             OR EXISTS (
-              SELECT 1 FROM auth.users u2
+              SELECT 1 FROM ${authUsersTable()} u2
               WHERE u2.id = o.owner
               AND (u2.email ILIKE '%' || $1 || '%' OR o.owner::text = $1)
             )
@@ -1259,7 +1260,7 @@ export class AdminController extends Controller {
             WHEN u.id::text = $1 THEN 4
             ELSE 5
           END AS match_score
-        FROM auth.users u
+        FROM ${authUsersTable()} u
         WHERE
           u.email ILIKE '%' || $1 || '%'
           OR u.id::text = $1
@@ -1301,7 +1302,7 @@ export class AdminController extends Controller {
 
     const countQuery = `
       SELECT COUNT(*)::int as total
-      FROM auth.users u
+      FROM ${authUsersTable()} u
       WHERE
         u.email ILIKE '%' || $1 || '%'
         OR u.id::text = $1
@@ -1451,7 +1452,7 @@ export class AdminController extends Controller {
 
     // Get the target owner user ID from email
     const targetUserResult = await dbExecute<{ id: string }>(
-      `SELECT id FROM auth.users WHERE email = $1`,
+      `SELECT id FROM ${authUsersTable()} WHERE email = $1`,
       [TARGET_OWNER_EMAIL]
     );
 
@@ -1677,10 +1678,7 @@ export class AdminController extends Controller {
     await authCheckThrow(request.authParams);
 
     const { error } = await dbExecute(
-      `
-      INSERT INTO helicone_settings (name, settings) VALUES ($1, $2)
-      ON CONFLICT (name) DO UPDATE SET settings = $2
-      `,
+      upsertSystemSettingSql(),
       [body.name, JSON.stringify(body.settings)]
     );
 
@@ -1791,7 +1789,7 @@ export class AdminController extends Controller {
         count(*) as count,
         date_trunc('${body.groupBy}', o.created_at) AS day
       FROM organization o
-      INNER JOIN auth.users u ON o.owner = u.id
+      INNER JOIN ${authUsersTable()} u ON o.owner = u.id
       WHERE
         o.created_at > now() - INTERVAL '${body.timeFilter}'
         AND u.email NOT LIKE '%helicone.ai%'
@@ -1811,7 +1809,7 @@ export class AdminController extends Controller {
       SELECT
         count(*) as count,
         date_trunc('${body.groupBy}', created_at) AS day
-      FROM auth.users
+      FROM ${authUsersTable()}
       WHERE
         created_at > now() - INTERVAL '${body.timeFilter}'
         AND email NOT LIKE '%helicone.ai%'
@@ -1825,7 +1823,7 @@ export class AdminController extends Controller {
       count: string;
     }>(
       `
-      SELECT count(*) as count FROM auth.users
+      SELECT count(*) as count FROM ${authUsersTable()}
       WHERE created_at < now() - INTERVAL '${body.timeFilter}'
       `,
       []
@@ -1840,7 +1838,7 @@ export class AdminController extends Controller {
         SELECT
           date_trunc('${body.groupBy}', created_at) AS day,
           count(*) as new_users
-        FROM auth.users
+        FROM ${authUsersTable()}
         WHERE created_at > now() - INTERVAL '${body.timeFilter}'
         GROUP BY day
       )
@@ -2441,7 +2439,7 @@ export class AdminController extends Controller {
         o.name as org_name,
         o.tier as org_tier
       FROM in_app_threads t
-      LEFT JOIN auth.users u ON t.user_id::uuid = u.id
+      LEFT JOIN ${authUsersTable()} u ON t.user_id::uuid = u.id
       LEFT JOIN organization o ON t.org_id::uuid = o.id
       WHERE t.soft_delete = false ${statusFilter} ${tierFilter}
       ORDER BY t.updated_at DESC
@@ -2481,7 +2479,7 @@ export class AdminController extends Controller {
     const thread = await dbExecute<HelixThreadDetail>(
       `SELECT t.*, u.email as user_email
        FROM in_app_threads t
-       LEFT JOIN auth.users u ON t.user_id::uuid = u.id
+       LEFT JOIN ${authUsersTable()} u ON t.user_id::uuid = u.id
        WHERE t.id = $1`,
       [sessionId]
     );
@@ -2701,7 +2699,7 @@ export class AdminController extends Controller {
         o.stripe_customer_id,
         u.email as owner_email
       FROM organization o
-      LEFT JOIN auth.users u ON o.owner = u.id
+      LEFT JOIN ${authUsersTable()} u ON o.owner = u.id
       WHERE o.id = ANY($1::uuid[])
     `;
 
@@ -2925,7 +2923,7 @@ export class AdminController extends Controller {
       `
       SELECT COUNT(*) as total
       FROM organization o
-      LEFT JOIN auth.users u ON o.owner = u.id
+      LEFT JOIN ${authUsersTable()} u ON o.owner = u.id
       WHERE o.tier = ANY($1::text[])
         AND o.subscription_status = 'active'
         ${searchCondition}
@@ -2976,7 +2974,7 @@ export class AdminController extends Controller {
         o.created_at,
         (SELECT COUNT(*) FROM organization_member WHERE organization = o.id) as member_count
       FROM organization o
-      LEFT JOIN auth.users u ON o.owner = u.id
+      LEFT JOIN ${authUsersTable()} u ON o.owner = u.id
       WHERE o.tier = ANY($1::text[])
         AND o.subscription_status = 'active'
         ${searchCondition}
@@ -3437,7 +3435,7 @@ export class AdminController extends Controller {
         o.stripe_subscription_id,
         o.subscription_status
       FROM organization o
-      LEFT JOIN auth.users u ON o.owner = u.id
+      LEFT JOIN ${authUsersTable()} u ON o.owner = u.id
       WHERE o.tier = ANY($1::text[])
         AND o.subscription_status = 'active'
       ORDER BY o.tier, o.name
@@ -3558,7 +3556,7 @@ export class AdminController extends Controller {
         u.email as owner_email,
         o.created_at
       FROM organization o
-      LEFT JOIN auth.users u ON o.owner = u.id
+      LEFT JOIN ${authUsersTable()} u ON o.owner = u.id
       WHERE o.id = $1
       `,
       [orgId]

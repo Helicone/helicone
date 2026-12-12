@@ -3,6 +3,7 @@ import { getSupabaseServer } from "@/lib/supabaseServer";
 import { HeliconeAuthClient } from "../../auth/server/HeliconeAuthClient";
 import { AuthParams, HeliconeAuth, JwtAuth, OrgParams } from "../../auth/types";
 import { err, ok, Result } from "../../result";
+import { authUsersTable } from "@/lib/api/db/experientialPostgres";
 
 export class SupabaseAuthWrapper implements HeliconeAuthClient {
   constructor() {}
@@ -27,7 +28,7 @@ export class SupabaseAuthWrapper implements HeliconeAuthClient {
 
   async getUserByEmail(email: string): Promise<Result<any, string>> {
     const getUserIdQuery = `
-      SELECT id FROM auth.users WHERE email = $1 LIMIT 1
+      SELECT id FROM ${authUsersTable()} WHERE email = $1 LIMIT 1
     `;
     let { data: userId, error: userIdError } = await dbExecute<{ id: string }>(
       getUserIdQuery,

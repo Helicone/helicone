@@ -18,6 +18,8 @@ declare namespace Cloudflare {
 		LOG_SINK: string;
 		SUPABASE_SERVICE_ROLE_KEY: string;
 		SUPABASE_URL: string;
+		/** "experiential": SUPABASE_URL is Experiential's compatibility PostgREST (no pgsodium; proxy keys verified in the worker). */
+		POSTGRES_BACKEND?: string;
 		EU_SUPABASE_SERVICE_ROLE_KEY: string;
 		EU_SUPABASE_URL: string;
 		CLICKHOUSE_HOST: string;

@@ -31,6 +31,12 @@ import type { OpenAIChatRequest } from "@helicone-package/llm-mapper/mappers/ope
 import { AuthParams } from "../../packages/common/auth/types";
 import { Prompt2025Input } from "../../lib/db/ClickhouseWrapper";
 import { resetPromptCache as invalidatePromptCache } from "../../lib/resetPromptCache";
+import {
+  isExperientialPostgres,
+  promptBodyColumn,
+  promptBodyParams,
+  promptBodyValue,
+} from "../../lib/db/experientialPostgres";
 
 
 const PROMPT_ID_LENGTH = 6;
@@ -571,15 +577,16 @@ export class Prompt2025Manager extends BaseManager {
         commit_message,
         created_by,
         organization,
-        model
+        model${promptBodyColumn()}
       )
-      VALUES (NOW(), $1, 0, 0, 'First version.', $2, $3, $4)
+      VALUES (NOW(), $1, 0, 0, 'First version.', $2, $3, $4${promptBodyValue(5)})
       RETURNING id
       `, [
       promptId,
       this.authParams.userId,
       this.authParams.organizationId,
       params.promptBody.model,
+      ...promptBodyParams(params.promptBody),
     ]
     )
 
@@ -678,9 +685,9 @@ export class Prompt2025Manager extends BaseManager {
         commit_message,
         created_by,
         organization,
-        model
+        model${promptBodyColumn()}
       )
-      VALUES (NOW(), $1, $2, $3, $4, $5, $6, $7)
+      VALUES (NOW(), $1, $2, $3, $4, $5, $6, $7${promptBodyValue(8)})
       RETURNING id
       `, [
       params.promptId,
@@ -690,6 +697,7 @@ export class Prompt2025Manager extends BaseManager {
       this.authParams.userId,
       this.authParams.organizationId,
       params.promptBody.model,
+      ...promptBodyParams(params.promptBody),
     ]
     )
 
@@ -1242,15 +1250,19 @@ export class PromptManager extends BaseManager {
         return err("Failed to update experiment input keys");
       }
 
-      const insertKeys = await dbExecute(
-        `INSERT INTO prompt_input_keys (key, prompt_version)
+      // On Experiential's Postgres a version's input keys are derived from its
+      // template; prompt_input_keys is read-only there.
+      if (!isExperientialPostgres()) {
+        const insertKeys = await dbExecute(
+          `INSERT INTO prompt_input_keys (key, prompt_version)
          SELECT unnest($1::text[]), $2
          ON CONFLICT (key, prompt_version) DO NOTHING`,
-        [`{${newPromptVersionInputKeys.join(",")}}`, promptVersionId]
-      );
+          [`{${newPromptVersionInputKeys.join(",")}}`, promptVersionId]
+        );
 
-      if (insertKeys.error) {
-        return err("Failed to update experiment input keys");
+        if (insertKeys.error) {
+          return err("Failed to update experiment input keys");
+        }
       }
 
       return ok(null);
@@ -1919,6 +1931,11 @@ export class PromptManager extends BaseManager {
     promptVersionId: string,
     heliconeTemplate: string
   ): Promise<Result<null, string>> {
+    // On Experiential's Postgres a version's input keys are derived from its
+    // template; prompt_input_keys is read-only there.
+    if (isExperientialPostgres()) {
+      return ok(null);
+    }
     const newPromptVersionInputKeys =
       this.getHeliconeTemplateKeys(heliconeTemplate);
 

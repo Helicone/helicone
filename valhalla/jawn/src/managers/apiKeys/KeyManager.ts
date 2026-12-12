@@ -16,6 +16,9 @@ import {
   CreateProviderKeyRequest,
   UpdateProviderKeyRequest,
 } from "../../controllers/public/apiKeyController";
+import { nodeArgon2 } from "../../../../../packages/common/proxyKeys/nodeArgon2";
+import { hashProxyKey } from "../../../../../packages/common/proxyKeys/sodiumPwhash";
+import { isExperientialPostgres } from "../../lib/db/experientialPostgres";
 
 export type ProviderKey = {
   providerName: ModelProviderName;
@@ -599,10 +602,19 @@ export class KeyManager extends BaseManager {
         dashes: true,
       }).toString()}-${proxyKeyId}`.toLowerCase();
 
-      const query = `SELECT encode(pgsodium.crypto_pwhash_str($1), 'hex') as hashed_password;`;
-      const hashedResult = await dbExecute<HashedPasswordRow>(query, [
-        proxyKey,
-      ]);
+      // No pgsodium on Experiential's Postgres: the same libsodium hash is
+      // computed in the app.
+      const hashedResult = isExperientialPostgres()
+        ? {
+            data: [
+              { hashed_password: await hashProxyKey(proxyKey, nodeArgon2) },
+            ] as HashedPasswordRow[],
+            error: null,
+          }
+        : await dbExecute<HashedPasswordRow>(
+            `SELECT encode(pgsodium.crypto_pwhash_str($1), 'hex') as hashed_password;`,
+            [proxyKey]
+          );
 
       if (
         hashedResult.error ||
