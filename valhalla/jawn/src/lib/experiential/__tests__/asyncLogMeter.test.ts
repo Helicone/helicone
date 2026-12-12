@@ -19,7 +19,7 @@ describe("async logs before the meter cutover", () => {
   it("meters a log created before T with jawn's identifiers", async () => {
     const sent: unknown[][] = [];
     const outcome = await meterAsyncLogBeforeCutover(log("2026-12-09T23:59:59.999Z"), {
-      cutoverAt: T,
+      windows: [{ startsAt: T, stopsAt: null }],
       customerId: async () => "cus_1",
       send: async (events) => {
         sent.push(events);
@@ -44,17 +44,17 @@ describe("async logs before the meter cutover", () => {
 
   it("leaves a log created at or after T to Experiential, and does nothing without a cutover", async () => {
     const send = jest.fn();
-    const deps = { cutoverAt: T, customerId: async () => "cus_1", send };
+    const deps = { windows: [{ startsAt: T, stopsAt: null }], customerId: async () => "cus_1", send };
     expect(await meterAsyncLogBeforeCutover(log(T.toISOString()), deps)).toBe("not_jawns");
     expect(
-      await meterAsyncLogBeforeCutover(log("2026-01-01T00:00:00Z"), { ...deps, cutoverAt: null })
+      await meterAsyncLogBeforeCutover(log("2026-01-01T00:00:00Z"), { ...deps, windows: [] })
     ).toBe("not_jawns");
     expect(send).not.toHaveBeenCalled();
   });
 
   it("never fails the SDK call when Stripe or the lookup fails", async () => {
     const outcome = await meterAsyncLogBeforeCutover(log("2026-12-01T00:00:00Z"), {
-      cutoverAt: T,
+      windows: [{ startsAt: T, stopsAt: null }],
       customerId: async () => "cus_1",
       send: async () => {
         throw new Error("stripe down");
