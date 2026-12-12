@@ -349,3 +349,12 @@ test("routes outside /ai-gateway/ are not the sidecar's", async () => {
     null
   );
 });
+
+test("GET /ai-gateway/healthz answers ok (the proxy's readiness probe)", async () => {
+  const response = await handleAiGatewaySidecar(
+    new Request("http://127.0.0.1/ai-gateway/healthz", { method: "GET" })
+  );
+  assert.ok(response);
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "ok");
+});

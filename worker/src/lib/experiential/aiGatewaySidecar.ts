@@ -23,6 +23,8 @@
  * - POST /ai-gateway/summarize  the all-attempts-failed status, message and code
  * - POST /ai-gateway/map        a successful answer in the caller's format (streaming)
  * - GET  /ai-gateway/models     GET /v1/models
+ * - GET  /ai-gateway/healthz    200 "ok": the proxy service's readiness probe
+ *                               reads it, so a wedged sidecar takes the pod out
  *
  * Secrets: only /build receives a provider secret, for the one attempt it
  * builds, and answers the credential headers. Nothing is logged or kept.
@@ -484,6 +486,12 @@ export async function handleAiGatewaySidecar(
   }
   configurePreviewProviderOrigin(env as any);
   try {
+    if (request.method === "GET" && path === "/ai-gateway/healthz") {
+      return new Response("ok", {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      });
+    }
     if (request.method === "GET" && path === "/ai-gateway/models") {
       return aiGatewayModelsResponse();
     }
