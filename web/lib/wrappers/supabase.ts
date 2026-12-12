@@ -58,7 +58,10 @@ export class SupabaseServerWrapper<T> {
     const orgAccessCheck = await dbExecute<
       Database["public"]["Tables"]["organization"]["Row"]
     >(
-      `SELECT * FROM organization 
+      // organization.* only: organization_member has its own `id`, which in a
+      // SELECT * replaced the organization's id (and was null for an owner
+      // without a member row).
+      `SELECT organization.* FROM organization 
       LEFT JOIN organization_member ON organization.id = organization_member.organization
       WHERE organization.id = $1
       and (organization_member.member = $2 or organization.owner = $2)

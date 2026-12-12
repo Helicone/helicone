@@ -86,6 +86,28 @@ export interface HandlerWrapperOptionsAPI<RetVal>
   userData?: HandlerWrapperOptions<RetVal>["userData"];
 }
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Whether a request may run: a session (else 401), and an organization the
+ * user belongs to, with a real id (else 403). The organization id scopes every
+ * ClickHouse read of the request, so a handler never runs without one.
+ */
+export function requestAccess(
+  user: { data: unknown; error: unknown },
+  org: { data: { org?: { id?: unknown } | null } | null; error: unknown },
+): "no_session" | "no_org" | "ok" {
+  if (user.error || !user.data) {
+    return "no_session";
+  }
+  const orgId = org.error ? undefined : org.data?.org?.id;
+  if (typeof orgId !== "string" || !UUID_PATTERN.test(orgId)) {
+    return "no_org";
+  }
+  return "ok";
+}
+
 export function withAuth<T>(
   handler: (heliconeClient: HandlerWrapperOptions<T>) => Promise<void>,
   permissions?: Permission[],
@@ -99,10 +121,22 @@ export function withAuth<T>(
     const user = await client.getUser();
     const org = await client.getOrg();
 
-    if (org.error || !org.data || !user.data || user.error) {
+    const access = requestAccess(user, org);
+    if (access === "no_session") {
       res.status(401).json({
         error: `Unauthorized: error`,
       });
+      return;
+    }
+    if (access === "no_org") {
+      // Signed in, but not a member of the organization the request names:
+      // never run the handler (or scope ClickHouse) without one.
+      res.status(403).json({ error: "Forbidden" });
+      return;
+    }
+    if (!org.data || !user.data) {
+      // Unreachable (requestAccess checked both); keeps the types narrow.
+      res.status(401).json({ error: `Unauthorized: error` });
       return;
     }
 
