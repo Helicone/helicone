@@ -19,7 +19,7 @@
  * never its value; the org comes from `auth`).
  */
 import { Provider } from "@helicone-package/llm-mapper/types";
-import { AttemptFinality } from "../ai-gateway/types";
+import { Attempt, AttemptFinality, EscrowInfo } from "../ai-gateway/types";
 import { DBLoggable, dbLoggableRequestFromProxyRequest } from "../dbLogger/DBLoggable";
 import { HeliconeProxyRequestMapper } from "../models/HeliconeProxyRequest";
 import { RequestWrapper } from "../RequestWrapper";
@@ -67,6 +67,20 @@ export interface LogBuildInput {
   storeBodies: boolean;
   // Each target of a Helicone-Fallbacks request is its own attempt log.
   fallback: { index: number; final: boolean } | null;
+  // An AI Gateway attempt (or, for the error record, the last attempt the
+  // gateway set): the facts SimpleAIGateway puts on the request wrapper.
+  gateway?: {
+    source: string; // "model/provider/byok|ptb[/uid]"
+    provider: string; // the endpoint's ModelProviderName
+    providerModelId: string;
+    authType: "byok" | "ptb";
+    bodyMapping: string; // userConfig.gatewayMapping
+    responseFormat: string | null; // modelConfig.responseFormat
+    attemptIndex: number | null; // null for the error record
+    final: boolean;
+    costUsd: number | null; // the attempt's price (DBLoggable response.cost)
+    originalOpenAIRequest: string | null;
+  } | null;
 }
 
 // ProxyRequestHandler.getStatus: how a stream ended maps onto Helicone's status.
@@ -117,15 +131,41 @@ export async function buildHeliconeLog(input: LogBuildInput): Promise<HeliconeLo
   for (const [key, value] of Object.entries(input.request.extraProperties)) {
     wrapper.injectCustomProperty(key, value);
   }
+  const gateway = input.gateway ?? null;
+  if (gateway) {
+    if (gateway.originalOpenAIRequest !== null) {
+      wrapper.requestBodyBuffer.setOriginalOpenAIRequest(gateway.originalOpenAIRequest);
+    }
+    let finality: AttemptFinality | undefined;
+    if (gateway.attemptIndex !== null) {
+      finality = new AttemptFinality(gateway.attemptIndex);
+      finality.resolve(gateway.final);
+    }
+    wrapper.setGatewayAttempt({
+      source: gateway.source,
+      authType: gateway.authType,
+      endpoint: {
+        provider: gateway.provider,
+        providerModelId: gateway.providerModelId,
+        userConfig: { gatewayMapping: gateway.bodyMapping },
+        modelConfig: { responseFormat: gateway.responseFormat ?? undefined },
+      },
+      finality,
+    } as unknown as Attempt);
+  }
   if (input.fallback) {
     const finality = new AttemptFinality(input.fallback.index);
     finality.resolve(input.fallback.final);
     wrapper.setFallbackFinality(finality);
   }
+  // A PTB attempt carries escrow info (DBLoggable reads only its presence:
+  // passthrough_billing); the wallet hold itself is the AI gateway's.
+  const escrow = gateway?.authType === "ptb" ? ({} as EscrowInfo) : undefined;
   const mapped = await new HeliconeProxyRequestMapper(
     wrapper,
     input.request.provider,
-    env
+    env,
+    escrow
   ).tryToProxyRequest();
   if (mapped.error !== null) {
     throw new LogBuildError(`mapper: ${mapped.error}`);
@@ -149,6 +189,7 @@ export async function buildHeliconeLog(input: LogBuildInput): Promise<HeliconeLo
       responseHeaders: new Headers(input.response.headers),
       status: async () => streamStatus(input.response.status, input.response.endReason),
       omitLog: wrapper.heliconeHeaders.omitHeaders.omitResponse,
+      cost: gateway?.costUsd ?? undefined,
     },
     timing: {
       startTime,

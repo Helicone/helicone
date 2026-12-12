@@ -90,3 +90,71 @@ describe("buildHeliconeLog", () => {
     expect(log!.status).toBe(-3);
   });
 });
+
+describe("buildHeliconeLog for an AI Gateway attempt", () => {
+  const gateway = {
+    source: "gpt-4o-mini/openai/ptb",
+    provider: "openai",
+    providerModelId: "gpt-4o-mini",
+    authType: "ptb" as const,
+    bodyMapping: "OPENAI",
+    responseFormat: "OPENAI",
+    attemptIndex: 1,
+    final: false,
+    costUsd: 0.0000198,
+    originalOpenAIRequest: null,
+  };
+
+  it("carries the gateway facts the worker logs", async () => {
+    const base = input();
+    const log = await buildHeliconeLog({
+      ...base,
+      request: { ...base.request, url: "https://ai-gateway.helicone.ai/v1/chat/completions", requestReferrer: "ai-gateway" },
+      gateway,
+    });
+    expect(log!.passthrough_billing).toBe(true);
+    expect(log!.gateway_provider).toBe("openai");
+    expect(log!.gateway_model).toBe("gpt-4o-mini");
+    expect(log!.provider_model_id).toBe("gpt-4o-mini");
+    expect(log!.body_mapping).toBe("OPENAI");
+    expect(log!.attempt_index).toBe(1);
+    expect(log!.attempt_final).toBe(false);
+    expect(log!.request_referrer).toBe("ai-gateway");
+  });
+
+  it("logs the error record with the last attempt's facts and no attempt index", async () => {
+    const base = input();
+    const envelope = JSON.stringify({ success: false, error: { code: "request_failed", message: "Insufficient credits" } });
+    const log = await buildHeliconeLog({
+      ...base,
+      request: { ...base.request, provider: "CUSTOM", requestReferrer: "ai-gateway" },
+      response: { ...base.response, status: 429, chunks: [envelope] },
+      gateway: { ...gateway, authType: "byok", attemptIndex: null, final: true, costUsd: null },
+    });
+    expect(log!.status).toBe(429);
+    expect(log!.provider).toBe("openai");
+    expect(log!.passthrough_billing).toBe(false);
+    expect(log!.attempt_index).toBeUndefined();
+  });
+});
+
+import { price } from "../../src/lib/experiential/pricing";
+
+describe("price", () => {
+  it("holds the worker's worst case and prices usage from the registry", () => {
+    const answer = price({
+      provider: "openai",
+      providerModelId: "gpt-4o-mini",
+      usage: { input: 16, output: 29 },
+    });
+    expect(answer.holdError).toBeNull();
+    expect(answer.holdUsd).toBeGreaterThan(0);
+    expect(answer.costUsd).toBeCloseTo(0.0000198, 10);
+  });
+
+  it("refuses a hold the worker could not price", () => {
+    const answer = price({ provider: "openai", providerModelId: "no-such-model" });
+    expect(answer.holdUsd).toBeNull();
+    expect(answer.holdError).toBe("Cost not supported for openai/no-such-model");
+  });
+});

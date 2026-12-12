@@ -6,13 +6,16 @@
  *
  *   POST /v1/build   body: LogBuildInput   -> 200 {"log": HeliconeLog | null}
  *                                          -> 422 {"error": "..."} (input refused)
+ *   POST /v1/price   body: PriceInput      -> 200 PriceAnswer (Helicone's PTB hold and cost)
  *   GET  /healthz                          -> 200 "ok"
  *
- * Binds 127.0.0.1 only (LOG_BUILDER_PORT, default 8790): the pod's own proxy is
- * the one caller.
+ * Binds LOG_BUILDER_HOST (default 127.0.0.1, a sidecar) on LOG_BUILDER_PORT
+ * (default 8790). Run as its own cluster-private service (Experiential's
+ * explabs-hc-log-builder app) it binds 0.0.0.0; it holds no credential either way.
  */
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { buildHeliconeLog, LogBuildError, LogBuildInput } from "./logBuilder";
+import { price, PriceInput } from "./pricing";
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 
@@ -45,6 +48,10 @@ export function logBuilderServer() {
         reply(response, 200, "ok");
         return;
       }
+      if (request.method === "POST" && request.url === "/v1/price") {
+        reply(response, 200, price(JSON.parse(await readBody(request)) as PriceInput));
+        return;
+      }
       if (request.method !== "POST" || request.url !== "/v1/build") {
         reply(response, 404, { error: "not found" });
         return;
@@ -65,7 +72,8 @@ export function logBuilderServer() {
 
 if (process.env.LOG_BUILDER_MAIN === "1") {
   const port = Number(process.env.LOG_BUILDER_PORT ?? "8790");
-  logBuilderServer().listen(port, "127.0.0.1", () => {
-    console.log(`log builder listening on 127.0.0.1:${port}`);
+  const host = process.env.LOG_BUILDER_HOST ?? "127.0.0.1";
+  logBuilderServer().listen(port, host, () => {
+    console.log(`log builder listening on ${host}:${port}`);
   });
 }
