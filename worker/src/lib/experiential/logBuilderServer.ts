@@ -5,7 +5,9 @@
  * outbound call: it only turns a finished request into the worker's HeliconeLog.
  *
  *   POST /v1/build   body: LogBuildInput   -> 200 {"log": HeliconeLog | null}
+ *                    or {"async": AsyncLogBuildInput} (the manual logger)
  *                                          -> 422 {"error": "..."} (input refused)
+ *   POST /v1/async-check body: AsyncLogRequest -> 200 AsyncLogCheck (logAsync's refusals, request id)
  *   POST /v1/price   body: PriceInput      -> 200 PriceAnswer (Helicone's PTB hold and cost)
  *   GET  /healthz                          -> 200 "ok"
  *
@@ -14,7 +16,15 @@
  * explabs-hc-log-builder app) it binds 0.0.0.0; it holds no credential either way.
  */
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
-import { buildHeliconeLog, LogBuildError, LogBuildInput } from "./logBuilder";
+import {
+  AsyncLogBuildInput,
+  AsyncLogRequest,
+  buildAsyncHeliconeLog,
+  buildHeliconeLog,
+  checkAsyncLog,
+  LogBuildError,
+  LogBuildInput,
+} from "./logBuilder";
 import { price, PriceInput } from "./pricing";
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
@@ -52,12 +62,22 @@ export function logBuilderServer() {
         reply(response, 200, price(JSON.parse(await readBody(request)) as PriceInput));
         return;
       }
+      if (request.method === "POST" && request.url === "/v1/async-check") {
+        const input = JSON.parse(await readBody(request)) as AsyncLogRequest;
+        reply(response, 200, await checkAsyncLog(input));
+        return;
+      }
       if (request.method !== "POST" || request.url !== "/v1/build") {
         reply(response, 404, { error: "not found" });
         return;
       }
-      const input = JSON.parse(await readBody(request)) as LogBuildInput;
-      const log = await buildHeliconeLog(input);
+      const input = JSON.parse(await readBody(request)) as
+        | LogBuildInput
+        | { async: AsyncLogBuildInput };
+      const log =
+        "async" in input
+          ? await buildAsyncHeliconeLog(input.async)
+          : await buildHeliconeLog(input);
       reply(response, 200, { log });
     } catch (error) {
       if (error instanceof LogBuildError || error instanceof SyntaxError) {

@@ -16,7 +16,7 @@ import { HeliconeProducer } from "../clients/producers/HeliconeProducer";
 import { parseJSXObject } from "@helicone/prompts";
 import { TemplateWithInputs } from "@helicone/prompts/dist/objectParser";
 
-function mergeHeaders(x: Headers, y: Headers) {
+export function mergeHeaders(x: Headers, y: Headers) {
   const merged = new Headers();
   for (const [key, value] of x.entries()) {
     merged.set(key, value);

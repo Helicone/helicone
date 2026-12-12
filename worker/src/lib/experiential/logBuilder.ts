@@ -20,10 +20,19 @@
  */
 import { Provider } from "@helicone-package/llm-mapper/types";
 import { Attempt, AttemptFinality, EscrowInfo } from "../ai-gateway/types";
-import { DBLoggable, dbLoggableRequestFromProxyRequest } from "../dbLogger/DBLoggable";
+import {
+  DBLoggable,
+  dbLoggableRequestFromAsyncLogModel,
+  dbLoggableRequestFromProxyRequest,
+} from "../dbLogger/DBLoggable";
 import { HeliconeProxyRequestMapper } from "../models/HeliconeProxyRequest";
 import { RequestWrapper } from "../RequestWrapper";
-import { getCacheSettings } from "../util/cache/cacheSettings";
+import { CacheSettings, getCacheSettings } from "../util/cache/cacheSettings";
+import { parseJSXObject } from "@helicone/prompts";
+import { TemplateWithInputs } from "@helicone/prompts/dist/objectParser";
+import { HeliconeHeaders } from "../models/HeliconeHeaders";
+import { AsyncLogModel, validateAsyncLogModel } from "../models/AsyncLog";
+import { mergeHeaders } from "../managers/AsyncLogManager";
 import type { HeliconeLog, IngestEnv } from "./ExperientialLogSink";
 
 export interface LogBuildInput {
@@ -199,14 +208,35 @@ export async function buildHeliconeLog(input: LogBuildInput): Promise<HeliconeLo
     tokenCalcUrl: "",
   });
 
+  const { data: cacheSettings } = getCacheSettings(wrapper.getHeaders());
+  return await captureLog(
+    loggable,
+    input.auth,
+    input.org,
+    wrapper.heliconeHeaders,
+    input.storeBodies ? "true" : "false",
+    input.cachedHeaders ? new Headers(input.cachedHeaders) : undefined,
+    cacheSettings ?? undefined
+  );
+}
+
+// DBLoggable.useKafka with the org facts given and the log captured, not posted.
+async function captureLog(
+  loggable: DBLoggable,
+  auth: LogBuildInput["auth"],
+  org: LogBuildInput["org"],
+  heliconeHeaders: HeliconeHeaders,
+  storeBodies: "true" | "false",
+  cachedHeaders?: Headers,
+  cacheSettings?: CacheSettings
+): Promise<HeliconeLog | null> {
   let captured: HeliconeLog | null = null;
-  const org = input.org;
   const db = {
     dbWrapper: {
       getOrganization: async () =>
         org
           ? {
-              data: { id: input.auth.organizationId, ...org },
+              data: { id: auth.organizationId, ...org },
               error: null,
             }
           : { data: null, error: "org facts not supplied" },
@@ -220,26 +250,136 @@ export async function buildHeliconeLog(input: LogBuildInput): Promise<HeliconeLo
       },
     },
   };
-  const { data: cacheSettings } = getCacheSettings(wrapper.getHeaders());
   const outcome = await loggable.useKafka(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     db as any,
     {
-      organizationId: input.auth.organizationId,
-      heliconeApiKeyId: input.auth.heliconeApiKeyId,
+      organizationId: auth.organizationId,
+      heliconeApiKeyId: auth.heliconeApiKeyId,
       tier: org?.tier ?? "unknown",
       accessDict: { cache: true },
       metaData: { allowNegativeBalance: false, creditLimit: 0 },
     },
-    input.storeBodies ? "true" : "false",
+    storeBodies,
     false,
-    wrapper.heliconeHeaders,
-    input.cachedHeaders ? new Headers(input.cachedHeaders) : undefined,
-    cacheSettings ?? undefined
+    heliconeHeaders,
+    cachedHeaders,
+    cacheSettings
   );
   if (outcome.error !== null) {
     // The worker logs nothing for an unauthenticated request (no Helicone key).
     return null;
   }
   return captured;
+}
+
+// -- the manual logger (/custom/v1/log, /oai/v1/log, /anthropic/v1/log, /googleapis/v1/log) --
+
+export interface AsyncLogRequest {
+  url: string;
+  method: string;
+  // The caller's headers; credentials replaced by placeholders (presence only).
+  headers: [string, string][];
+  body: string; // the raw envelope {providerRequest, providerResponse, timing}
+}
+
+export type AsyncLogCheck =
+  | { refusal: { status: number; body: string } }
+  | { thrown: string }
+  | { requestId: string; authError: string | null };
+
+/**
+ * AsyncLogManager.logAsync up to the log itself: the worker's synchronous
+ * refusals, word for word, and the request id the log will carry.
+ */
+export async function checkAsyncLog(input: AsyncLogRequest): Promise<AsyncLogCheck> {
+  const env = builderEnv();
+  const wrapped = await RequestWrapper.create(
+    new Request(input.url, {
+      method: input.method,
+      headers: new Headers(input.headers),
+      body: input.body,
+    }),
+    env
+  );
+  if (wrapped.error !== null) {
+    return { thrown: String(wrapped.error) };
+  }
+  const wrapper = wrapped.data;
+  try {
+    const model = await wrapper.unsafeGetJson<AsyncLogModel>();
+    if (JSON.stringify(model).length > 10 * 1024 * 1024) {
+      return { refusal: { status: 400, body: "Payload too large" } };
+    }
+    if (!wrapper.getAuthorization()) {
+      return { refusal: { status: 401, body: "Unauthorized" } };
+    }
+    const [isValid, error] = validateAsyncLogModel(model);
+    if (!isValid) {
+      return { refusal: { status: 400, body: JSON.stringify({ error }) } };
+    }
+    const heliconeHeaders = new HeliconeHeaders(
+      mergeHeaders(new Headers(model.providerRequest.meta), wrapper.headers)
+    );
+    const { error: authError } = await wrapper.auth();
+    return {
+      requestId: heliconeHeaders.requestId ?? crypto.randomUUID(),
+      authError: authError ?? null,
+    };
+  } catch (error) {
+    return { thrown: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export interface AsyncLogBuildInput {
+  auth: LogBuildInput["auth"];
+  org: LogBuildInput["org"];
+  provider: Provider;
+  request: AsyncLogRequest & {
+    receivedAt: string; // ISO with milliseconds
+    countryCode: string | null;
+  };
+}
+
+/** The log logAsync writes for one manual-logger call (the worker's own construction). */
+export async function buildAsyncHeliconeLog(
+  input: AsyncLogBuildInput
+): Promise<HeliconeLog | null> {
+  const env = builderEnv();
+  const wrapped = await RequestWrapper.create(
+    new Request(input.request.url, {
+      method: input.request.method,
+      headers: new Headers(input.request.headers),
+      body: input.request.body,
+    }),
+    env
+  );
+  if (wrapped.error !== null) {
+    throw new LogBuildError(`request: ${wrapped.error}`);
+  }
+  const wrapper = wrapped.data;
+  const model = await wrapper.unsafeGetJson<AsyncLogModel>();
+  const heliconeHeaders = new HeliconeHeaders(
+    mergeHeaders(new Headers(model.providerRequest.meta), wrapper.headers)
+  );
+  let template: TemplateWithInputs | undefined;
+  try {
+    if (heliconeHeaders?.promptHeaders?.promptId) {
+      template = parseJSXObject(model.providerRequest.json)?.templateWithInputs;
+    }
+  } catch {
+    template = undefined;
+  }
+  const loggable = await dbLoggableRequestFromAsyncLogModel({
+    requestWrapper: wrapper,
+    env,
+    asyncLogModel: model,
+    providerRequestHeaders: heliconeHeaders,
+    providerResponseHeaders: new Headers(model.providerResponse.headers),
+    provider: input.provider,
+    heliconeTemplate: template,
+    receivedAt: new Date(input.request.receivedAt),
+    countryCode: input.request.countryCode,
+  });
+  return await captureLog(loggable, input.auth, input.org, heliconeHeaders, "true");
 }

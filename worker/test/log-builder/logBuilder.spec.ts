@@ -158,3 +158,66 @@ describe("price", () => {
     expect(answer.holdError).toBe("Cost not supported for openai/no-such-model");
   });
 });
+
+describe("the manual logger (logAsync)", () => {
+  const envelope = {
+    providerRequest: {
+      url: "custom-model-nopath",
+      json: { model: "my-model", messages: [{ role: "user", content: "hi" }] },
+      meta: {
+        "Helicone-Request-Id": "5f0c0f6c-0c4b-4a43-9d8c-2f0d3e8f1a11",
+        "Helicone-Property-Source": "manual",
+      },
+    },
+    providerResponse: {
+      json: { id: "r1", choices: [{ message: { role: "assistant", content: "yo" } }] },
+      status: 200,
+      headers: { "content-type": "application/json" },
+    },
+    timing: {
+      startTime: { seconds: 1_765_500_000, milliseconds: 100 },
+      endTime: { seconds: 1_765_500_001, milliseconds: 600 },
+    },
+  };
+  const request = (body: unknown, headers: [string, string][] = [["authorization", KEY]]) => ({
+    url: "https://api.worker.helicone.ai/custom/v1/log",
+    method: "POST",
+    headers: [["content-type", "application/json"], ...headers] as [string, string][],
+    body: JSON.stringify(body),
+  });
+
+  it("answers the worker's refusals and the meta's request id", async () => {
+    const { checkAsyncLog } = await import("../../src/lib/experiential/logBuilder");
+    expect(await checkAsyncLog(request(envelope, []))).toEqual({
+      refusal: { status: 401, body: "Unauthorized" },
+    });
+    expect(await checkAsyncLog(request({ providerRequest: envelope.providerRequest }))).toEqual({
+      refusal: {
+        status: 400,
+        body: JSON.stringify({
+          error:
+            "One of the required fields is missing, providerRequest, providerResponse, or timing",
+        }),
+      },
+    });
+    expect(await checkAsyncLog(request(envelope))).toEqual({
+      requestId: "5f0c0f6c-0c4b-4a43-9d8c-2f0d3e8f1a11",
+      authError: null,
+    });
+  });
+
+  it("builds the log logAsync writes: the envelope as the request body, the given times", async () => {
+    const { buildAsyncHeliconeLog } = await import("../../src/lib/experiential/logBuilder");
+    const log = await buildAsyncHeliconeLog({
+      auth: { organizationId: "75b7aa3c-1a41-43e3-b770-c21ce045de46", heliconeApiKeyId: 42 },
+      org: { tier: "pro", percentLog: 100_000, freeLimitExceeded: null },
+      provider: "CUSTOM",
+      request: { ...request(envelope), receivedAt: "2026-12-12T00:00:00.000Z", countryCode: "DE" },
+    });
+    expect(log).not.toBeNull();
+    expect(log!.request_id).toBe("5f0c0f6c-0c4b-4a43-9d8c-2f0d3e8f1a11");
+    expect(log!.properties).toMatchObject({ source: "manual" });
+    expect(log!.country_code).toBe("DE");
+    expect(log!.provider).toBe("CUSTOM");
+  });
+});
