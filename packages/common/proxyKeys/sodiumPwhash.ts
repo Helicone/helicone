@@ -32,6 +32,50 @@ export type Argon2Function = (
   params: Argon2Params
 ) => Promise<Uint8Array>;
 
+/**
+ * At most `concurrency` hashes at a time; the rest wait in arrival order (none
+ * is refused). One Argon2 hash at pgsodium's parameters holds 64 MiB, so an
+ * unbounded burst under a CPU-throttled pod (slow hashes, overlapping
+ * requests) multiplies that by the number in flight and gets the process
+ * OOM-killed; bounded, the memory is `concurrency` x 64 MiB whatever the load.
+ */
+export function boundedArgon2(
+  inner: Argon2Function,
+  concurrency = 1
+): Argon2Function {
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    throw new Error("Argon2 concurrency must be a positive integer");
+  }
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  const release = () => {
+    active--;
+    const next = waiting.shift();
+    if (next) {
+      active++;
+      next();
+    }
+  };
+  return async (password, salt, params) => {
+    if (active < concurrency) {
+      active++;
+    } else {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    }
+    try {
+      return await inner(password, salt, params);
+    } finally {
+      release();
+    }
+  };
+}
+
+/** Parses a concurrency setting (env), falling back to 1 when unset or invalid. */
+export function argon2Concurrency(value: string | undefined): number {
+  const parsed = value === undefined ? NaN : Number(value);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 16 ? parsed : 1;
+}
+
 /** crypto_pwhash_STRBYTES: pgsodium returns the string NUL-padded to this. */
 export const PWHASH_STRBYTES = 128;
 const SALT_BYTES = 16;

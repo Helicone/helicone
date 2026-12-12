@@ -122,6 +122,13 @@ worker's `isExperientialPostgres(env)`):
   @noble/hashes in the worker (Workers cannot compile WASM from bytes; a verification
   costs a few seconds of CPU once per key per cache period). A key hashed by pgsodium
   verifies here and the reverse (tested against libsodium).
+  Parameters are pgsodium's `crypto_pwhash_str` defaults (argon2id, v=19, m=65536 KiB,
+  t=2, p=1, 16-byte salt, 32-byte hash); each hash or verification holds 64 MiB, so the
+  apps run at most `PROXY_KEY_HASH_CONCURRENCY` (default 1) at a time per process
+  (one per Worker isolate) and queue the rest: memory stays bounded under any burst and
+  no create or verification is refused. Verification runs on a cache miss of the
+  proxy-key lookup (jawn's bearer-proxy auth, jawn's vault proxy path when
+  `VAULT_ENABLED`, the worker's `getProviderKeyFromProxyCache`), not per request.
 - **Datasets.** After a dataset row's body is stored at its dataset key (the S3 copy,
   read back, or the ClickHouse fallback) and in `updateDatasetRequest`, jawn also sets
   `helicone_dataset_row.request_response_body` to that `{"request", "response"}`
