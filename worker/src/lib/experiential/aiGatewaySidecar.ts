@@ -14,10 +14,10 @@
  * Routes (JSON in, JSON out, except /map which streams):
  * - POST /ai-gateway/plan       parse the body and build the ordered attempts
  * - POST /ai-gateway/gate       one attempt's gates and the context_editing strip
- * - POST /ai-gateway/hold       a PTB attempt's worst-case cost (USD)
- * - POST /ai-gateway/cost       an attempt's actual cost (USD) from its raw answer
- *                               (ProxyForwarder's PTB settle; moves to the proxy
- *                               service's log builder /price once it serves it)
+ * - POST /ai-gateway/usage      an attempt's usage from its raw answer (Helicone's
+ *                               usage processor, as ProxyForwarder reads it before
+ *                               pricing; the price itself is the log builder's
+ *                               POST /v1/price)
  * - POST /ai-gateway/build      one attempt's provider URL, body and credential headers
  * - POST /ai-gateway/attempt-error  a provider's non-2xx answer as an AttemptError
  * - POST /ai-gateway/summarize  the all-attempts-failed status, message and code
@@ -31,7 +31,6 @@ import { AttemptBuilder } from "../ai-gateway/AttemptBuilder";
 import {
   buildProviderRequest,
   providerErrorToAttemptError,
-  worstCaseCostUsd,
 } from "../ai-gateway/providerRequest";
 import {
   gateGatewayAttempt,
@@ -41,7 +40,6 @@ import {
   summarizeGatewayErrors,
 } from "../ai-gateway/gatewayPure";
 import { Attempt, AttemptError, DisallowListEntry } from "../ai-gateway/types";
-import { gatewayAttemptCostUsd } from "../ai-gateway/attemptCost";
 import { getUsageProcessor } from "@helicone-package/cost/usage/getUsageProcessor";
 import { ProviderKey } from "../db/ProviderKeysStore";
 import type { ProviderKeysManager } from "../managers/ProviderKeysManager";
@@ -282,15 +280,6 @@ function gate(input: any): Response {
   return json(result);
 }
 
-/** POST /ai-gateway/hold: {endpoint} -> {worst_case_usd} or {error}. */
-function hold(input: any): Response {
-  const result = worstCaseCostUsd(input.endpoint as Endpoint);
-  if (isErr(result)) {
-    return json({ error: result.error });
-  }
-  return json({ worst_case_usd: result.data });
-}
-
 // The provider-token cache (Vertex OAuth access tokens) Helicone keeps in its
 // secure KV: here per process and in memory only, keyed as Helicone keys it,
 // honoring each token's own expiry.
@@ -391,21 +380,23 @@ async function build(input: any): Promise<Response> {
 }
 
 /**
- * POST /ai-gateway/cost: {provider, provider_model_id, raw_response,
- * is_stream} -> {cost_usd, usage} (null when Helicone prices nothing).
+ * POST /ai-gateway/usage: {provider, provider_model_id, raw_response,
+ * is_stream} -> {usage}: what the provider's answer used, read by Helicone's
+ * usage processor for the attempt's provider (null when it has none or the
+ * answer carries no usage). The log builder's POST /v1/price prices it.
  */
-async function cost(input: any): Promise<Response> {
+async function usage(input: any): Promise<Response> {
   const provider = input.provider as ModelProviderName;
-  const model = String(input.provider_model_id);
-  const raw = String(input.raw_response ?? "");
-  const isStream = input.is_stream === true;
-  const value = await gatewayAttemptCostUsd(provider, model, raw, isStream);
-  // The usage Helicone priced it from (the same processor), for the record.
   const processor = getUsageProcessor(provider);
-  const usage = processor
-    ? (await processor.parse({ responseBody: raw, isStream, model })).data
-    : null;
-  return json({ cost_usd: value ?? null, usage: usage ?? null });
+  if (!processor) {
+    return json({ usage: null });
+  }
+  const parsed = await processor.parse({
+    responseBody: String(input.raw_response ?? ""),
+    isStream: input.is_stream === true,
+    model: String(input.provider_model_id),
+  });
+  return json({ usage: parsed.data ?? null });
 }
 
 /** POST /ai-gateway/attempt-error: {endpoint, status, headers, body} -> AttemptError. */
@@ -508,10 +499,8 @@ export async function handleAiGatewaySidecar(
         return await plan(input);
       case "/ai-gateway/gate":
         return gate(input);
-      case "/ai-gateway/hold":
-        return hold(input);
-      case "/ai-gateway/cost":
-        return await cost(input);
+      case "/ai-gateway/usage":
+        return await usage(input);
       case "/ai-gateway/build":
         return await build(input);
       case "/ai-gateway/attempt-error":

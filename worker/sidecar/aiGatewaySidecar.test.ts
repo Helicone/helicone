@@ -279,30 +279,28 @@ test("summarize: errorForwarder's envelope bytes, param only for the caller", as
   assert.equal(answer.log_body, answer.body.replace(',"param":null', ""));
 });
 
-test("hold: the first tier's worst case; cost: the registry's price of the usage", async () => {
-  const attempt = (await plan("gpt-4o-mini", [key("house-oai", HOUSE, "openai")]))
-    .attempts[0];
-  const pricing = attempt.endpoint.pricing[0];
-  const hold = await call("/ai-gateway/hold", { endpoint: attempt.endpoint });
-  assert.equal(
-    hold.worst_case_usd,
-    attempt.endpoint.contextLength * pricing.input +
-      attempt.endpoint.maxCompletionTokens * pricing.output
-  );
+test("usage: Helicone's usage processor reads the provider's answer", async () => {
   const raw = JSON.stringify({
     id: "c",
     object: "chat.completion",
-    model: attempt.provider_model_id,
+    model: "gpt-4o-mini",
     choices: [],
     usage: { prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500 },
   });
-  const cost = await call("/ai-gateway/cost", {
+  const answer = await call("/ai-gateway/usage", {
     provider: "openai",
-    provider_model_id: attempt.provider_model_id,
+    provider_model_id: "gpt-4o-mini",
     raw_response: raw,
     is_stream: false,
   });
-  assert.ok(Math.abs(cost.cost_usd - (1000 * pricing.input + 500 * pricing.output)) < 1e-12);
+  assert.equal(answer.usage.input, 1000);
+  assert.equal(answer.usage.output, 500);
+  const none = await call("/ai-gateway/usage", {
+    provider: "no-such-provider",
+    provider_model_id: "x",
+    raw_response: raw,
+  });
+  assert.equal(none.usage, null);
 });
 
 test("map: an Anthropic answer becomes a chat completion", async () => {
