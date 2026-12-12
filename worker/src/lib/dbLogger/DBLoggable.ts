@@ -200,9 +200,17 @@ interface DBLoggableRequestFromAsyncLogModelProps {
   providerResponseHeaders: Headers;
   provider: Provider;
   heliconeTemplate?: TemplateWithInputs;
+  // When the log is built after the request (Experiential's durable log queue):
+  // the instant the request was received, and the caller's country. Absent, the
+  // worker's own clock and request.cf apply, as before.
+  receivedAt?: Date;
+  countryCode?: string | null;
 }
 
-function getResponseBodyFromJSON(json: Record<string, Json>): {
+function getResponseBodyFromJSON(
+  json: Record<string, Json>,
+  now: () => Date = () => new Date()
+): {
   body: string[];
   endTime: Date;
 } {
@@ -211,10 +219,10 @@ function getResponseBodyFromJSON(json: Record<string, Json>): {
     const streamedData = json.streamed_data as Json[];
     return {
       body: streamedData.map((d) => "data: " + JSON.stringify(d)),
-      endTime: new Date(),
+      endTime: now(),
     };
   }
-  return { body: [JSON.stringify(json)], endTime: new Date() };
+  return { body: [JSON.stringify(json)], endTime: now() };
 }
 
 export async function dbLoggableRequestFromAsyncLogModel(
@@ -228,7 +236,10 @@ export async function dbLoggableRequestFromAsyncLogModel(
     providerResponseHeaders,
     provider,
     heliconeTemplate,
+    receivedAt,
+    countryCode,
   } = props;
+  const now = () => (receivedAt ? new Date(receivedAt.getTime()) : new Date());
 
   return new DBLoggable({
     request: {
@@ -253,7 +264,7 @@ export async function dbLoggableRequestFromAsyncLogModel(
             asyncLogModel.timing.startTime.seconds * 1000 +
               asyncLogModel.timing.startTime.milliseconds
           )
-        : new Date(),
+        : now(),
       body: JSON.stringify(asyncLogModel.providerRequest.json),
 
       unsafeGetBodyText: async () =>
@@ -269,7 +280,10 @@ export async function dbLoggableRequestFromAsyncLogModel(
       threat: null,
       flaggedForModeration: null,
       request_ip: null,
-      country_code: (requestWrapper.cf?.country as string) ?? null,
+      country_code:
+        countryCode !== undefined
+          ? countryCode
+          : ((requestWrapper.cf?.country as string) ?? null),
       heliconeTemplate: heliconeTemplate ?? undefined,
       requestReferrer: requestWrapper.requestReferrer ?? null,
     },
@@ -279,10 +293,10 @@ export async function dbLoggableRequestFromAsyncLogModel(
         if (asyncLogModel.providerResponse.textBody) {
           return {
             body: [asyncLogModel.providerResponse.textBody],
-            endTime: new Date(),
+            endTime: now(),
           };
         }
-        return getResponseBodyFromJSON(asyncLogModel.providerResponse.json);
+        return getResponseBodyFromJSON(asyncLogModel.providerResponse.json, now);
       },
       responseHeaders: providerResponseHeaders,
       status: async () => asyncLogModel.providerResponse.status,
@@ -295,13 +309,13 @@ export async function dbLoggableRequestFromAsyncLogModel(
             asyncLogModel.timing.startTime.seconds * 1000 +
               asyncLogModel.timing.startTime.milliseconds
           )
-        : new Date(),
+        : now(),
       endTime: asyncLogModel.timing
         ? new Date(
             asyncLogModel.timing.endTime.seconds * 1000 +
               asyncLogModel.timing.endTime.milliseconds
           )
-        : new Date(new Date().getTime() + 1000),
+        : new Date(now().getTime() + 1000),
       timeToFirstToken: async () =>
         asyncLogModel.timing
           ? (Number(asyncLogModel.timing.timeToFirstToken) ?? null)
@@ -1026,7 +1040,10 @@ export class DBLoggable {
       consumer_message:
         facts.forConsumer && !sampledOut ? consumerMessage(message) : undefined,
     };
-    const outcome = await deliverLog(experiential.env, log);
+    const outcome = await (experiential.deliver ?? deliverLog)(
+      experiential.env,
+      log
+    );
     if (outcome === "lost" || outcome === "permanent") {
       console.error(`Experiential log ${request.id} not delivered: ${outcome}`);
     }
