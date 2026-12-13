@@ -3146,6 +3146,35 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
         "*",
       ],
     },
+    "llama-3.1-8b-instruct:coreweave": {
+      "context": 131072,
+      "crossRegion": false,
+      "maxTokens": 131072,
+      "modelId": "meta-llama/Llama-3.1-8B-Instruct",
+      "parameters": [
+        "frequency_penalty",
+        "logit_bias",
+        "logprobs",
+        "max_completion_tokens",
+        "max_tokens",
+        "n",
+        "presence_penalty",
+        "response_format",
+        "seed",
+        "stop",
+        "stream",
+        "temperature",
+        "tool_choice",
+        "tools",
+        "top_logprobs",
+        "top_p",
+      ],
+      "provider": "coreweave",
+      "ptbEnabled": false,
+      "regions": [
+        "*",
+      ],
+    },
     "llama-3.1-8b-instruct:deepinfra": {
       "context": 131072,
       "crossRegion": false,
@@ -6362,6 +6391,35 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
         "*",
       ],
     },
+    "gpt-oss-20b:coreweave": {
+      "context": 131072,
+      "crossRegion": false,
+      "maxTokens": 131072,
+      "modelId": "openai/gpt-oss-20b",
+      "parameters": [
+        "frequency_penalty",
+        "logit_bias",
+        "logprobs",
+        "max_completion_tokens",
+        "max_tokens",
+        "n",
+        "presence_penalty",
+        "response_format",
+        "seed",
+        "stop",
+        "stream",
+        "temperature",
+        "tool_choice",
+        "tools",
+        "top_logprobs",
+        "top_p",
+      ],
+      "provider": "coreweave",
+      "ptbEnabled": false,
+      "regions": [
+        "*",
+      ],
+    },
     "gpt-oss-20b:groq": {
       "context": 131072,
       "crossRegion": false,
@@ -7499,6 +7557,7 @@ exports[`Registry Snapshots model coverage snapshot 1`] = `
     "novita",
   ],
   "meta/llama": [
+    "coreweave",
     "deepinfra",
     "deepinfra",
     "deepinfra",
@@ -7686,6 +7745,7 @@ exports[`Registry Snapshots model coverage snapshot 1`] = `
   "openai/oss": [
     "baseten",
     "cerebras",
+    "coreweave",
     "deepinfra",
     "groq",
     "groq",
@@ -9285,6 +9345,13 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
     ],
   },
   "meta/llama": {
+    "coreweave": [
+      {
+        "input": 2.2e-7,
+        "output": 2.2e-7,
+        "threshold": 0,
+      },
+    ],
     "deepinfra": [
       {
         "input": 3e-8,
@@ -9830,6 +9897,13 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
       {
         "input": 3.5e-7,
         "output": 7.5e-7,
+        "threshold": 0,
+      },
+    ],
+    "coreweave": [
+      {
+        "input": 3e-8,
+        "output": 1.3e-7,
         "threshold": 0,
       },
     ],
@@ -10520,6 +10594,7 @@ exports[`Registry Snapshots verify registry state 1`] = `
     {
       "model": "gpt-oss-20b",
       "providers": [
+        "coreweave",
         "groq",
         "novita",
         "openrouter",
@@ -10636,6 +10711,7 @@ exports[`Registry Snapshots verify registry state 1`] = `
     {
       "model": "llama-3.1-8b-instruct",
       "providers": [
+        "coreweave",
         "deepinfra",
         "novita",
       ],
@@ -10874,6 +10950,10 @@ exports[`Registry Snapshots verify registry state 1`] = `
       "provider": "chutes",
     },
     {
+      "modelCount": 2,
+      "provider": "coreweave",
+    },
+    {
       "modelCount": 19,
       "provider": "deepinfra",
     },
@@ -11049,9 +11129,9 @@ exports[`Registry Snapshots verify registry state 1`] = `
     "claude-3.5-haiku:anthropic:*",
   ],
   "totalArchivedConfigs": 0,
-  "totalEndpoints": 329,
-  "totalModelProviderConfigs": 329,
+  "totalEndpoints": 331,
+  "totalModelProviderConfigs": 331,
   "totalModelsWithPtb": 108,
-  "totalProviders": 21,
+  "totalProviders": 22,
 }
 `;

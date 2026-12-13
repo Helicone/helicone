@@ -5,6 +5,7 @@ import { BedrockProvider } from "./bedrock";
 import { CanopyWaveProvider } from "./canopywave";
 import { CerebrasProvider } from "./cerebras";
 import { ChutesProvider } from "./chutes";
+import { CoreWeaveProvider } from "./coreweave";
 import { DeepInfraProvider } from "./deepinfra";
 import { DeepSeekProvider } from "./deepseek";
 import { FireworksProvider } from "./fireworks";
@@ -29,6 +30,7 @@ export const providers = {
   canopywave: new CanopyWaveProvider(),
   cerebras: new CerebrasProvider(),
   chutes: new ChutesProvider(),
+  coreweave: new CoreWeaveProvider(),
   deepinfra: new DeepInfraProvider(),
   deepseek: new DeepSeekProvider(),
   fireworks: new FireworksProvider(),

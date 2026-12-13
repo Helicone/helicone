@@ -245,6 +245,18 @@ export const providers: Provider[] = [
     relevanceScore: 7,
   },
   {
+    id: "coreweave",
+    name: "CoreWeave",
+    logoUrl: "/assets/home/providers/coreweave.png",
+    description:
+      "Use your Forge API key to run open-weight models on CoreWeave’s GPU infrastructure.",
+    docsUrl:
+      "https://docs.coreweave.com/products/inference/serverless/api-reference",
+    apiKeyLabel: "CoreWeave Forge API Key",
+    apiKeyPlaceholder: "...",
+    relevanceScore: 5,
+  },
+  {
     id: "nebius",
     name: "Nebius Token Factory",
     logoUrl: "/assets/home/providers/nebius.webp",

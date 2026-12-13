@@ -19,6 +19,7 @@ export function getUsageProcessor(
     case "baseten":
     case "canopywave":
     case "chutes":
+    case "coreweave":
     case "deepinfra":
     case "helicone":
     case "mistral":
