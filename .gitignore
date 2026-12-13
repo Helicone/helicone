@@ -65,3 +65,4 @@ supabase/seed.private.sql
 
 
 ignored/
+.claude/settings.local.json

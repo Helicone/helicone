@@ -2033,6 +2033,48 @@
   resolved "https://registry.npmjs.org/@floating-ui/utils/-/utils-0.2.10.tgz"
   integrity sha512-aGTxbpbg8/b5JfU1HXSrbH3wXZuLPJcNEcZQFMxLs3oSzgtVu6nFPkbbGGUvBcUjKV2YyB9Wxxabo+HEH9tcRQ==
 
+"@gglint/cli-darwin-arm64@0.6.0":
+  version "0.6.0"
+  resolved "https://registry.yarnpkg.com/@gglint/cli-darwin-arm64/-/cli-darwin-arm64-0.6.0.tgz#564ade624358ff239886fd52e71cc8ab51da9438"
+  integrity sha512-uITiGlkta5yogcAgoJk5idsHbyVKNQ9hy8C4qk/an4UaXy2HE2nh+ExWAonTkai9q74ljcU/sqELPJc9hkI8ow==
+
+"@gglint/cli-darwin-x64@0.6.0":
+  version "0.6.0"
+  resolved "https://registry.yarnpkg.com/@gglint/cli-darwin-x64/-/cli-darwin-x64-0.6.0.tgz#bc16292a41dbd4148d843db19380f5367a40b9c4"
+  integrity sha512-FIYL1j7E+6qw5k3u9s/Cmu4mTjva3kb2t2EZe9ZJ4DqRrxblsl5sYhzXHvIySHAAR7FaivqQ61AEj1rPFZvBkg==
+
+"@gglint/cli-linux-arm64@0.6.0":
+  version "0.6.0"
+  resolved "https://registry.yarnpkg.com/@gglint/cli-linux-arm64/-/cli-linux-arm64-0.6.0.tgz#dad1422c4835d16454fde5cff09613fece7cf271"
+  integrity sha512-ZGlWvHM2hIBm4ICkRT0aWJqqE92DNZL4u8LbJ/AR+1QvI5WH/F/lhb2fMDI5kSLC5NA1kQz/5a6hIaeguY29pw==
+
+"@gglint/cli-linux-x64@0.6.0":
+  version "0.6.0"
+  resolved "https://registry.yarnpkg.com/@gglint/cli-linux-x64/-/cli-linux-x64-0.6.0.tgz#a81847896f51299e8b27e2ab4631662a249f1bc4"
+  integrity sha512-y1yo1xeSOPLinkIrV6HLxAZFBfu8Zo+z2dSE97doIXwePrBdcN/966ycwBE06lzmM2wc3k8e9snHf2uEY6NoNA==
+
+"@gglint/cli-win32-arm64@0.6.0":
+  version "0.6.0"
+  resolved "https://registry.yarnpkg.com/@gglint/cli-win32-arm64/-/cli-win32-arm64-0.6.0.tgz#e67b437732b743ee46ea81139934beee8bf84dd0"
+  integrity sha512-9Zq2qMyInYwZXrhB3nnF/PStip/XVk99E/StiQ08wsl8M9B33ImW8khl7ok0FZtaX05dmeqKUfo/f263JGExfQ==
+
+"@gglint/cli-win32-x64@0.6.0":
+  version "0.6.0"
+  resolved "https://registry.yarnpkg.com/@gglint/cli-win32-x64/-/cli-win32-x64-0.6.0.tgz#d8ab05ad9612ee9bbe73ee6be7ae7719f8e7ba94"
+  integrity sha512-tbRXOjEh1PRxQyj9su3tIn5xsgFHHyfoDBhikfHUv7gouUtgl6OOTgaD6zi8RjVR1quAx6+5/uL9pOdf60t7Fw==
+
+"@gglint/cli@^0.6.0":
+  version "0.6.0"
+  resolved "https://registry.yarnpkg.com/@gglint/cli/-/cli-0.6.0.tgz#02980592aebd4b6fa71f5991140a7396fc8e5cc4"
+  integrity sha512-+4xYJS2x/R44Li/hVUQx5mlSV00vTTlPv6/drjf0lHGBH7miZcQvQKkT3FZRag3pqgBrNelfTQY+wBlcQLAzhQ==
+  optionalDependencies:
+    "@gglint/cli-darwin-arm64" "0.6.0"
+    "@gglint/cli-darwin-x64" "0.6.0"
+    "@gglint/cli-linux-arm64" "0.6.0"
+    "@gglint/cli-linux-x64" "0.6.0"
+    "@gglint/cli-win32-arm64" "0.6.0"
+    "@gglint/cli-win32-x64" "0.6.0"
+
 "@hapi/accept@^6.0.3":
   version "6.0.3"
   resolved "https://registry.yarnpkg.com/@hapi/accept/-/accept-6.0.3.tgz#eef0800a4f89cd969da8e5d0311dc877c37279ab"
