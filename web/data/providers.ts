@@ -285,6 +285,17 @@ export const providers: Provider[] = [
     relevanceScore: 1,
     publiclyVisible: false,
   },
+  {
+    id: "cayman-ai",
+    name: "Cayman AI",
+    logoUrl: "/assets/providers/cayman-ai.svg",
+    description: "Configure your Cayman AI API key for OpenAI-compatible inference",
+    docsUrl: "https://willdebonaire.github.io/cayman-ai-site/",
+    apiKeyLabel: "Cayman AI API Key",
+    apiKeyPlaceholder: "sk-...",
+    relevanceScore: 2,
+    publiclyVisible: true,
+  },
 ];
 
 // Mock recently used providers - in a real app, this would come from user data

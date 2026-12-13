@@ -25,6 +25,7 @@ export const PROVIDER_PRIORITIES: Record<ModelProviderName, number> = {
   baseten: 4,
   bedrock: 4,
   canopywave: 4,
+  "cayman-ai": 4,
   cerebras: 4,
   chutes: 4,
   deepinfra: 4,
