@@ -20,14 +20,18 @@ import {
 } from "../../auth/types";
 import { err, ok, Result } from "../../result";
 import { authenticateBearer } from "./common";
+import { discardBrokenClients } from "../../../../../../../packages/common/postgres/brokenConnection";
 
 export const betterAuthClient = betterAuth({
-  database: new Pool({
-    connectionString: SecretManager.getSecret(
-      "SUPABASE_DATABASE_URL", // TODO remove supabase URL eventually
-      "DATABASE_URL"
-    ),
-  }),
+  // A client whose query timed out or whose connection failed is never reused.
+  database: discardBrokenClients(
+    new Pool({
+      connectionString: SecretManager.getSecret(
+        "SUPABASE_DATABASE_URL", // TODO remove supabase URL eventually
+        "DATABASE_URL"
+      ),
+    })
+  ),
   emailAndPassword: {
     enabled: true,
     autoSignIn: false,

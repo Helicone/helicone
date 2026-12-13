@@ -1,6 +1,7 @@
 import pgPromise from "pg-promise";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
 import { transactionScope } from "./transactionScope";
+import { discardBrokenClients } from "../../../../../../packages/common/postgres/brokenConnection";
 
 export const HELICONE_PGP = pgPromise();
 
@@ -35,6 +36,11 @@ const POOL = HELICONE_PGP({
         }
       : undefined,
 });
+
+// A client whose query timed out or whose connection failed is never reused:
+// pg-promise releases through pg-pool, which removes a client marked not
+// queryable (packages/common/postgres/brokenConnection.ts).
+discardBrokenClients(POOL.$pool);
 
 /**
  * Methods that check a connection out of the pool. Inside a `runInMode`

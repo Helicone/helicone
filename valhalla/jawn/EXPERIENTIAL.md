@@ -279,6 +279,23 @@ and keep each queue's visibility timeout above 60 s.
 checks that every sent event is delivered, exactly once after merging by request id;
 `managers/__tests__/LogManager.experientialConsumer.test.ts` covers the awaiting.
 
+## A timed-out Postgres client is never reused (packages/common/postgres/brokenConnection.ts)
+
+node-postgres rejects a query after `query_timeout` ("Query read timeout") but leaves the
+client connected, and pg-pool (and pg-promise, which releases through it) hands it out
+again: after the pooler's backend restarted, jawn kept sending into the same half-open
+sockets (2026-12-13 05:12-05:40Z). Every pool now runs `discardBrokenClients`: on a
+query timeout or a connection-level failure (`Connection terminated`, ECONNRESET, EPIPE,
+ETIMEDOUT, SQLSTATE class 08, 57P01-57P03) the socket is destroyed and the client marked
+not queryable, so pg-pool removes it on release and opens a fresh one. A statement's own
+error (a constraint, a missing relation, `statement_timeout`'s 57014) keeps the client.
+Applied to jawn's `HELICONE_DB` (pgpClient.ts, its `$pool`), jawn's and web's Better Auth
+pools and jawn's legacy Aurora pool, in every mode, Helicone's included. web's per-call
+clients (lib/api/db/dbExecute.ts) send no ROLLBACK into a broken connection and destroy
+its socket instead of waiting on a graceful end. `packages/__tests__/brokenConnection.test.ts`
+covers pg-pool and pg-promise (a timed-out client is not handed out again; a statement
+error keeps it).
+
 ## Availability (zero interruption)
 
 One replica fails every dashboard read while it restarts (measured: 100% for 39 s

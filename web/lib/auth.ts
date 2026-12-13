@@ -2,6 +2,7 @@ import { betterAuth } from "better-auth";
 import { customSession } from "better-auth/plugins";
 import { getUser } from "@/packages/common/toImplement/server/useBetterAuthClient";
 import { Pool } from "pg";
+import { discardBrokenClients } from "@helicone-package/common/postgres/brokenConnection";
 import nodemailer from "nodemailer";
 import { logger } from "@/lib/telemetry/logger";
 
@@ -32,9 +33,12 @@ const transporter = nodemailer.createTransport({
 });
 
 export const auth = betterAuth({
-  database: new Pool({
-    connectionString: process.env.DATABASE_URL,
-  }),
+  // A client whose query timed out or whose connection failed is never reused.
+  database: discardBrokenClients(
+    new Pool({
+      connectionString: process.env.DATABASE_URL,
+    }),
+  ),
   emailAndPassword: {
     enabled: true,
     autoSignIn: false,

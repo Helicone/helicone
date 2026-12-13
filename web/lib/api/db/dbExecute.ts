@@ -22,6 +22,11 @@ import {
   isPoolerLoginFailure,
   modeGuardSql,
 } from "@helicone-package/common/postgres/poolerMode";
+import {
+  DiscardableClient,
+  destroyClient,
+  isBrokenConnectionError,
+} from "@helicone-package/common/postgres/brokenConnection";
 
 export function paramsToValues(params: (number | string | boolean | Date)[]) {
   return params
@@ -149,7 +154,7 @@ export async function dbExecute<T>(
 
       return { data: result.rows, error: null };
     } catch (err) {
-      await client.end().catch(() => undefined);
+      await closeClient(client, err);
       // Behind the switch pooler a statement refused before it ran (PgBouncer's
       // cached login failure right after a resume) is sent once more.
       if (attempt === 1 && isPoolerPostgres() && isPoolerLoginFailure(err)) {
@@ -178,6 +183,19 @@ function pgErrorFields(err: unknown): {
     errorMessage: err instanceof Error ? err.message : undefined,
     sqlstate: (err as { code?: string } | null)?.code,
   };
+}
+
+/**
+ * Ends a failed query's client. After a query timeout or a connection-level
+ * failure the socket may be half open: it is destroyed rather than ended
+ * (a graceful end would wait on the dead connection), so nothing is sent into
+ * it again (packages/common/postgres/brokenConnection.ts).
+ */
+async function closeClient(client: Client, err: unknown): Promise<void> {
+  if (isBrokenConnectionError(err)) {
+    destroyClient(client as unknown as DiscardableClient);
+  }
+  await client.end().catch(() => undefined);
 }
 
 /** Above the switch's pause bound: a query that waits out a switch is not failed. */
@@ -253,8 +271,10 @@ export async function dbExecuteInMode<T>(
       await client.end();
       return { data: result.rows, error: null };
     } catch (err) {
-      await client.query("ROLLBACK").catch(() => undefined);
-      await client.end().catch(() => undefined);
+      if (!isBrokenConnectionError(err)) {
+        await client.query("ROLLBACK").catch(() => undefined);
+      }
+      await closeClient(client, err);
       if (
         (isModeMismatchError(err) || isPoolerLoginFailure(err)) &&
         attempt < MODE_ATTEMPTS

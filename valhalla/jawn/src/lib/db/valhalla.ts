@@ -1,4 +1,8 @@
 import { Pool, QueryResult, PoolClient } from "pg";
+import {
+  discardBrokenClients,
+  isBrokenConnectionError,
+} from "../../../../../packages/common/postgres/brokenConnection";
 import { getEnvironment } from "../environment/get";
 import { PromiseGenericResult, err, ok } from "../../packages/common/result";
 import {
@@ -82,6 +86,7 @@ class ValhallaDB implements IValhallaDB {
             },
     });
 
+    discardBrokenClients(this.pool);
     this.pool.on("error", (err, client) => {
       try {
         console.error(
@@ -119,7 +124,8 @@ class ValhallaDB implements IValhallaDB {
       return ok(result);
     } catch (thrownErr) {
       console.error("Error in query", query);
-      client.release();
+      // A timed-out or broken client is destroyed, never pooled again.
+      client.release(isBrokenConnectionError(thrownErr) ? (thrownErr as Error) : undefined);
       return err(JSON.stringify(thrownErr));
     }
   }
