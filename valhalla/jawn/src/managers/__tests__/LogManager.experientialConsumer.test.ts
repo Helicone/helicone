@@ -214,7 +214,7 @@ describe("side effects on Experiential's consumer", () => {
     const options = (name: string) => record.built.find((b) => b.name === name)?.options;
     expect(options("PostHogHandler")).toEqual({ awaitDelivery: true });
     expect(options("SegmentLogHandler")).toEqual({ stableMessageIds: true });
-    expect(options("WebhookHandler")).toEqual({ waitForLogging: false });
+    expect(options("WebhookHandler")).toEqual({ waitForLogging: false, deferDelivery: false });
   });
 
   it("leaves the message for redelivery when one does not finish in time", async () => {
@@ -253,7 +253,7 @@ describe("side effects on Experiential's consumer", () => {
     expect(outcome.failed).toEqual([]);
     const options = (name: string) => record.built.find((b) => b.name === name)?.options;
     expect(options("PostHogHandler")).toEqual({ awaitDelivery: false });
-    expect(options("WebhookHandler")).toEqual({ waitForLogging: true });
+    expect(options("WebhookHandler")).toEqual({ waitForLogging: true, deferDelivery: false });
   });
 
   it("a side effect with no answer from its destination brings the message back", async () => {
@@ -355,7 +355,17 @@ describe("side effects on Helicone's SQS consumer (awaitSideEffects)", () => {
     expect(options("SegmentLogHandler")).toEqual({ stableMessageIds: true });
     // Helicone's own chain otherwise: it authenticates, and webhooks wait for the log.
     expect(record.built.some((b) => b.name === "AuthenticationHandler")).toBe(true);
-    expect(options("WebhookHandler")).toEqual({ waitForLogging: true });
+    expect(options("WebhookHandler")).toEqual({ waitForLogging: true, deferDelivery: false });
+  });
+
+  it("with deferWebhooks the webhooks are prepared, not sent: the consumer sends them after the wait", async () => {
+    record.built = [];
+    const outcome = await new LogManager().processLogEntries([message("req-a")], {}, {
+      awaitSideEffects: { deferWebhooks: true },
+    });
+    expect(outcome.failed).toEqual([]);
+    const options = (name: string) => record.built.find((b) => b.name === name)?.options;
+    expect(options("WebhookHandler")).toEqual({ waitForLogging: true, deferDelivery: true });
   });
 
   it("a side effect that failed leaves the batch for redelivery", async () => {

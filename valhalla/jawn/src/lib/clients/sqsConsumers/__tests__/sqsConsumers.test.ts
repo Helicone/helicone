@@ -5,6 +5,7 @@ jest.mock("../../../../utils/settings", () => ({
   SettingsManager: jest.fn().mockImplementation(() => ({ getSetting: async () => undefined })),
 }));
 
+import { DeferredWebhooks } from "../deferredWebhooks";
 import {
   QueueDeps,
   consumerStop,
@@ -49,6 +50,17 @@ class FakeQueue implements QueueDeps {
       if (this.messages.get(id)?.receipt === Number(receipt)) {
         this.messages.delete(id);
         this.deleted.push(id);
+      }
+    }
+  };
+  extended: string[] = [];
+  extend = async (messages: SQSMessage[], seconds: number): Promise<void> => {
+    for (const msg of messages) {
+      const [id, receipt] = (msg.ReceiptHandle ?? "").split("#");
+      const m = this.messages.get(id);
+      if (m && m.receipt === Number(receipt)) {
+        m.visibleAt = Date.now() + seconds * 1000;
+        this.extended.push(id);
       }
     }
   };
@@ -281,9 +293,125 @@ describe("Helicone's SQS consumer keeps receiving while batches await their side
     expect(deliveries.length - new Set(deliveries).size).toBe(2); // the dead batches' delivered part, same ids
   });
 
-  test("SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: 32 by default, 1 to 256", () => {
-    expect(maxInFlightBatches({} as NodeJS.ProcessEnv)).toBe(32);
+  test("SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: 4 by default, 1 to 256", () => {
+    expect(maxInFlightBatches({} as NodeJS.ProcessEnv)).toBe(4);
     expect(maxInFlightBatches({ SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: "4" } as NodeJS.ProcessEnv)).toBe(4);
     expect(() => maxInFlightBatches({ SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: "0" } as NodeJS.ProcessEnv)).toThrow();
+  });
+});
+
+describe("webhooks wait out Helicone's 30 s without holding a processing slot", () => {
+  const prepared = (id: string) => ({
+    requestId: id,
+    prepared: { destination: "https://hooks.example.com/h", body: JSON.stringify({ request_id: id }), headers: {} },
+  });
+
+  test("one slot, 20 batches with webhooks: about one wait in total, each deleted after its webhooks", async () => {
+    const queue = new FakeQueue(60_000);
+    const ids = Array.from({ length: 40 }, (_, i) => `r${i}`);
+    ids.forEach((id) => queue.send(id));
+    const sentAt = new Map<string, number>();
+    const processedAt = new Map<string, number>();
+    const deferred = new DeferredWebhooks(queue, {
+      maxBytes: 64 * 1024 * 1024,
+      maxMessages: 10_000,
+      waitMs: 100,
+      deliver: async (p) => {
+        sentAt.set(JSON.parse(p.body).request_id, Date.now());
+        return { message: "ok", outcome: { status: "delivered" } };
+      },
+    });
+    const started = Date.now();
+    const loop = pipelinedConsume({
+      queueUrl: "fake",
+      sizeSetting: "sqs:request-response-logs",
+      queue,
+      countOf: async () => 2,
+      idleMs: 5,
+      maxInFlight: 1,
+      deferred,
+      process: async (messages) => {
+        const batchIds = messages.map((m) => JSON.parse(m.Body ?? "{}").id);
+        batchIds.forEach((id: string) => processedAt.set(id, Date.now()));
+        return { finished: true, deferredWebhooks: batchIds.map(prepared) };
+      },
+    });
+    const deadline = Date.now() + 5000;
+    while (queue.size > 0 && Date.now() < deadline) await tick(5);
+    requestStop(Date.now() + 60_000);
+    await loop;
+    expect(queue.size).toBe(0);
+    expect([...sentAt.keys()].sort()).toEqual([...ids].sort());
+    for (const id of ids) {
+      expect(sentAt.get(id)! - processedAt.get(id)!).toBeGreaterThanOrEqual(95); // the wait is kept
+    }
+    expect(Date.now() - started).toBeLessThan(1000); // not 20 x 100 ms
+    expect(queue.extended.length).toBe(40); // visibility extended through the wait
+  });
+
+  test("a webhook that got no answer leaves its batch for redelivery", async () => {
+    const queue = new FakeQueue(60_000);
+    queue.send("r1");
+    const [message] = await queue.pull(1);
+    const deferred = new DeferredWebhooks(queue, {
+      maxBytes: 1024 * 1024,
+      maxMessages: 100,
+      waitMs: 5,
+      deliver: async () => ({ message: "timeout", outcome: { status: "retry", detail: "timeout" } }),
+    });
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    await deferred.add({ messages: [message], webhooks: [prepared("r1")] });
+    expect(queue.deleted).toEqual([]);
+    expect(deferred.held()).toEqual({ bytes: 0, messages: 0, batches: 0 });
+  });
+
+  test("the budget: a full scheduler takes no new batch until one settles", async () => {
+    const queue = new FakeQueue(60_000);
+    ["a", "b"].forEach((id) => queue.send(id));
+    const [a, b] = await queue.pull(2);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (release = r));
+    const deferred = new DeferredWebhooks(queue, {
+      maxBytes: 1, // any batch fills it
+      maxMessages: 100,
+      waitMs: 0,
+      deliver: async () => {
+        await gate;
+        return { message: "ok", outcome: { status: "delivered" } };
+      },
+    });
+    expect(deferred.hasRoom()).toBe(true); // an empty scheduler always takes one
+    const first = deferred.add({ messages: [a], webhooks: [prepared("a")] });
+    expect(deferred.hasRoom()).toBe(false);
+    let roomed = false;
+    const room = deferred.waitForRoom().then(() => (roomed = true));
+    await tick(10);
+    expect(roomed).toBe(false);
+    release();
+    await first;
+    await room;
+    expect(deferred.hasRoom()).toBe(true);
+    await deferred.add({ messages: [b], webhooks: [prepared("b")] });
+    expect(queue.deleted.sort()).toEqual(["a", "b"]);
+  });
+
+  test("a stop waits for the held batches, then hands back any still unsent", async () => {
+    const queue = new FakeQueue(60_000);
+    ["fast", "slow"].forEach((id) => queue.send(id));
+    const [fast, slow] = await queue.pull(2);
+    const deferred = new DeferredWebhooks(queue, {
+      maxBytes: 1024 * 1024,
+      maxMessages: 100,
+      waitMs: 0,
+      deliver: async (p) => {
+        if (JSON.parse(p.body).request_id === "slow") await never;
+        return { message: "ok", outcome: { status: "delivered" } };
+      },
+    });
+    void deferred.add({ messages: [fast], webhooks: [prepared("fast")] });
+    void deferred.add({ messages: [slow], webhooks: [prepared("slow")] });
+    await deferred.drain(Date.now() + 50);
+    expect(queue.deleted).toEqual(["fast"]);
+    expect(queue.released).toEqual(["slow"]);
   });
 });

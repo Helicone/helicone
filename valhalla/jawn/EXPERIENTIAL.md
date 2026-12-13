@@ -262,11 +262,20 @@ buffer included, was lost after its message was already deleted. Now:
   is deleted only after they finished, and an unfinished batch is left for redelivery
   (at least once; receivers merge copies by those ids). The async-log routes and the
   Kafka consumer keep Helicone's best-effort behavior;
-- each consumer thread keeps receiving while earlier batches await their side effects
-  (`SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES`, 32 per thread), and deletes each batch when its
-  own side effects finished. Helicone's webhook waits 30 s for the log to be queryable
-  before it sends; awaiting that one batch at a time held a thread 30 s per batch (about
-  20 messages a minute, the cd2 rehearsal), so the batches now overlap;
+- each consumer thread keeps receiving while earlier batches are processed
+  (`SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES`, 4 per thread: handlers, PostHog, Lytix, Segment).
+  Helicone's webhook waits 30 s after the log is stored (the receiver must be able to
+  query it); that wait no longer holds a slot or the log. A processed batch hands its
+  webhooks over prepared (body truncated to Helicone's 10 KB per side and signed: a few
+  KB each) to `DeferredWebhooks` (lib/clients/sqsConsumers/deferredWebhooks.ts), which
+  extends the messages' visibility, sends the webhooks 30 s later and only then deletes
+  the messages; a webhook with no answer leaves its batch for redelivery. What it holds
+  is bounded by `SQS_CONSUMER_DEFERRED_MAX_MB` (64 per thread) and
+  `SQS_CONSUMER_DEFERRED_MAX_MESSAGES` (20,000); a full scheduler stops the thread's
+  receives until a batch settles. (Awaiting the wait inside each batch held a thread 30 s
+  per batch, about 20 messages a minute in the cd2 rehearsal, and kept every held log's
+  bodies in memory.) At a stop the scheduler waits for its batches until the deadline
+  and hands back any still unsent;
 - on `SIGTERM` the main thread sends every consumer thread a stop: no new receive, the
   batch in hand finishes, and one whose side effects could not finish before the
   deadline does not start them and is handed back at once (visibility 0). The bound is

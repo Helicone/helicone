@@ -238,7 +238,7 @@ function isBlockedHostname(host: string): boolean {
  * separately by resolveWebhookDestination.
  */
 export function validateWebhookDestination(
-  destination: unknown
+  destination: unknown,
 ): string | null {
   if (!destination || typeof destination !== "string") {
     return "Invalid destination URL";
@@ -273,14 +273,15 @@ export type ResolvedWebhookTarget = {
 
 export type LookupAllFn = (
   hostname: string,
-  options: { all: true; verbatim?: boolean }
+  options: { all: true; verbatim?: boolean },
 ) => Promise<Array<{ address: string; family: number }>>;
 
 const defaultLookupAll: LookupAllFn = (hostname, options) =>
   dns.promises.lookup(hostname, options);
 
 /** The destination's hostname did not resolve (transient: retried on Experiential's consumer). */
-export const DESTINATION_UNRESOLVED = "Destination hostname could not be resolved";
+export const DESTINATION_UNRESOLVED =
+  "Destination hostname could not be resolved";
 
 /**
  * Validates the destination and resolves its hostname. Fails if the hostname
@@ -289,7 +290,7 @@ export const DESTINATION_UNRESOLVED = "Destination hostname could not be resolve
  */
 export async function resolveWebhookDestination(
   destination: unknown,
-  lookupAll: LookupAllFn = defaultLookupAll
+  lookupAll: LookupAllFn = defaultLookupAll,
 ): Promise<Result<ResolvedWebhookTarget, string>> {
   const syntaxError = validateWebhookDestination(destination);
   if (syntaxError) {
@@ -344,7 +345,7 @@ export type WebhookDeliveryResult =
 
 /** Only 2xx counts as delivered; 3xx is never followed. */
 export function classifyWebhookStatus(
-  status: number
+  status: number,
 ): "delivered" | "redirect" | "http_error" {
   if (status >= 200 && status < 300) return "delivered";
   if (status >= 300 && status < 400) return "redirect";
@@ -364,7 +365,7 @@ export async function deliverWebhook(
   body: string,
   headers: Record<string, string>,
   timeoutMs: number,
-  lookupAll: LookupAllFn = defaultLookupAll
+  lookupAll: LookupAllFn = defaultLookupAll,
 ): Promise<WebhookDeliveryResult> {
   const resolved = await resolveWebhookDestination(destination, lookupAll);
   if (resolved.error || !resolved.data) {
@@ -381,7 +382,7 @@ export async function deliverWebhook(
   const pinnedLookup = (
     _hostname: string,
     options: dns.LookupOptions,
-    callback: (...args: any[]) => void
+    callback: (...args: any[]) => void,
   ) => {
     if (options?.all) {
       callback(null, [{ address: target.address, family: target.family }]);
@@ -438,7 +439,7 @@ export async function deliverWebhook(
             });
           }
           req.destroy();
-        }
+        },
       );
     } catch (error) {
       finish({
@@ -529,9 +530,11 @@ export interface WebhookSendOptions {
 export async function sendToWebhook(
   payload: WebhookPayload["payload"],
   webhook: Database["public"]["Tables"]["webhooks"]["Row"],
-  options: WebhookSendOptions = {}
+  options: WebhookSendOptions = {},
 ): PromiseGenericResult<string> {
-  return ok((await sendToWebhookWithOutcome(payload, webhook, options)).message);
+  return ok(
+    (await sendToWebhookWithOutcome(payload, webhook, options)).message,
+  );
 }
 
 /**
@@ -540,14 +543,29 @@ export async function sendToWebhook(
  * destination the SSRF policy refuses) or retry (no answer: the hostname did
  * not resolve, connect or TLS failed, no response in time, or this code threw).
  */
-export async function sendToWebhookWithOutcome(
+/**
+ * A webhook ready to send: its destination, the exact body and headers
+ * Helicone sends (bodies truncated, HMAC signed). Small (each body at most
+ * 10 KB), so a consumer can hold it through Helicone's 30 s wait without
+ * holding the log it came from.
+ */
+export interface PreparedWebhook {
+  destination: string;
+  body: string;
+  headers: Record<string, string>;
+}
+
+/**
+ * Everything Helicone did before its 30 s wait: the sample rate, the property
+ * filters, the destination check, the body and its signature. Either a webhook
+ * to send or the reason none is sent (skipped, or a failure before any answer).
+ */
+export function prepareWebhook(
   payload: WebhookPayload["payload"],
   webhook: Database["public"]["Tables"]["webhooks"]["Row"],
-  options: WebhookSendOptions = {}
-): Promise<WebhookSend> {
-  const skipped = (message: string): WebhookSend => ({
-    message,
-    outcome: { status: "skipped", detail: message },
+): { prepared: PreparedWebhook } | { send: WebhookSend } {
+  const skipped = (message: string): { send: WebhookSend } => ({
+    send: { message, outcome: { status: "skipped", detail: message } },
   });
   try {
     const hmacKey = webhook.hmac_key ?? "";
@@ -567,7 +585,7 @@ export async function sendToWebhookWithOutcome(
 
     const shouldWebhookProperties = propertyFilters.every(
       (propertyFilter) =>
-        payload.properties[propertyFilter.key] === propertyFilter.value
+        payload.properties[propertyFilter.key] === propertyFilter.value,
     );
 
     if (!shouldWebhookProperties) {
@@ -625,22 +643,36 @@ export async function sendToWebhookWithOutcome(
     hmac.update(webHookPayload);
     const hash = hmac.digest("hex");
 
-    // sleep for 30 seconds before sending the webhook to allow for the request to be logged in clickhouse
-    // (not on Experiential's consumer, whose requests are stored before it runs)
-    if (options.waitForLogging !== false) {
-      await new Promise((resolve) => setTimeout(resolve, 30_000));
-    }
-
-    const delivery = await (options.deliver ?? deliverWebhook)(
-      webhook.destination,
-      webHookPayload,
-      {
-        "Content-Type": "application/json",
-        "Helicone-Signature": hash,
+    return {
+      prepared: {
+        destination: webhook.destination,
+        body: webHookPayload,
+        headers: {
+          "Content-Type": "application/json",
+          "Helicone-Signature": hash,
+        },
       },
-      2 * 60 * 1000
-    );
+    };
+  } catch (error: unknown) {
+    const message = `Failed to send webhook: ${
+      error instanceof Error ? error.message : "Unknown error"
+    }`;
+    return { send: { message, outcome: { status: "retry", detail: message } } };
+  }
+}
 
+/** Sends a prepared webhook (2 minute bound); its outcome as sendToWebhookWithOutcome reports it. */
+export async function deliverPreparedWebhook(
+  prepared: PreparedWebhook,
+  options: Pick<WebhookSendOptions, "deliver"> = {},
+): Promise<WebhookSend> {
+  try {
+    const delivery = await (options.deliver ?? deliverWebhook)(
+      prepared.destination,
+      prepared.body,
+      prepared.headers,
+      2 * 60 * 1000,
+    );
     if (!delivery.delivered) {
       if (delivery.reason === "timeout") {
         console.error("Webhook request timed out after 2 minutes");
@@ -655,16 +687,32 @@ export async function sendToWebhookWithOutcome(
     // This code failed before any answer: ours to retry.
     return { message, outcome: { status: "retry", detail: message } };
   }
-
   return {
     message: `Successfully sent to webhook`,
     outcome: { status: "delivered" },
   };
 }
 
+export async function sendToWebhookWithOutcome(
+  payload: WebhookPayload["payload"],
+  webhook: Database["public"]["Tables"]["webhooks"]["Row"],
+  options: WebhookSendOptions = {},
+): Promise<WebhookSend> {
+  const ready = prepareWebhook(payload, webhook);
+  if ("send" in ready) {
+    return ready.send;
+  }
+  // sleep for 30 seconds before sending the webhook to allow for the request to be logged in clickhouse
+  // (not on Experiential's consumer, whose requests are stored before it runs)
+  if (options.waitForLogging !== false) {
+    await new Promise((resolve) => setTimeout(resolve, 30_000));
+  }
+  return deliverPreparedWebhook(ready.prepared, options);
+}
+
 /** A failed delivery's outcome: only an HTTP status is the endpoint's answer. */
 export function webhookDeliveryOutcome(
-  delivery: Extract<WebhookDeliveryResult, { delivered: false }>
+  delivery: Extract<WebhookDeliveryResult, { delivered: false }>,
 ): DeliveryOutcome {
   switch (delivery.reason) {
     case "http_error":
@@ -672,7 +720,10 @@ export function webhookDeliveryOutcome(
       return { status: "answered", detail: delivery.detail };
     case "timeout":
     case "network_error":
-      return { status: "retry", detail: `${delivery.reason}: ${delivery.detail}` };
+      return {
+        status: "retry",
+        detail: `${delivery.reason}: ${delivery.detail}`,
+      };
     case "invalid_destination":
       // A name that did not resolve says nothing about the destination; an
       // address the SSRF policy refuses is the configuration's verdict.
@@ -688,22 +739,20 @@ function assertNever(value: never): never {
   throw new Error(`Unexpected webhook delivery reason: ${String(value)}`);
 }
 
-
-
 // Generate mock data for testing webhooks
 function generateMockWebhookData(): WebhookData {
   const requestId = randomUUID();
   const timestamp = Math.floor(Date.now() / 1000);
-  
+
   // Mock OpenAI chat completion request
   const requestBody = {
     model: "gpt-4o",
     messages: [
       {
         role: "user",
-        content: "test message"
-      }
-    ]
+        content: "test message",
+      },
+    ],
   };
 
   // Mock OpenAI chat completion response
@@ -717,13 +766,14 @@ function generateMockWebhookData(): WebhookData {
         index: 0,
         message: {
           role: "assistant",
-          content: "Hey! Not much, just here to help you out. What's up with you?",
+          content:
+            "Hey! Not much, just here to help you out. What's up with you?",
           refusal: null,
-          annotations: []
+          annotations: [],
         },
         logprobs: null,
-        finish_reason: "stop"
-      }
+        finish_reason: "stop",
+      },
     ],
     usage: {
       prompt_tokens: 13,
@@ -731,21 +781,21 @@ function generateMockWebhookData(): WebhookData {
       total_tokens: 30,
       prompt_tokens_details: {
         cached_tokens: 0,
-        audio_tokens: 0
+        audio_tokens: 0,
       },
       completion_tokens_details: {
         reasoning_tokens: 0,
         audio_tokens: 0,
         accepted_prediction_tokens: 0,
-        rejected_prediction_tokens: 0
-      }
+        rejected_prediction_tokens: 0,
+      },
     },
     service_tier: "default",
-    system_fingerprint: `fp_${randomUUID().substring(0, 14)}`
+    system_fingerprint: `fp_${randomUUID().substring(0, 14)}`,
   };
 
   // Generate mock S3 URL with AWS signature
-  const s3Url = `https://s3.us-west-2.amazonaws.com/request-response-storage/organizations/${randomUUID()}/requests/${requestId}/request_response_body?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=MOCKAWSCREDENTIAL%2F${new Date().toISOString().split('T')[0].replace(/-/g, '')}%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=${new Date().toISOString().replace(/[:-]/g, '').split('.')[0]}Z&X-Amz-Expires=86400&X-Amz-Security-Token=MockSecurityToken&X-Amz-Signature=mocksignature123456789&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject`;
+  const s3Url = `https://s3.us-west-2.amazonaws.com/request-response-storage/organizations/${randomUUID()}/requests/${requestId}/request_response_body?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=MOCKAWSCREDENTIAL%2F${new Date().toISOString().split("T")[0].replace(/-/g, "")}%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=${new Date().toISOString().replace(/[:-]/g, "").split(".")[0]}Z&X-Amz-Expires=86400&X-Amz-Security-Token=MockSecurityToken&X-Amz-Signature=mocksignature123456789&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject`;
 
   return {
     request_id: requestId,
@@ -759,8 +809,8 @@ function generateMockWebhookData(): WebhookData {
       promptTokens: 13,
       completionTokens: 17,
       totalTokens: 30,
-      latencyMs: 930
-    }
+      latencyMs: 930,
+    },
   };
 }
 
@@ -768,29 +818,29 @@ export const TEST_WEBHOOK_FAILED_MESSAGE =
   "Test webhook could not be delivered. Check that the destination is reachable over HTTPS and returns a 2xx response without redirecting.";
 
 // Test webhook sender without delay
-export async function sendTestWebhook(
-  webhook: {
-    id: string;
-    destination: string;
-    config: string | any;
-    hmac_key: string;
-  }
-): PromiseGenericResult<string> {
+export async function sendTestWebhook(webhook: {
+  id: string;
+  destination: string;
+  config: string | any;
+  hmac_key: string;
+}): PromiseGenericResult<string> {
   try {
     const hmacKey = webhook.hmac_key ?? "";
     let config: WebhookConfig;
-    
+
     // Handle both string and object configs (database might return either)
-    if (typeof webhook.config === 'string') {
+    if (typeof webhook.config === "string") {
       try {
         config = (JSON.parse(webhook.config) as WebhookConfig) || {};
       } catch (parseError) {
-        return err(`Failed to parse webhook config: ${parseError instanceof Error ? parseError.message : 'Invalid JSON'}`);
+        return err(
+          `Failed to parse webhook config: ${parseError instanceof Error ? parseError.message : "Invalid JSON"}`,
+        );
       }
     } else {
       config = (webhook.config as WebhookConfig) || {};
     }
-    
+
     const includeData = config.includeData !== false;
 
     const destinationError = validateWebhookDestination(webhook.destination);
@@ -800,7 +850,7 @@ export async function sendTestWebhook(
 
     // Generate mock data
     const mockData = generateMockWebhookData();
-    
+
     // Create webhook payload based on includeData setting
     const webHookPayloadObj: WebhookData = {
       request_id: mockData.request_id,
@@ -831,7 +881,7 @@ export async function sendTestWebhook(
         "Content-Type": "application/json",
         "Helicone-Signature": hash,
       },
-      10 * 1000
+      10 * 1000,
     );
 
     if (!delivery.delivered) {

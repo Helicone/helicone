@@ -1,12 +1,11 @@
 import * as Sentry from "@sentry/node";
 import {
+  PreparedWebhook,
+  prepareWebhook,
   sendToWebhookWithOutcome,
   WebhookPayload,
 } from "../clients/webhookSender";
-import {
-  destinationHost,
-  SideEffectReport,
-} from "../experiential/sideEffects";
+import { destinationHost, SideEffectReport } from "../experiential/sideEffects";
 import { err, ok, PromiseGenericResult } from "../../packages/common/result";
 import { WebhookStore } from "../stores/WebhookStore";
 import { AbstractLogHandler } from "./AbstractLogHandler";
@@ -28,20 +27,29 @@ export class WebhookHandler extends AbstractLogHandler {
   // queued (explabs capture ETL), so Helicone's 30 s wait for ClickHouse is
   // only delay, and a stopping pod would have to wait it out.
   private readonly waitForLogging: boolean;
+  private readonly deferDelivery: boolean;
+  /**
+   * With `deferDelivery`: the webhooks handleResults prepared but did not
+   * send. Helicone's SQS consumer sends them after the 30 s wait without
+   * holding the log they came from (lib/clients/sqsConsumers/deferredWebhooks.ts).
+   */
+  public readonly deferred: { requestId: string; prepared: PreparedWebhook }[] =
+    [];
 
   constructor(
     webhookStore: WebhookStore,
-    options: { waitForLogging?: boolean } = {}
+    options: { waitForLogging?: boolean; deferDelivery?: boolean } = {},
   ) {
     super();
     this.webhookStore = webhookStore;
     this.waitForLogging = options.waitForLogging !== false;
+    this.deferDelivery = options.deferDelivery === true;
     this.s3Client = new S3Client(
       process.env.S3_ACCESS_KEY || undefined,
       process.env.S3_SECRET_KEY || undefined,
       process.env.S3_ENDPOINT ?? "",
       process.env.S3_BUCKET_NAME ?? "",
-      (process.env.S3_REGION as "us-west-2" | "eu-west-1") ?? "us-west-2"
+      (process.env.S3_REGION as "us-west-2" | "eu-west-1") ?? "us-west-2",
     );
   }
 
@@ -133,18 +141,18 @@ export class WebhookHandler extends AbstractLogHandler {
 
   private async getSignedUrl(
     requestId: string,
-    orgId: string
+    orgId: string,
   ): Promise<string | undefined> {
     try {
       const result = await this.s3Client.getRequestResponseBodySignedUrl(
         orgId,
-        requestId
+        requestId,
       );
       return result.data || undefined;
     } catch (error) {
       console.error(
         `Error getting signed URL for request ${requestId}:`,
-        error
+        error,
       );
       return undefined;
     }
@@ -154,6 +162,30 @@ export class WebhookHandler extends AbstractLogHandler {
     if (this.webhookPayloads.length === 0) {
       return ok("No webhooks to send");
     }
+    if (this.deferDelivery) {
+      for (const webhookPayload of this.webhookPayloads) {
+        const ready = prepareWebhook(
+          webhookPayload.payload,
+          webhookPayload.webhook,
+        );
+        if ("prepared" in ready) {
+          this.deferred.push({
+            requestId: webhookPayload.payload.request.id,
+            prepared: ready.prepared,
+          });
+        } else {
+          this.reports.push({
+            effect: "webhook",
+            requestId: webhookPayload.payload.request.id,
+            destination: destinationHost(webhookPayload.webhook.destination),
+            outcome: ready.send.outcome,
+          });
+        }
+      }
+      // The full payloads (bodies included) are not needed any more.
+      this.webhookPayloads = [];
+      return ok("Webhooks prepared");
+    }
 
     await Promise.all(
       this.webhookPayloads.map(async (webhookPayload) => {
@@ -162,7 +194,7 @@ export class WebhookHandler extends AbstractLogHandler {
           const result = await sendToWebhookWithOutcome(
             webhookPayload.payload,
             webhookPayload.webhook,
-            { waitForLogging: this.waitForLogging }
+            { waitForLogging: this.waitForLogging },
           );
           this.reports.push({
             effect: "webhook",
@@ -191,7 +223,7 @@ export class WebhookHandler extends AbstractLogHandler {
             },
           });
         }
-      })
+      }),
     );
 
     return ok(`Successfully sent to webhooks`);

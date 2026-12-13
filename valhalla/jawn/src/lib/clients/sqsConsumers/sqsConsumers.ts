@@ -14,6 +14,11 @@ import {
   SIDE_EFFECTS_START_MARGIN_MS,
   sideEffectsTimeoutMs,
 } from "../../experiential/sideEffects";
+import {
+  DeferredBatch,
+  DeferredWebhooks,
+  deferredBudget,
+} from "./deferredWebhooks";
 
 // do not go above 10, this is the max sqs can handle
 const MAX_NUMBER_OF_MESSAGES = 10;
@@ -101,7 +106,18 @@ export interface QueueDeps {
   delete: (messages: SQSMessage[]) => Promise<void>;
   /** Make messages visible again now (a stopping consumer's unfinished ones). */
   release: (messages: SQSMessage[]) => Promise<void>;
+  /** Keep messages invisible this many more seconds (a batch awaiting its webhooks). */
+  extend: (messages: SQSMessage[], seconds: number) => Promise<void>;
 }
+
+/**
+ * What processing a batch answered: finished or not (false or void as before),
+ * or finished with webhooks still to send after Helicone's 30 s wait.
+ */
+export type BatchResult =
+  | boolean
+  | void
+  | { finished: boolean; deferredWebhooks?: DeferredBatch["webhooks"] };
 
 function awsQueue(queueUrl: string): QueueDeps {
   return {
@@ -126,6 +142,20 @@ function awsQueue(queueUrl: string): QueueDeps {
         if (result.Failed && result.Failed.length > 0) {
           console.error("Failed to delete some messages:", result.Failed);
         }
+      }
+    },
+    extend: async (messages, seconds) => {
+      for (let i = 0; i < messages.length; i += 10) {
+        await SQS_CLIENT.send(
+          new ChangeMessageVisibilityBatchCommand({
+            QueueUrl: queueUrl,
+            Entries: messages.slice(i, i + 10).map((msg, index) => ({
+              Id: String(index),
+              ReceiptHandle: msg.ReceiptHandle,
+              VisibilityTimeout: seconds,
+            })),
+          }),
+        );
       }
     },
     release: async (messages) => {
@@ -166,7 +196,7 @@ export async function withMessages({
   idleMs = 10_000,
 }: {
   queueUrl: string;
-  process: (messages: SQSMessage[]) => Promise<boolean | void>;
+  process: (messages: SQSMessage[]) => Promise<BatchResult>;
   sizeSetting:
     | "sqs:request-response-logs"
     | "sqs:helicone-scores"
@@ -198,19 +228,30 @@ export async function withMessages({
 export async function handleBatch(
   queue: QueueDeps,
   messages: SQSMessage[],
-  process: (messages: SQSMessage[]) => Promise<boolean | void>,
+  process: (messages: SQSMessage[]) => Promise<BatchResult>,
+  deferred?: DeferredWebhooks,
 ): Promise<void> {
   if (consumerStop.stopping) {
     await queue.release(messages);
     return;
   }
   let finished = false;
+  let webhooks: DeferredBatch["webhooks"] = [];
   try {
-    finished = (await process(messages)) !== false;
+    const result = await process(messages);
+    if (typeof result === "object" && result !== null) {
+      finished = result.finished;
+      webhooks = result.deferredWebhooks ?? [];
+    } else {
+      finished = result !== false;
+    }
   } catch (error) {
     console.error("Error processing messages:", error);
   }
-  if (finished) {
+  if (finished && webhooks.length > 0 && deferred) {
+    // Deleted once its webhooks are sent (deferredWebhooks.ts); this slot is free now.
+    void deferred.add({ messages, webhooks });
+  } else if (finished) {
     await queue.delete(messages);
   } else if (consumerStop.stopping) {
     await queue.release(messages);
@@ -221,7 +262,7 @@ export async function handleBatch(
 export function maxInFlightBatches(
   env: NodeJS.ProcessEnv = process.env,
 ): number {
-  const value = Number(env.SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES ?? "32");
+  const value = Number(env.SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES ?? "4");
   if (!Number.isInteger(value) || value < 1 || value > 256) {
     throw new Error(
       "SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES must be an integer from 1 to 256",
@@ -250,9 +291,10 @@ export async function pipelinedConsume({
     MAX_NUMBER_OF_MESSAGES,
   idleMs = 10_000,
   maxInFlight = maxInFlightBatches(),
+  deferred = new DeferredWebhooks(queue, deferredBudget()),
 }: {
   queueUrl: string;
-  process: (messages: SQSMessage[]) => Promise<boolean | void>;
+  process: (messages: SQSMessage[]) => Promise<BatchResult>;
   sizeSetting:
     | "sqs:request-response-logs"
     | "sqs:helicone-scores"
@@ -262,11 +304,16 @@ export async function pipelinedConsume({
   countOf?: () => Promise<number>;
   idleMs?: number;
   maxInFlight?: number;
+  deferred?: DeferredWebhooks;
 }): Promise<void> {
   const inFlight = new Set<Promise<void>>();
   while (!consumerStop.stopping) {
     if (inFlight.size >= maxInFlight) {
       await Promise.race(inFlight);
+      continue;
+    }
+    if (!deferred.hasRoom()) {
+      await Promise.race([deferred.waitForRoom(), idle(1_000)]);
       continue;
     }
     let messages: SQSMessage[];
@@ -281,12 +328,15 @@ export async function pipelinedConsume({
       await idle(idleMs);
       continue;
     }
-    const task: Promise<void> = handleBatch(queue, messages, process)
+    const task: Promise<void> = handleBatch(queue, messages, process, deferred)
       .catch((error) => console.error("SQS consumer batch failed:", error))
       .finally(() => inFlight.delete(task));
     inFlight.add(task);
   }
   await Promise.all(inFlight);
+  await deferred.drain(
+    (consumerStop.deadline ?? Date.now()) - SIDE_EFFECTS_START_MARGIN_MS,
+  );
 }
 
 /** Runs `pass` until a stop is requested; resolves when the last pass ended. */
@@ -317,10 +367,14 @@ export async function consumeRequestResponseLogs() {
         {
           awaitSideEffects: {
             mayStartSideEffects: () => mayStartSideEffects(),
+            deferWebhooks: true,
           },
         },
       );
-      return outcome.failed.length === 0;
+      return {
+        finished: outcome.failed.length === 0,
+        deferredWebhooks: outcome.deferredWebhooks,
+      };
     },
   });
 }
@@ -341,10 +395,14 @@ export async function consumeRequestResponseLogsLowPriority() {
         {
           awaitSideEffects: {
             mayStartSideEffects: () => mayStartSideEffects(),
+            deferWebhooks: true,
           },
         },
       );
-      return outcome.failed.length === 0;
+      return {
+        finished: outcome.failed.length === 0,
+        deferredWebhooks: outcome.deferredWebhooks,
+      };
     },
   });
 }
@@ -365,10 +423,14 @@ export async function consumeRequestResponseLogsDlq() {
         {
           awaitSideEffects: {
             mayStartSideEffects: () => mayStartSideEffects(),
+            deferWebhooks: true,
           },
         },
       );
-      return outcome.failed.length === 0;
+      return {
+        finished: outcome.failed.length === 0,
+        deferredWebhooks: outcome.deferredWebhooks,
+      };
     },
   });
 }

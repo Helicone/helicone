@@ -25,6 +25,8 @@ jest.mock("../../clients/PosthogUserClient", () => ({
 // eslint-disable-next-line import/first
 import {
   DESTINATION_UNRESOLVED,
+  deliverPreparedWebhook,
+  prepareWebhook,
   sendToWebhook,
   sendToWebhookWithOutcome,
   webhookDeliveryOutcome,
@@ -176,5 +178,48 @@ describe("logUndelivered", () => {
     expect(lines).toEqual([
       'experiential_side_effect_undelivered {"effect":"posthog","request_id":"r","destination":"p","status":"retry","reason":"EAI_AGAIN","retried":true}',
     ]);
+  });
+});
+
+describe("a prepared webhook is the one Helicone sends", () => {
+  const webhook = { destination: "https://hooks.example.com/x", hmac_key: "k", config: {} } as never;
+  const payloadWith = (body: string) =>
+    ({
+      request: { id: REQUEST, body, user_id: "u1", model: "gpt-4o", provider: "OPENAI" },
+      response: { body },
+      properties: { a: "1" },
+      metadata: { cost: 0.1 },
+    }) as never;
+
+  it("prepare then deliver sends the same destination, body and signature as sendToWebhookWithOutcome", async () => {
+    const sent: unknown[][] = [];
+    const deliver = async (...args: unknown[]) => {
+      sent.push(args.slice(0, 3));
+      return { delivered: true as const, status: 200 };
+    };
+    await sendToWebhookWithOutcome(payloadWith("{\"x\":1}"), webhook, { waitForLogging: false, deliver: deliver as never });
+    const ready = prepareWebhook(payloadWith("{\"x\":1}"), webhook);
+    expect("prepared" in ready).toBe(true);
+    if (!("prepared" in ready)) return;
+    const result = await deliverPreparedWebhook(ready.prepared, { deliver: deliver as never });
+    expect(result.outcome).toEqual({ status: "delivered" });
+    expect(sent[1]).toEqual(sent[0]);
+  });
+
+  it("holds bodies truncated as Helicone sends them (a held webhook stays small)", () => {
+    const ready = prepareWebhook(payloadWith("x".repeat(2_000_000)), webhook);
+    if (!("prepared" in ready)) throw new Error("not prepared");
+    expect(ready.prepared.body.length).toBeLessThan(2_000);
+  });
+
+  it("a filtered or refused webhook is not prepared: its outcome is reported now", () => {
+    const filtered = prepareWebhook(payloadWith("{}"), {
+      destination: "https://hooks.example.com/x",
+      hmac_key: "k",
+      config: { propertyFilters: [{ key: "a", value: "2" }] },
+    } as never);
+    expect("send" in filtered && filtered.send.outcome.status).toBe("skipped");
+    const internal = prepareWebhook(payloadWith("{}"), { destination: "http://10.0.0.1/x", hmac_key: "k", config: {} } as never);
+    expect("send" in internal && internal.send.outcome.status).toBe("skipped");
   });
 });

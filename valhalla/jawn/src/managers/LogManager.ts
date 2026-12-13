@@ -76,11 +76,19 @@ export interface ExperientialConsumerOptions {
 export interface AwaitSideEffectsOptions {
   /** False once a stopping consumer could not finish them in time (left for redelivery). */
   mayStartSideEffects?: () => boolean;
+  /**
+   * Webhooks are prepared, not sent: the outcome carries them
+   * (`deferredWebhooks`) and the consumer sends them after Helicone's 30 s
+   * wait without holding this batch (lib/clients/sqsConsumers/deferredWebhooks.ts).
+   */
+  deferWebhooks?: boolean;
 }
 
 export interface LogEntriesOutcome {
   /** Messages whose handlers failed (redelivered by the consumer, then dead-lettered). */
   failed: KafkaMessageContents[];
+  /** With `awaitSideEffects.deferWebhooks`: the webhooks still to send, by request id. */
+  deferredWebhooks?: WebhookHandler["deferred"];
 }
 
 export interface LogMetaData {
@@ -92,13 +100,13 @@ export interface LogMetaData {
 
 async function withTimeout<T>(
   fn: PromiseGenericResult<T>,
-  timeout: number
+  timeout: number,
 ): Promise<PromiseGenericResult<T>> {
   try {
     return await Promise.race([
       fn,
       new Promise<Result<T, string>>((_, reject) =>
-        setTimeout(() => reject(err("Timeout")), timeout)
+        setTimeout(() => reject(err("Timeout")), timeout),
       ),
     ]);
   } catch (error) {
@@ -108,7 +116,7 @@ async function withTimeout<T>(
 
 export class LogManager {
   public async processLogEntry(
-    logMessage: KafkaMessageContents
+    logMessage: KafkaMessageContents,
   ): Promise<void> {
     await this.processLogEntries([logMessage], {
       batchId: "",
@@ -124,18 +132,19 @@ export class LogManager {
     options: {
       experiential?: ExperientialConsumerOptions;
       awaitSideEffects?: AwaitSideEffectsOptions;
-    } = {}
+    } = {},
   ): Promise<LogEntriesOutcome> {
     const experiential = options.experiential;
     // Side effects awaited before the message is deleted (both consumers).
-    const awaited = experiential !== undefined || options.awaitSideEffects !== undefined;
+    const awaited =
+      experiential !== undefined || options.awaitSideEffects !== undefined;
     const failed = new Set<KafkaMessageContents>();
     const s3Client = new S3Client(
       process.env.S3_ACCESS_KEY || undefined,
       process.env.S3_SECRET_KEY || undefined,
       process.env.S3_ENDPOINT ?? "",
       process.env.S3_BUCKET_NAME ?? "",
-      (process.env.S3_REGION as "us-west-2" | "eu-west-1") ?? "us-west-2"
+      (process.env.S3_REGION as "us-west-2" | "eu-west-1") ?? "us-west-2",
     );
 
     const authHandler = experiential
@@ -155,7 +164,7 @@ export class LogManager {
       new LogStore(),
       new VersionedRequestStore(""),
       s3Client,
-      { postgresOnly: experiential !== undefined }
+      { postgresOnly: experiential !== undefined },
     );
     // Store in S3 after logging to DB
     // On Experiential's consumer the side effects are awaited before the
@@ -170,6 +179,7 @@ export class LogManager {
 
     const webhookHandler = new WebhookHandler(new WebhookStore(), {
       waitForLogging: experiential === undefined,
+      deferDelivery: options.awaitSideEffects?.deferWebhooks === true,
     });
     const segmentHandler = new SegmentLogHandler({
       stableMessageIds: awaited,
@@ -205,9 +215,12 @@ export class LogManager {
         const chain = () => authHandler.handle(handlerContext);
         const result = await withTimeout(
           experiential
-            ? runWithClickhouseOrg(experiential.organizationOf(logMessage), chain)
+            ? runWithClickhouseOrg(
+                experiential.organizationOf(logMessage),
+                chain,
+              )
             : chain(),
-          60_000 * 15 // 15 minutes
+          60_000 * 15, // 15 minutes
         );
         const end = performance.now();
 
@@ -242,7 +255,7 @@ export class LogManager {
 
           if (experiential) {
             console.error(
-              `Experiential consumer: handlers failed for request ${logMessage.log.request.id}: ${result.error}`
+              `Experiential consumer: handlers failed for request ${logMessage.log.request.id}: ${result.error}`,
             );
             failed.add(logMessage);
             return;
@@ -252,12 +265,12 @@ export class LogManager {
             "Authentication failed: Authentication failed: No API key found"
           ) {
             console.log(
-              `Authentication failed: not reproducing for request ${logMessage.log.request.id} for batch ${logMetaData.batchId}`
+              `Authentication failed: not reproducing for request ${logMessage.log.request.id} for batch ${logMetaData.batchId}`,
             );
             return;
           } else {
             console.error(
-              `Reproducing error for request ${logMessage.log.request.id} for batch ${logMetaData.batchId}: ${result.error}`
+              `Reproducing error for request ${logMessage.log.request.id} for batch ${logMetaData.batchId}: ${result.error}`,
             );
           }
 
@@ -268,7 +281,7 @@ export class LogManager {
 
             const res = await kafkaProducer.sendMessages(
               [logMessage],
-              "request-response-logs-prod-dlq"
+              "request-response-logs-prod-dlq",
             );
 
             if (res.error) {
@@ -289,12 +302,12 @@ export class LogManager {
               });
 
               console.error(
-                `Error sending message to DLQ: ${res.error} for request ${logMessage.log.request.id} in batch ${logMetaData.batchId}`
+                `Error sending message to DLQ: ${res.error} for request ${logMessage.log.request.id} in batch ${logMetaData.batchId}`,
               );
             }
           }
         }
-      })
+      }),
     );
 
     for (const [constructor, averageTime] of globalTimingMetrics) {
@@ -302,8 +315,8 @@ export class LogManager {
         dataDogClient.logDistributionMetric(
           Date.now(),
           averageTime,
-          constructor
-        )
+          constructor,
+        ),
       ).catch();
     }
 
@@ -314,7 +327,7 @@ export class LogManager {
       loggingHandler,
       logMetaData,
       logMessages,
-      experiential !== undefined
+      experiential !== undefined,
     );
     if (!logged) {
       // The Postgres half failed for the whole batch: every message is redone.
@@ -343,7 +356,7 @@ export class LogManager {
                 () => this.logSegmentEvents(segmentHandler, logMetaData),
                 () => this.logWebhooks(webhookHandler, logMetaData),
               ],
-              sideEffectsTimeoutMs()
+              sideEffectsTimeoutMs(),
             );
       // Every side effect that was not delivered, retried or not.
       const reports = [
@@ -364,7 +377,7 @@ export class LogManager {
             "detail" in verdict && verdict.detail ? `: ${verdict.detail}` : ""
           }) for requests ${logMessages
             .map((message) => message.log.request.id)
-            .join(",")}; left for redelivery`
+            .join(",")}; left for redelivery`,
         );
         logMessages.forEach((message) => failed.add(message));
       }
@@ -384,7 +397,7 @@ export class LogManager {
                 () => this.logSegmentEvents(segmentHandler, logMetaData),
                 () => this.logWebhooks(webhookHandler, logMetaData),
               ],
-              sideEffectsTimeoutMs()
+              sideEffectsTimeoutMs(),
             );
       const reports = [
         ...posthogHandler.reports,
@@ -397,11 +410,11 @@ export class LogManager {
         console.error(
           `SQS consumer: side effects not finished (${verdict.done ? "no answer" : verdict.reason}) for requests ${logMessages
             .map((message) => message.log.request.id)
-            .join(",")}; left for redelivery`
+            .join(",")}; left for redelivery`,
         );
         logMessages.forEach((message) => failed.add(message));
       }
-      return { failed: [...failed] };
+      return { failed: [...failed], deferredWebhooks: webhookHandler.deferred };
     }
 
     // BEST EFFORT LOGGING
@@ -414,7 +427,7 @@ export class LogManager {
 
   private async logStripeMeter(
     stripeLogHandler: StripeLogHandler,
-    logMetaData: LogMetaData
+    logMetaData: LogMetaData,
   ): Promise<void> {
     if (!SecretManager.getSecret("STRIPE_SECRET_KEY")) {
       return;
@@ -435,7 +448,7 @@ export class LogManager {
 
   private async logStripeIntegration(
     stripeIntegrationHandler: StripeIntegrationHandler,
-    logMetaData: LogMetaData
+    logMetaData: LogMetaData,
   ): Promise<void> {
     const start = performance.now();
     await stripeIntegrationHandler.handleResults();
@@ -456,7 +469,7 @@ export class LogManager {
     handler: LoggingHandler,
     logMetaData: LogMetaData,
     logMessages: KafkaMessageContents[],
-    experiential = false
+    experiential = false,
   ): Promise<boolean> {
     const start = performance.now();
     const result = await handler.handleResults();
@@ -488,7 +501,7 @@ export class LogManager {
       console.error(
         `Error inserting logs: ${JSON.stringify(result.error)} for batch ${
           logMetaData.batchId
-        }`
+        }`,
       );
       if (experiential) {
         return false;
@@ -501,7 +514,7 @@ export class LogManager {
         const kafkaProducer = new HeliconeQueueProducer();
         const kafkaResult = await kafkaProducer.sendMessages(
           logMessages,
-          "request-response-logs-prod-dlq"
+          "request-response-logs-prod-dlq",
         );
 
         if (kafkaResult.error) {
@@ -525,7 +538,7 @@ export class LogManager {
 
   private async logRateLimits(
     handler: RateLimitHandler,
-    logMetaData: LogMetaData
+    logMetaData: LogMetaData,
   ): Promise<void> {
     const start = performance.now();
     const { data: rateLimitInsId, error: rateLimitErr } =
@@ -556,14 +569,14 @@ export class LogManager {
       });
 
       console.error(
-        `Error inserting rate limits: ${rateLimitErr} for batch ${logMetaData.batchId}`
+        `Error inserting rate limits: ${rateLimitErr} for batch ${logMetaData.batchId}`,
       );
     }
   }
 
   private async logLytixEvents(
     handler: LytixHandler,
-    logMetaData: LogMetaData
+    logMetaData: LogMetaData,
   ): Promise<void> {
     const start = performance.now();
     await handler.handleResults();
@@ -581,7 +594,7 @@ export class LogManager {
 
   private async logSegmentEvents(
     handler: SegmentLogHandler,
-    logMetaData: LogMetaData
+    logMetaData: LogMetaData,
   ): Promise<void> {
     const start = performance.now();
     await handler.handleResults();
@@ -599,7 +612,7 @@ export class LogManager {
 
   private async logPosthogEvents(
     handler: PostHogHandler,
-    logMetaData: LogMetaData
+    logMetaData: LogMetaData,
   ): Promise<void> {
     const start = performance.now();
     await handler.handleResults();
@@ -617,7 +630,7 @@ export class LogManager {
 
   private async logWebhooks(
     handler: WebhookHandler,
-    logMetaData: LogMetaData
+    logMetaData: LogMetaData,
   ): Promise<void> {
     const start = performance.now();
     await handler.handleResults();
