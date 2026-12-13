@@ -65,6 +65,7 @@ const FIRST_PARTY_ORIGINS: Record<string, OriginRule[]> = {
   nvidia: ["https://integrate.api.nvidia.com"],
   hyperbolic: ["https://api.hyperbolic.xyz"],
   vercel: ["https://ai-gateway.vercel.sh"],
+  wowrouter: ["https://api.wowrouter.org"],
   helicone: ["https://inference.helicone.ai"],
 };
 

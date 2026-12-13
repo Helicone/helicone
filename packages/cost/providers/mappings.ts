@@ -27,6 +27,7 @@ import {
 import { costs as xCosts } from "./x";
 import { googleProvider } from "./google";
 import { costs as vercelCosts } from "./vercel";
+import { costs as wowRouterCosts } from "./wowrouter";
 
 // Matches both standard api.openai.com and US data residency us.api.openai.com
 const openAiPattern = /^https:\/\/(us\.)?api\.openai\.com(\/|$)/;
@@ -98,6 +99,9 @@ const cerebras = /^https:\/\/api\.cerebras\.ai(\/|$)/;
 // https://inference.canopywave.io
 const canopywave = /^https:\/\/inference\.canopywave\.io(\/|$)/;
 
+// https://api.wowrouter.org
+const wowRouter = /^https:\/\/api\.wowrouter\.org(\/|$)/;
+
 export const providersNames = [
   "OPENAI",
   "ANTHROPIC",
@@ -136,6 +140,7 @@ export const providersNames = [
   "CEREBRAS",
   "BASETEN",
   "CANOPYWAVE",
+  "WOWROUTER",
 ] as const;
 
 export type ProviderName = (typeof providersNames)[number];
@@ -329,6 +334,11 @@ export const providers: {
     pattern: canopywave,
     provider: "CANOPYWAVE",
     costs: [],
+  },
+  {
+    pattern: wowRouter,
+    provider: "WOWROUTER",
+    costs: wowRouterCosts,
   },
 ];
 
