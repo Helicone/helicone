@@ -461,10 +461,28 @@ resource "aws_ecs_task_definition" "valhalla_jawn_production" {
           awslogs-stream-prefix = "ecs"
         }
       }
+      # The log consumers drain inside the task's stop timeout (Fargate's cap is
+      # 120 s): a batch's side effects take at most 60 s, a stopping task
+      # finishes what it holds for at most 80 s and then closes HTTP for at
+      # most 30 s (80 + 30 = 110 < 120). What could not finish is handed back
+      # to SQS (visibility 0), never lost (valhalla/jawn/EXPERIENTIAL.md).
+      stopTimeout = 120
       environment = [
         {
           name  = "ENV"
           value = "production"
+        },
+        {
+          name  = "EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS"
+          value = "60"
+        },
+        {
+          name  = "EXPERIENTIAL_CONSUMER_DRAIN_SECONDS"
+          value = "80"
+        },
+        {
+          name  = "JAWN_SHUTDOWN_DRAIN_SECONDS"
+          value = "0"
         },
         {
           name  = "AURORA_HOST"
@@ -528,10 +546,28 @@ resource "aws_ecs_task_definition" "valhalla_jawn_staging" {
           awslogs-stream-prefix = "ecs"
         }
       }
+      # The log consumers drain inside the task's stop timeout (Fargate's cap is
+      # 120 s): a batch's side effects take at most 60 s, a stopping task
+      # finishes what it holds for at most 80 s and then closes HTTP for at
+      # most 30 s (80 + 30 = 110 < 120). What could not finish is handed back
+      # to SQS (visibility 0), never lost (valhalla/jawn/EXPERIENTIAL.md).
+      stopTimeout = 120
       environment = [
         {
           name  = "ENV"
           value = "production"
+        },
+        {
+          name  = "EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS"
+          value = "60"
+        },
+        {
+          name  = "EXPERIENTIAL_CONSUMER_DRAIN_SECONDS"
+          value = "80"
+        },
+        {
+          name  = "JAWN_SHUTDOWN_DRAIN_SECONDS"
+          value = "0"
         },
         {
           name  = "AURORA_HOST"

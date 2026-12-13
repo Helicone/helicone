@@ -264,6 +264,17 @@ buffer included, was lost after its message was already deleted. Now:
   queue's visibility timeout. Keep that timeout above the side-effects bound, or a slow
   batch is also received by another replica (still at least once, merged by id).
 
+Sizing (both consumers): the drain must fit in the platform's stop grace, with jawn's
+30 s HTTP close after it. On ECS Fargate the task's `stopTimeout` is capped at 120 s
+(30 s when unset), so `valhalla/terraform/main.tf` sets `stopTimeout = 120`,
+`EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS=60`, `EXPERIENTIAL_CONSUMER_DRAIN_SECONDS=80`
+and `JAWN_SHUTDOWN_DRAIN_SECONDS=0` (ECS deregisters the task from its target group
+before it sends `SIGTERM`): 80 + 30 = 110 < 120. With those values a batch whose side
+effects had not started within the first 20 s of the stop is handed back at once, a
+started one finishes in place, and nothing is ever deleted unfinished. Use the same
+values wherever the consumer runs (Kubernetes: `terminationGracePeriodSeconds: 120`),
+and keep each queue's visibility timeout above 60 s.
+
 `lib/clients/sqsConsumers/__tests__/sqsConsumers.test.ts` kills a consumer mid-batch and
 checks that every sent event is delivered, exactly once after merging by request id;
 `managers/__tests__/LogManager.experientialConsumer.test.ts` covers the awaiting.
