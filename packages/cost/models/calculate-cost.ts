@@ -150,6 +150,22 @@ function getThresholdValueFunction(provider: ModelProviderName): (usage: ModelUs
             return 0;
         }
       }
+    case "bedrock":
+    case "helicone":
+      // Claude is proxied to these providers with the Anthropic API, so the
+      // tier is still selected by the whole prompt length.
+      return (usage: ModelUsage, field: CostBreakdownField) => {
+        switch (field) {
+          case "inputCost":
+          case "outputCost":
+            return usage.input +
+              (usage.cacheDetails?.cachedInput ?? 0) +
+              (usage.cacheDetails?.write5m ?? 0) +
+              (usage.cacheDetails?.write1h ?? 0);
+          default:
+            return 0;
+        }
+      }
     case "xai":
       return (usage: ModelUsage, field: CostBreakdownField) => {
         switch (field) {
