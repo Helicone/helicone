@@ -141,6 +141,7 @@ export const getMapperType = ({
     /^o1-(preview|mini)(-\d{4}-\d{2}-\d{2})?$/.test(model) ||
     /^meta-llama\/.*/i.test(model) ||
     provider === "OPENROUTER" ||
+    provider === "WOWROUTER" ||
     provider === "CUSTOM" ||
     provider === "GROQ" ||
     provider === "TOGETHER" ||

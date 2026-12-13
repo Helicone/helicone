@@ -33,6 +33,21 @@ describe("getMapperType", () => {
     expect(result).toBe("gemini-chat");
   });
 
+  it("should use openai-chat for WowRouter models with native names", () => {
+    // WowRouter is an OpenAI-compatible router like OpenRouter: model ids
+    // such as anthropic/claude-* and google/gemini-* must not be parsed
+    // with the native Anthropic/Gemini mappers.
+    for (const model of [
+      "anthropic/claude-sonnet-5.5",
+      "google/gemini-4-carbon",
+      "deepseek/deepseek-v4.1-flash-free",
+    ]) {
+      expect(getMapperType({ model, provider: "WOWROUTER" })).toBe(
+        "openai-chat"
+      );
+    }
+  });
+
   it("should use openai-chat for model with gemini in name but OpenAI provider", () => {
     const result = getMapperType({
       model: "custom-gemini-model",
