@@ -275,6 +275,16 @@ export const providers: Provider[] = [
     relevanceScore: 3,
   },
   {
+    id: "synap402",
+    name: "Synap402",
+    logoUrl: "/assets/home/providers/synap402.webp",
+    description: "Configure your Synap402 API keys",
+    docsUrl: "https://docs.helicone.ai/getting-started/integration-methods",
+    apiKeyLabel: "Synap402 API Key",
+    apiKeyPlaceholder: "...",
+    relevanceScore: 3,
+  },
+  {
     id: "helicone",
     name: "Helicone Inference",
     logoUrl: "/assets/providers/openai.webp",
