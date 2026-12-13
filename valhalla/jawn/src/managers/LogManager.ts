@@ -64,6 +64,20 @@ export interface ExperientialConsumerOptions {
   mayStartSideEffects?: () => boolean;
 }
 
+/**
+ * Helicone's SQS log consumer (lib/clients/sqsConsumers/sqsConsumers.ts): the
+ * side effects (PostHog, Lytix, Segment, webhooks) are awaited and bounded
+ * before the consumer deletes the batch, under ids stable across redeliveries,
+ * as on Experiential's consumer. Without it (Helicone's original behavior,
+ * still used by the async-log routes and the Kafka consumer) they are fired
+ * without awaiting after the batch was handled, so a stopping process lost
+ * whatever was in flight, and posthog-node's buffer with it.
+ */
+export interface AwaitSideEffectsOptions {
+  /** False once a stopping consumer could not finish them in time (left for redelivery). */
+  mayStartSideEffects?: () => boolean;
+}
+
 export interface LogEntriesOutcome {
   /** Messages whose handlers failed (redelivered by the consumer, then dead-lettered). */
   failed: KafkaMessageContents[];
@@ -107,9 +121,14 @@ export class LogManager {
   public async processLogEntries(
     logMessages: KafkaMessageContents[],
     logMetaData: LogMetaData,
-    options: { experiential?: ExperientialConsumerOptions } = {}
+    options: {
+      experiential?: ExperientialConsumerOptions;
+      awaitSideEffects?: AwaitSideEffectsOptions;
+    } = {}
   ): Promise<LogEntriesOutcome> {
     const experiential = options.experiential;
+    // Side effects awaited before the message is deleted (both consumers).
+    const awaited = experiential !== undefined || options.awaitSideEffects !== undefined;
     const failed = new Set<KafkaMessageContents>();
     const s3Client = new S3Client(
       process.env.S3_ACCESS_KEY || undefined,
@@ -143,17 +162,17 @@ export class LogManager {
     // message is deleted, under ids stable across redeliveries
     // (lib/experiential/sideEffects.ts). Helicone's consumer is unchanged.
     const posthogHandler = new PostHogHandler({
-      awaitDelivery: experiential !== undefined,
+      awaitDelivery: awaited,
     });
     const lytixHandler = new LytixHandler({
-      reportOutcomes: experiential !== undefined,
+      reportOutcomes: awaited,
     });
 
     const webhookHandler = new WebhookHandler(new WebhookStore(), {
       waitForLogging: experiential === undefined,
     });
     const segmentHandler = new SegmentLogHandler({
-      stableMessageIds: experiential !== undefined,
+      stableMessageIds: awaited,
     });
     const stripeLogHandler = new StripeLogHandler();
     const stripeIntegrationHandler = new StripeIntegrationHandler();
@@ -344,6 +363,39 @@ export class LogManager {
           `Experiential consumer: side effects not finished (${verdict.reason}${
             "detail" in verdict && verdict.detail ? `: ${verdict.detail}` : ""
           }) for requests ${logMessages
+            .map((message) => message.log.request.id)
+            .join(",")}; left for redelivery`
+        );
+        logMessages.forEach((message) => failed.add(message));
+      }
+      return { failed: [...failed] };
+    }
+
+    if (options.awaitSideEffects) {
+      // Helicone's SQS consumer: the batch is deleted only after these finished
+      // (a message whose handlers failed above went to Helicone's DLQ, as before).
+      const verdict =
+        options.awaitSideEffects.mayStartSideEffects?.() === false
+          ? ({ done: false, reason: "draining" } as const)
+          : await awaitSideEffects(
+              [
+                () => this.logPosthogEvents(posthogHandler, logMetaData),
+                () => this.logLytixEvents(lytixHandler, logMetaData),
+                () => this.logSegmentEvents(segmentHandler, logMetaData),
+                () => this.logWebhooks(webhookHandler, logMetaData),
+              ],
+              sideEffectsTimeoutMs()
+            );
+      const reports = [
+        ...posthogHandler.reports,
+        ...lytixHandler.reports,
+        ...segmentHandler.reports,
+        ...webhookHandler.reports,
+      ];
+      logUndelivered(reports);
+      if (!verdict.done || needsRedelivery(reports)) {
+        console.error(
+          `SQS consumer: side effects not finished (${verdict.done ? "no answer" : verdict.reason}) for requests ${logMessages
             .map((message) => message.log.request.id)
             .join(",")}; left for redelivery`
         );

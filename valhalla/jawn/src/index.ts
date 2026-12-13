@@ -165,6 +165,7 @@ if (SQS_ENABLED && isExperientialClickhouse()) {
   );
 }
 
+let sqsConsumers: ReturnType<typeof startSQSConsumers> | undefined;
 if (SQS_ENABLED) {
   console.log("Starting SQS consumers");
   startConsumers({
@@ -174,7 +175,7 @@ if (SQS_ENABLED) {
     scoresDlqCount: 0,
     backFillCount: 0,
   });
-  startSQSConsumers({
+  sqsConsumers = startSQSConsumers({
     dlqCount: DLQ_WORKER_COUNT,
     normalCount: NORMAL_WORKER_COUNT,
     scoresCount: SCORES_WORKER_COUNT,
@@ -394,11 +395,14 @@ const SHUTDOWN_DRAIN_SECONDS = shutdownDrainSeconds();
 
 /**
  * Seconds a stopping log consumer has to finish the messages it holds, side
- * effects included (lib/experiential/experientialConsumer.ts): a message whose
- * side effects could not finish in time does not start them and is handed
- * back. 25 (the default) as before; on Experiential's consumer deployment set
- * it above EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS, and keep the pod's
- * termination grace above it plus 30 s (the HTTP server's close).
+ * effects included: Experiential's consumer (lib/experiential/experientialConsumer.ts)
+ * and Helicone's SQS consumer threads (lib/clients/sqsConsumers/sqsConsumers.ts)
+ * alike. A message whose side effects could not finish in time does not start
+ * them and is handed back. 25 (the default) as before; set it above
+ * EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS to let a started batch finish, and
+ * keep the pod's termination grace above JAWN_SHUTDOWN_DRAIN_SECONDS plus it
+ * plus 30 s (the HTTP server's close). A batch still in hand when the process
+ * ends is not deleted: it comes back after the queue's visibility timeout.
  */
 function consumerDrainSeconds(): number {
   const value = Number(process.env.EXPERIENTIAL_CONSUMER_DRAIN_SECONDS ?? "25");
@@ -430,10 +434,14 @@ async function gracefulShutdown(signal: string) {
   // The consumer takes nothing new and finishes the messages it holds, side
   // effects included, for at most EXPERIENTIAL_CONSUMER_DRAIN_SECONDS (an
   // unfinished one is redelivered).
-  if (experientialConsumer) {
+  if (experientialConsumer || sqsConsumers) {
     const drainMs = CONSUMER_DRAIN_SECONDS * 1000;
+    const deadline = Date.now() + drainMs;
     await Promise.race([
-      experientialConsumer.stop(Date.now() + drainMs),
+      Promise.all([
+        experientialConsumer?.stop(deadline),
+        sqsConsumers?.stop(deadline),
+      ]),
       new Promise((resolve) => setTimeout(resolve, drainMs)),
     ]);
   }

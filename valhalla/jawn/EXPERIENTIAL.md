@@ -240,6 +240,34 @@ these requests). Each message runs in its organization's ClickHouse scope. A mes
 is deleted only after its handlers finished; a failure is redelivered, then
 dead-lettered (at least once). AWS credentials come from the pod's role.
 
+## Helicone's SQS consumer: nothing lost on a restart (lib/clients/sqsConsumers/sqsConsumers.ts)
+
+Helicone's own SQS consumer (`SQS_ENABLED=true`, worker threads) used to fire PostHog,
+Lytix, Segment and webhooks without awaiting them ("best effort", as on Helicone's
+`main`), then delete the batch; its threads had no stop, so `SIGTERM` (any deploy or
+crash) ended them mid-batch, and whatever was in flight, posthog-node's unflushed
+buffer included, was lost after its message was already deleted. Now:
+
+- the consumer passes `awaitSideEffects` to `LogManager.processLogEntries`: the four side
+  effects are awaited and bounded (`EXPERIENTIAL_SIDE_EFFECTS_TIMEOUT_SECONDS`, 150), under
+  ids stable across redeliveries (the webhook's `request_id`, PostHog's event uuid,
+  Segment's messageId, Lytix's logId), exactly as on Experiential's consumer; a batch
+  is deleted only after they finished, and an unfinished batch is left for redelivery
+  (at least once; receivers merge copies by those ids). The async-log routes and the
+  Kafka consumer keep Helicone's best-effort behavior;
+- on `SIGTERM` the main thread sends every consumer thread a stop: no new receive, the
+  batch in hand finishes, and one whose side effects could not finish before the
+  deadline does not start them and is handed back at once (visibility 0). The bound is
+  `EXPERIENTIAL_CONSUMER_DRAIN_SECONDS` (25), shared with Experiential's consumer; keep
+  `terminationGracePeriodSeconds` above `JAWN_SHUTDOWN_DRAIN_SECONDS` plus it plus 30 s.
+  A batch still in hand when the process ends is not deleted: it comes back after the
+  queue's visibility timeout. Keep that timeout above the side-effects bound, or a slow
+  batch is also received by another replica (still at least once, merged by id).
+
+`lib/clients/sqsConsumers/__tests__/sqsConsumers.test.ts` kills a consumer mid-batch and
+checks that every sent event is delivered, exactly once after merging by request id;
+`managers/__tests__/LogManager.experientialConsumer.test.ts` covers the awaiting.
+
 ## Availability (zero interruption)
 
 One replica fails every dashboard read while it restarts (measured: 100% for 39 s

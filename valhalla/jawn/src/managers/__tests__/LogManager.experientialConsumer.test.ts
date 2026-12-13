@@ -321,3 +321,67 @@ describe("side effects on Experiential's consumer", () => {
     ]);
   });
 });
+
+describe("side effects on Helicone's SQS consumer (awaitSideEffects)", () => {
+  const SIDE_EFFECTS = ["PostHogHandler", "LytixHandler", "SegmentLogHandler", "WebhookHandler"];
+  afterEach(() => {
+    record.results = [];
+    record.hold = new Map();
+    record.throwIn = new Set();
+    record.reports = new Map();
+    record.failFor = new Set();
+  });
+
+  it("awaits PostHog, Lytix, Segment and webhooks before it answers, under stable ids", async () => {
+    record.built = [];
+    let release: () => void = () => undefined;
+    record.hold.set("WebhookHandler", new Promise<void>((resolve) => (release = resolve)));
+    const a = message("req-a");
+    let answered = false;
+    const pending = new LogManager()
+      .processLogEntries([a], {}, { awaitSideEffects: {} })
+      .then((outcome) => {
+        answered = true;
+        return outcome;
+      });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(answered).toBe(false); // the webhook has not answered yet
+    release();
+    const outcome = await pending;
+    expect(outcome.failed).toEqual([]);
+    expect(SIDE_EFFECTS.every((name) => record.results.includes(name))).toBe(true);
+    const options = (name: string) => record.built.find((b) => b.name === name)?.options;
+    expect(options("PostHogHandler")).toEqual({ awaitDelivery: true });
+    expect(options("SegmentLogHandler")).toEqual({ stableMessageIds: true });
+    // Helicone's own chain otherwise: it authenticates, and webhooks wait for the log.
+    expect(record.built.some((b) => b.name === "AuthenticationHandler")).toBe(true);
+    expect(options("WebhookHandler")).toEqual({ waitForLogging: true });
+  });
+
+  it("a side effect that failed leaves the batch for redelivery", async () => {
+    record.throwIn = new Set(["WebhookHandler"]);
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const a = message("req-a");
+    const b = message("req-b");
+    const outcome = await new LogManager().processLogEntries([a, b], {}, { awaitSideEffects: {} });
+    expect(outcome.failed).toEqual([a, b]);
+  });
+
+  it("while stopping, side effects that could not finish do not start; the batch is left for redelivery", async () => {
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const a = message("req-a");
+    const outcome = await new LogManager().processLogEntries(
+      [a],
+      {},
+      { awaitSideEffects: { mayStartSideEffects: () => false } }
+    );
+    expect(outcome.failed).toEqual([a]);
+    expect(SIDE_EFFECTS.some((name) => record.results.includes(name))).toBe(false);
+  });
+
+  it("without it (Helicone's original, async-log routes) they are not awaited", async () => {
+    record.hold.set("WebhookHandler", new Promise<void>(() => undefined));
+    const outcome = await new LogManager().processLogEntries([message("req-a")], {});
+    expect(outcome.failed).toEqual([]);
+  });
+});
