@@ -1,0 +1,102 @@
+name: Publish self-hosted all-in-one image
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full commit SHA at the tip of public main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-helicone-all-in-one
+  cancel-in-progress: false
+
+env:
+  IMAGE: helicone/helicone-all-in-one
+  EXPECTED_SHA: ${{ inputs.expected_sha }}
+
+jobs:
+  build:
+    if: github.repository == 'Helicone/helicone' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      ARCH: ${{ matrix.arch }}
+    outputs:
+      amd64: ${{ steps.tested.outputs.amd64 }}
+      arm64: ${{ steps.tested.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify revision and packaging
+        run: |
+          python3 docker/release_all_in_one.py check-main "$EXPECTED_SHA"
+          python3 docker/tests/test_self_host_secrets.py
+          python3 docker/tests/test_all_in_one_release.py
+      - uses: ./.github/actions/free-disk-space
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Log in to Docker Hub
+        env:
+          USERNAME: ${{ vars.DOCKER_USERNAME }}
+          PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: printf '%s' "$PASSWORD" | docker login docker.io --username "$USERNAME" --password-stdin
+      - name: Reuse a previously published commit on retry
+        id: existing
+        run: python3 docker/release_all_in_one.py find-platform "$EXPECTED_SHA" "$ARCH" >> "$GITHUB_OUTPUT"
+      - name: Build the native platform image by digest
+        if: steps.existing.outputs.digest == ''
+        run: |
+          docker buildx build --platform "linux/$ARCH" --provenance=false --sbom=false \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "$RUNNER_TEMP/build.json" .
+          docker buildx prune --force
+      - name: Test the published platform digest
+        id: tested
+        env:
+          EXISTING_DIGEST: ${{ steps.existing.outputs.digest }}
+        run: |
+          digest="$EXISTING_DIGEST"
+          if [ -z "$digest" ]; then
+            digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/build.json")
+          fi
+          ref="$IMAGE@$digest"
+          docker pull --platform "linux/$ARCH" "$ref"
+          test "$(docker image inspect --format '{{.Architecture}}' "$ref")" = "$ARCH"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref")" = "$GITHUB_SHA"
+          docker/tests/smoke-all-in-one.sh "$ref"
+          echo "$ARCH=$digest" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: build
+    if: github.repository == 'Helicone/helicone' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Log in to Docker Hub
+        env:
+          USERNAME: ${{ vars.DOCKER_USERNAME }}
+          PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: printf '%s' "$PASSWORD" | docker login docker.io --username "$USERNAME" --password-stdin
+      - name: Publish the immutable commit tag and promote latest
+        env:
+          DIGEST_AMD64: ${{ needs.build.outputs.amd64 }}
+          DIGEST_ARM64: ${{ needs.build.outputs.arm64 }}
+        run: python3 docker/release_all_in_one.py promote "$EXPECTED_SHA"

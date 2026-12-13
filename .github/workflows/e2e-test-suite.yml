@@ -41,7 +41,11 @@ jobs:
           version: latest
 
       - name: Start Clickhouse and Minio
-        run: cd docker && docker compose up minio minio-setup clickhouse -d
+        run: |
+          docker/self-host-secrets.sh init docker/.env
+          while IFS="=" read -r name value; do printf '::add-mask::%s\n' "$value"; done < docker/.env
+          (umask 077; grep -E '^(S3_ACCESS_KEY|S3_SECRET_KEY|HELICONE_MANUAL_ACCESS_KEY)=' docker/.env > worker/.dev.vars)
+          docker compose -f docker/docker-compose.yml up minio minio-setup clickhouse -d
 
       - name: Start Supabase
         run: |
@@ -128,12 +132,18 @@ jobs:
         run: |
           cd valhalla/jawn
           cp .env.hosted.example .env
+          set -a
+          source ../../worker/.dev.vars
+          set +a
           yarn install
           yarn dev &
           sleep 10
 
       - name: Run E2E Tests
         run: |
+          set -a
+          source worker/.dev.vars
+          set +a
           cd e2e
           yarn install
           # tests/nightly needs live provider keys and runs in the nightly workflow

@@ -27,6 +27,7 @@ Please clone our Repo and follow the instructions below.
 ```bash
 git clone git@github.com:Helicone/helicone.git
 cd helicone
+docker/self-host-secrets.sh init docker/.env
 ```
 
 ## Step 1 - Install all the things
@@ -56,10 +57,11 @@ pip install tabulate requests minio yarl
 python3 clickhouse/ch_hcone.py --restart --no-password --url http://localhost:18123
 
 # Start Minio (S3 compatible object storage)
-python3 minio_hcone.py --restart
+set -a; . docker/.env; set +a
+python3 minio_hcone.py --start
 
 # Start Postgres
-docker run -d --name helicone-postgres-flyway-test -e POSTGRES_DB=helicone_test -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=testpassword -p 54388:5432 -v postgres_flyway_data:/var/lib/postgresql/data postgres:17.4
+docker run -d --name helicone-postgres-flyway-test -e POSTGRES_DB=helicone_test -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=testpassword -p 127.0.0.1:54388:5432 -v postgres_flyway_data:/var/lib/postgresql/data postgres:17.4
 flyway migrate -configFiles=supabase/flyway.conf
 ```
 
@@ -75,6 +77,7 @@ In a new terminal tab, run the following:
 
 ```bash
 nvm use 20
+set -a; . docker/.env; set +a
 cd valhalla/jawn
 cp .env.example .env
 yarn && yarn dev
@@ -86,7 +89,8 @@ In a new terminal tab, run the following:
 
 ```bash
 nvm use 20
-cp .env.example web/.env
+set -a; . docker/.env; set +a
+cp web/.env.example web/.env
 cd web
 yarn
 yarn dev:local -p 3000

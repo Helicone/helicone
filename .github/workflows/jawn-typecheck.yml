@@ -39,3 +39,6 @@ jobs:
       - name: Run TypeScript compiler
         run: yarn tsc
         working-directory: valhalla/jawn
+
+      - name: Run organization authorization regression tests
+        run: yarn test:jawn organizationScope.test.ts orgAuthz.test.ts OrganizationManager.members.test.ts --runInBand
