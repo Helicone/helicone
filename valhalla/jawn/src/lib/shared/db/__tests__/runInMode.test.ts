@@ -355,3 +355,53 @@ describe("PgBouncer's cached login failure after a resume", () => {
     }
   });
 });
+
+describe("runInMode keeps nothing per call", () => {
+  // `gc` without --expose-gc: V8 lets the flag be set at run time, and a fresh
+  // context then sees the function.
+  function collect(): void {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    require("v8").setFlagsFromString("--expose-gc");
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const gc = require("vm").runInNewContext("gc") as () => void;
+    gc();
+    gc();
+  }
+
+  test("10k prompt creates through runInMode leave the heap flat", async () => {
+    await reader.poll();
+    // Plain stubs, not jest mocks: a mock records every call's arguments.
+    const realStore = S3Client.prototype.store;
+    S3Client.prototype.store = (async () => ({ data: "ok", error: null })) as any;
+    const manager = new Prompt2025Manager({ organizationId: "11111111-1111-1111-1111-111111111111", userId: "u" } as any);
+    const create = async (i: number) => {
+      const result = await manager.createPrompt({
+        name: `p-${i}`,
+        tags: ["t"],
+        promptBody: { model: "m", messages: [{ role: "system", content: "x".repeat(2000) }] } as any,
+      });
+      expect(result.error).toBeNull();
+    };
+    try {
+      for (let i = 0; i < 1000; i++) {
+        await create(i);
+        calls.length = 0; // the fake's own statement log
+        commits.length = 0;
+      }
+      collect();
+      const before = process.memoryUsage().heapUsed;
+      for (let i = 0; i < 10000; i++) {
+        await create(i);
+        calls.length = 0;
+        commits.length = 0;
+      }
+      collect();
+      const grown = process.memoryUsage().heapUsed - before;
+      expect(transactionScope.getStore()).toBeUndefined();
+      // The leak this guards against kept ~75 KB per create (750 MB here).
+      expect(grown).toBeLessThan(10 * 1024 * 1024);
+    } finally {
+      S3Client.prototype.store = realStore;
+    }
+  }, 120000);
+});
