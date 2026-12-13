@@ -38,6 +38,8 @@ export const NON_DATA_LINES = [
   "event: response.content_part.done",
   "event: response.output_item.done",
   "event: response.completed",
+  "event: response.incomplete",
+  "event: response.failed",
   "event: response.reasoning_summary_part.added",
   "event: response.reasoning_summary_text.delta",
   "event: response.reasoning_summary_text.done",

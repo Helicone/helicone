@@ -200,17 +200,20 @@ export function recursivelyConsolidateToolCalls(
 
 /**
  * Consolidates OpenAI Responses API streaming events into a complete response object.
- * The response.completed event contains the full response, so we extract that directly.
- * Falls back to manual consolidation if response.completed is not found.
+ * A terminal event contains the full response.
+ * Falls back to manual consolidation if no terminal response is found.
  */
 export function consolidateResponsesAPIFields(responseBody: any[]): any {
-  // Find the response.completed event - it contains the complete response
-  const completedEvent = responseBody.find(
-    (item) => item?.type === "response.completed"
+  const terminalEvent = responseBody.find(
+    (item) =>
+      item?.response &&
+      (item.type === "response.completed" ||
+        item.type === "response.incomplete" ||
+        item.type === "response.failed")
   );
 
-  if (completedEvent?.response) {
-    return completedEvent.response;
+  if (terminalEvent) {
+    return terminalEvent.response;
   }
 
   // Fallback: manual consolidation from individual events
