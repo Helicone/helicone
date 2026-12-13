@@ -276,7 +276,11 @@ buffer included, was lost after its message was already deleted. Now:
   a 4 KB response (the webhook body, truncated by Helicone to at most 10 KB per side, plus
   the SQS message); 64 MB holds about 4,500 such messages, enough for 150 messages a
   second per thread through the 30 s wait (at least 2,600 messages, 87 a second, at
-  Helicone's largest webhook). (Awaiting the wait inside each batch held a thread 30 s
+  Helicone's largest webhook). Settlement is per message: a message whose side effect or webhook
+  got no answer stays for redelivery and the rest of its batch is deleted (Helicone
+  production reads batches of 100, `helicone_settings` `sqs:request-response-logs`); a
+  batch a processing slot finished always enters the scheduler whole, and only the next
+  receive waits for room. (Awaiting the wait inside each batch held a thread 30 s
   per batch, about 20 messages a minute in the cd2 rehearsal, and kept every held log's
   bodies in memory.) At a stop the scheduler waits for its batches until the deadline
   and hands back any still unsent;

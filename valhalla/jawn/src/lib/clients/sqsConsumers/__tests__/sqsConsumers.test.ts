@@ -13,6 +13,7 @@ import {
   consumerStop,
   handleBatch,
   maxInFlightBatches,
+  perMessageResult,
   mayStartSideEffects,
   pipelinedConsume,
   requestStop,
@@ -526,4 +527,116 @@ test("the deferred budget counts what a held message really costs (measured heap
   const heap = process.memoryUsage().heapUsed - before;
   expect(d.held().bytes / heap).toBeGreaterThan(0.85);
   expect(d.held().bytes / heap).toBeLessThan(1.3);
+});
+
+describe("100-message batches (production's messagesPerMiniBatch)", () => {
+  const prepared = (id: string) => ({
+    destination: "https://hooks.example.com/h",
+    body: JSON.stringify({ request_id: id }),
+    headers: {},
+  });
+  const hundred = async (queue: FakeQueue, prefix: string) => {
+    for (let i = 0; i < 100; i++) queue.send(`${prefix}${i}`);
+    return queue.pull(100);
+  };
+
+  test("one message's failure leaves only that message: the other 99 are deleted", async () => {
+    const queue = new FakeQueue(60_000);
+    const batch = await hundred(queue, "m");
+    await handleBatch(queue, batch, async (messages) => ({
+      finished: false,
+      failedMessages: [messages[42]],
+    }));
+    expect(queue.deleted).toHaveLength(99);
+    expect(queue.size).toBe(1);
+    expect(queue.deleted).not.toContain("m42");
+  });
+
+  test("one webhook with no answer in 100 leaves 1 message, the 99 others are deleted after their webhooks", async () => {
+    const queue = new FakeQueue(60_000);
+    const batch = await hundred(queue, "w");
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const deferred = new DeferredWebhooks(queue, {
+      maxBytes: 64 * 1024 * 1024,
+      maxMessages: 20_000,
+      waitMs: 5,
+      deliver: async (p) =>
+        JSON.parse(p.body).request_id === "w7"
+          ? { message: "timeout", outcome: { status: "retry", detail: "timeout" } }
+          : { message: "ok", outcome: { status: "delivered" } },
+    });
+    await handleBatch(
+      queue,
+      batch,
+      async (messages) => ({
+        finished: true,
+        deferredWebhooks: messages.map((m) => ({ requestId: m.MessageId!, prepared: prepared(m.MessageId!), message: m })),
+      }),
+      deferred,
+    );
+    expect(queue.deleted).toEqual([]); // waiting for their webhooks
+    await deferred.drain(Date.now() + 1000);
+    expect(queue.deleted).toHaveLength(99);
+    expect(queue.deleted).not.toContain("w7");
+    expect(queue.released).toEqual([]);
+  });
+
+  test("a partly full scheduler takes a whole 100-message batch without holding the slot; only the next receive waits", async () => {
+    const queue = new FakeQueue(60_000);
+    let open: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (open = r));
+    const deferred = new DeferredWebhooks(queue, {
+      maxBytes: 64 * 1024 * 1024,
+      maxMessages: 150,
+      waitMs: 0,
+      deliver: async () => {
+        await gate;
+        return { message: "ok", outcome: { status: "delivered" } };
+      },
+    });
+    const withWebhooks = async (messages: SQSMessage[]) => ({
+      finished: true,
+      deferredWebhooks: messages.map((m) => ({ requestId: m.MessageId!, prepared: prepared(m.MessageId!), message: m })),
+    });
+    await handleBatch(queue, await hundred(queue, "a"), withWebhooks, deferred);
+    expect(deferred.held().messages).toBe(100);
+    expect(deferred.hasRoom()).toBe(true); // 100 of 150
+    const started = Date.now();
+    await handleBatch(queue, await hundred(queue, "b"), withWebhooks, deferred);
+    expect(Date.now() - started).toBeLessThan(100); // the slot was not held
+    expect(deferred.held().messages).toBe(200); // accepted whole, over the budget
+    expect(deferred.hasRoom()).toBe(false); // the next receive waits
+    open();
+    await deferred.drain(Date.now() + 1000);
+    expect(queue.deleted).toHaveLength(200);
+    expect(deferred.hasRoom()).toBe(true);
+  });
+
+  test("perMessageResult maps LogManager's outcome back to the SQS messages", () => {
+    const messages = [{ MessageId: "1" }, { MessageId: "2" }] as SQSMessage[];
+    const mapped = [{ log: { request: { id: "r1" } } }, { log: { request: { id: "r2" } } }];
+    const result = perMessageResult(messages, mapped, {
+      failed: [mapped[1]],
+      deferredWebhooks: [{ requestId: "r1", prepared: prepared("r1") }],
+    }) as Exclude<ReturnType<typeof perMessageResult>, boolean | void>;
+    expect(result.failedMessages).toEqual([messages[1]]);
+    expect(result.deferredWebhooks?.[0].message).toBe(messages[0]);
+  });
+
+  test("scores at 200: one batch at a time, deleted whole", async () => {
+    const queue = new FakeQueue(60_000);
+    for (let i = 0; i < 200; i++) queue.send(`s${i}`);
+    await withMessages({
+      queueUrl: "fake",
+      sizeSetting: "sqs:helicone-scores",
+      queue,
+      countOf: async () => 200,
+      idleMs: 5,
+      process: async (messages) => {
+        expect(messages).toHaveLength(200);
+        return true;
+      },
+    });
+    expect(queue.deleted).toHaveLength(200);
+  });
 });

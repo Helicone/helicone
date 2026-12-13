@@ -24,7 +24,6 @@ import {
   SideEffectReport,
   destinationHost,
   logUndelivered,
-  needsRedelivery,
 } from "../../experiential/sideEffects";
 
 /** Helicone's wait between storing a log and sending its webhook. */
@@ -40,8 +39,19 @@ export interface DeferredQueue {
 }
 
 export interface DeferredBatch {
+  /** The messages held: deleted once their own webhooks were answered. */
   messages: SQSMessage[];
-  webhooks: { requestId: string; prepared: PreparedWebhook }[];
+  /**
+   * Each webhook with the message it came from. A message whose webhook got
+   * no answer stays for redelivery; the others are deleted (a 100-message
+   * batch never repeats 99 webhooks for one). Without `message`, a webhook
+   * with no answer leaves the whole batch.
+   */
+  webhooks: {
+    requestId: string;
+    prepared: PreparedWebhook;
+    message?: SQSMessage;
+  }[];
 }
 
 export interface DeferredOptions {
@@ -170,15 +180,25 @@ export class DeferredWebhooks {
           return; // handed back at a stop meanwhile
         }
         entry.settled = true;
-        if (needsRedelivery(reports)) {
+        const unanswered = batch.webhooks.filter(
+          (_, index) => reports[index].outcome.status === "retry",
+        );
+        let deletable = batch.messages;
+        if (unanswered.length > 0) {
           console.error(
-            `SQS consumer: webhooks got no answer for requests ${batch.webhooks
+            `SQS consumer: webhooks got no answer for requests ${unanswered
               .map((w) => w.requestId)
               .join(",")}; left for redelivery`,
           );
-          return;
+          deletable = unanswered.every((w) => w.message !== undefined)
+            ? batch.messages.filter(
+                (m) => !unanswered.some((w) => w.message === m),
+              )
+            : [];
         }
-        await this.queue.delete(batch.messages);
+        if (deletable.length > 0) {
+          await this.queue.delete(deletable);
+        }
       } catch (error) {
         entry.settled = true;
         console.error(

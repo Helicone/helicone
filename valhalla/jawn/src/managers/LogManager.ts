@@ -406,15 +406,36 @@ export class LogManager {
         ...webhookHandler.reports,
       ];
       logUndelivered(reports);
-      if (!verdict.done || needsRedelivery(reports)) {
+      // A side effect with no answer redelivers only its own message (a
+      // 100-message batch does not repeat 99 others); a timeout or an
+      // unattributed report redelivers the batch.
+      const unanswered = new Set(
+        reports
+          .filter((report) => report.outcome.status === "retry")
+          .map((report) => report.requestId),
+      );
+      const redeliver =
+        !verdict.done || unanswered.has("")
+          ? logMessages
+          : logMessages.filter((message) =>
+              unanswered.has(message.log.request.id),
+            );
+      if (redeliver.length > 0) {
         console.error(
-          `SQS consumer: side effects not finished (${verdict.done ? "no answer" : verdict.reason}) for requests ${logMessages
+          `SQS consumer: side effects not finished (${verdict.done ? "no answer" : verdict.reason}) for requests ${redeliver
             .map((message) => message.log.request.id)
             .join(",")}; left for redelivery`,
         );
-        logMessages.forEach((message) => failed.add(message));
+        redeliver.forEach((message) => failed.add(message));
       }
-      return { failed: [...failed], deferredWebhooks: webhookHandler.deferred };
+      const failedIds = new Set([...failed].map((m) => m.log.request.id));
+      return {
+        failed: [...failed],
+        // A message left for redelivery sends its webhooks on that run.
+        deferredWebhooks: webhookHandler.deferred.filter(
+          (w) => !failedIds.has(w.requestId),
+        ),
+      };
     }
 
     // BEST EFFORT LOGGING

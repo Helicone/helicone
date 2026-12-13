@@ -117,7 +117,16 @@ export interface QueueDeps {
 export type BatchResult =
   | boolean
   | void
-  | { finished: boolean; deferredWebhooks?: DeferredBatch["webhooks"] };
+  | {
+      finished: boolean;
+      /**
+       * The messages left for redelivery when not all of them: the others are
+       * deleted (a 100-message batch is not redone for one). Unset with
+       * `finished: false` means all.
+       */
+      failedMessages?: SQSMessage[];
+      deferredWebhooks?: DeferredBatch["webhooks"];
+    };
 
 function awsQueue(queueUrl: string): QueueDeps {
   return {
@@ -235,27 +244,81 @@ export async function handleBatch(
     await queue.release(messages);
     return;
   }
-  let finished = false;
+  let failed: SQSMessage[] = messages;
   let webhooks: DeferredBatch["webhooks"] = [];
   try {
     const result = await process(messages);
     if (typeof result === "object" && result !== null) {
-      finished = result.finished;
+      failed = result.failedMessages ?? (result.finished ? [] : messages);
       webhooks = result.deferredWebhooks ?? [];
     } else {
-      finished = result !== false;
+      failed = result === false ? messages : [];
     }
   } catch (error) {
     console.error("Error processing messages:", error);
   }
-  if (finished && webhooks.length > 0 && deferred) {
-    // Deleted once its webhooks are sent (deferredWebhooks.ts); this slot is free now.
-    void deferred.add({ messages, webhooks });
-  } else if (finished) {
-    await queue.delete(messages);
-  } else if (consumerStop.stopping) {
-    await queue.release(messages);
+  const failedSet = new Set(failed);
+  const finished = messages.filter((m) => !failedSet.has(m));
+  // Messages with webhooks still to send wait for them (deferredWebhooks.ts);
+  // this slot is free either way.
+  const waiting = new Set(
+    webhooks
+      .map((w) => w.message)
+      .filter((m): m is SQSMessage => m !== undefined),
+  );
+  if (deferred && webhooks.length > 0 && waiting.size === 0) {
+    // Webhooks not attributed to a message: the batch waits for them whole.
+    if (failed.length === 0) {
+      void deferred.add({ messages, webhooks });
+    } else if (consumerStop.stopping) {
+      await queue.release(failed);
+    }
+    return;
   }
+  const deleteNow = finished.filter((m) => !(deferred && waiting.has(m)));
+  if (deferred && waiting.size > 0) {
+    void deferred.add({
+      messages: finished.filter((m) => waiting.has(m)),
+      webhooks: webhooks.filter((w) => w.message && !failedSet.has(w.message)),
+    });
+  }
+  if (deleteNow.length > 0) {
+    await queue.delete(deleteNow);
+  }
+  if (failed.length > 0 && consumerStop.stopping) {
+    await queue.release(failed);
+  }
+}
+
+/**
+ * LogManager's outcome per SQS message (mapped[i] came from messages[i]): its
+ * failed messages, and each deferred webhook with the message it belongs to.
+ */
+export function perMessageResult(
+  messages: SQSMessage[],
+  mapped: unknown[],
+  outcome: {
+    failed: unknown[];
+    deferredWebhooks?: {
+      requestId: string;
+      prepared: DeferredBatch["webhooks"][number]["prepared"];
+    }[];
+  },
+): BatchResult {
+  const failed = new Set(outcome.failed);
+  const byRequestId = new Map<string, SQSMessage>();
+  mapped.forEach((m, i) => {
+    const id = (m as { log?: { request?: { id?: string } } })?.log?.request?.id;
+    if (id !== undefined) byRequestId.set(id, messages[i]);
+  });
+  return {
+    finished: failed.size === 0,
+    failedMessages: messages.filter((_, i) => failed.has(mapped[i])),
+    deferredWebhooks: (outcome.deferredWebhooks ?? []).map((w) => ({
+      ...w,
+      message: byRequestId.get(w.requestId),
+    })),
+  };
 }
 
 /** Batches one consumer thread holds at once (SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES). */
@@ -371,10 +434,7 @@ export async function consumeRequestResponseLogs() {
           },
         },
       );
-      return {
-        finished: outcome.failed.length === 0,
-        deferredWebhooks: outcome.deferredWebhooks,
-      };
+      return perMessageResult(messages, mappedMessages, outcome);
     },
   });
 }
@@ -399,10 +459,7 @@ export async function consumeRequestResponseLogsLowPriority() {
           },
         },
       );
-      return {
-        finished: outcome.failed.length === 0,
-        deferredWebhooks: outcome.deferredWebhooks,
-      };
+      return perMessageResult(messages, mappedMessages, outcome);
     },
   });
 }
@@ -427,10 +484,7 @@ export async function consumeRequestResponseLogsDlq() {
           },
         },
       );
-      return {
-        finished: outcome.failed.length === 0,
-        deferredWebhooks: outcome.deferredWebhooks,
-      };
+      return perMessageResult(messages, mappedMessages, outcome);
     },
   });
 }

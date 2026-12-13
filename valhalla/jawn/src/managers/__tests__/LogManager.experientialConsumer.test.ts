@@ -12,6 +12,7 @@ const record: {
   throwIn: Set<string>;
   // What each handler reports after its run (lib/experiential/sideEffects.ts).
   reports: Map<string, unknown[]>;
+  deferred: Map<string, { requestId: string; prepared: unknown }[]>;
 } = {
   built: [],
   ran: [],
@@ -20,6 +21,7 @@ const record: {
   hold: new Map(),
   throwIn: new Set(),
   reports: new Map(),
+  deferred: new Map(),
 };
 
 function recorderModule(name: string) {
@@ -28,6 +30,10 @@ function recorderModule(name: string) {
       private next: { handle: (c: unknown) => Promise<unknown> } | null = null;
       get reports() {
         return record.reports.get(name) ?? [];
+      }
+      // WebhookHandler's prepared webhooks (deferDelivery): what each test set.
+      get deferred() {
+        return record.deferred.get(name) ?? [];
       }
       constructor(...args: unknown[]) {
         record.built.push({ name, options: args[args.length - 1] });
@@ -366,6 +372,24 @@ describe("side effects on Helicone's SQS consumer (awaitSideEffects)", () => {
     expect(outcome.failed).toEqual([]);
     const options = (name: string) => record.built.find((b) => b.name === name)?.options;
     expect(options("WebhookHandler")).toEqual({ waitForLogging: true, deferDelivery: true });
+  });
+
+  it("a side effect with no answer redelivers only its own message, and its webhook waits for that run", async () => {
+    record.reports = new Map([
+      ["PostHogHandler", [{ effect: "posthog", requestId: "req-b", destination: "x", outcome: { status: "retry", detail: "timeout" } }]],
+    ]);
+    record.deferred = new Map([
+      ["WebhookHandler", [{ requestId: "req-a", prepared: {} }, { requestId: "req-b", prepared: {} }]],
+    ]);
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const a = message("req-a");
+    const b = message("req-b");
+    const outcome = await new LogManager().processLogEntries([a, b], {}, {
+      awaitSideEffects: { deferWebhooks: true },
+    });
+    expect(outcome.failed).toEqual([b]);
+    expect(outcome.deferredWebhooks?.map((w) => w.requestId)).toEqual(["req-a"]);
+    record.deferred = new Map();
   });
 
   it("a side effect that failed leaves the batch for redelivery", async () => {
