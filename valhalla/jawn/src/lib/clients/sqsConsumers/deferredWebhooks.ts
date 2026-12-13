@@ -58,7 +58,7 @@ function bytesOf(batch: DeferredBatch): number {
     bytes += w.prepared.body.length + w.prepared.destination.length + 256;
   }
   for (const m of batch.messages) {
-    bytes += (m.ReceiptHandle?.length ?? 0) + 128;
+    bytes += (m.Body?.length ?? 0) + (m.ReceiptHandle?.length ?? 0) + 512;
   }
   return bytes;
 }

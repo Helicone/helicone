@@ -272,7 +272,11 @@ buffer included, was lost after its message was already deleted. Now:
   the messages; a webhook with no answer leaves its batch for redelivery. What it holds
   is bounded by `SQS_CONSUMER_DEFERRED_MAX_MB` (64 per thread) and
   `SQS_CONSUMER_DEFERRED_MAX_MESSAGES` (20,000); a full scheduler stops the thread's
-  receives until a batch settles. (Awaiting the wait inside each batch held a thread 30 s
+  receives until a batch settles. A held message costs about 14.5 KB with an 8 KB request and
+  a 4 KB response (the webhook body, truncated by Helicone to at most 10 KB per side, plus
+  the SQS message); 64 MB holds about 4,500 such messages, enough for 150 messages a
+  second per thread through the 30 s wait (at least 2,600 messages, 87 a second, at
+  Helicone's largest webhook). (Awaiting the wait inside each batch held a thread 30 s
   per batch, about 20 messages a minute in the cd2 rehearsal, and kept every held log's
   bodies in memory.) At a stop the scheduler waits for its batches until the deadline
   and hands back any still unsent;

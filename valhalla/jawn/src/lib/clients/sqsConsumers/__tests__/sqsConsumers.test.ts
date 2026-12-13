@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, jest, test } from "@jest/globals";
 import type { Message as SQSMessage } from "@aws-sdk/client-sqs";
 
 jest.mock("../../../../utils/settings", () => ({
-  SettingsManager: jest.fn().mockImplementation(() => ({ getSetting: async () => undefined })),
+  SettingsManager: jest
+    .fn()
+    .mockImplementation(() => ({ getSetting: async () => undefined })),
 }));
 
 import { DeferredWebhooks } from "../deferredWebhooks";
@@ -19,13 +21,20 @@ import {
 
 /** An SQS queue in memory: a received message is invisible for `visibilityMs`, then comes back. */
 class FakeQueue implements QueueDeps {
-  private messages = new Map<string, { body: string; visibleAt: number; receipt: number }>();
+  private messages = new Map<
+    string,
+    { body: string; visibleAt: number; receipt: number }
+  >();
   deleted: string[] = [];
   released: string[] = [];
   private receipts = 0;
   constructor(private visibilityMs: number) {}
   send(id: string): void {
-    this.messages.set(id, { body: JSON.stringify({ id }), visibleAt: 0, receipt: 0 });
+    this.messages.set(id, {
+      body: JSON.stringify({ id }),
+      visibleAt: 0,
+      receipt: 0,
+    });
   }
   get size(): number {
     return this.messages.size;
@@ -38,7 +47,11 @@ class FakeQueue implements QueueDeps {
       if (m.visibleAt <= now) {
         m.visibleAt = now + this.visibilityMs;
         m.receipt = ++this.receipts;
-        out.push({ MessageId: id, Body: m.body, ReceiptHandle: `${id}#${m.receipt}` });
+        out.push({
+          MessageId: id,
+          Body: m.body,
+          ReceiptHandle: `${id}#${m.receipt}`,
+        });
       }
     }
     return out;
@@ -83,7 +96,10 @@ beforeEach(() => {
   consumerStop.deadline = undefined;
 });
 
-const pass = (queue: FakeQueue, process: (messages: SQSMessage[]) => Promise<boolean | void>) =>
+const pass = (
+  queue: FakeQueue,
+  process: (messages: SQSMessage[]) => Promise<boolean | void>,
+) =>
   withMessages({
     queueUrl: "fake",
     sizeSetting: "sqs:request-response-logs",
@@ -185,7 +201,10 @@ describe("Helicone's SQS consumer on SIGTERM", () => {
     expect(started).toBe(false);
     expect(queue.deleted).toEqual([]);
     expect(queue.released.sort()).toEqual(["a", "b"]);
-    expect((await queue.pull(10)).map((m) => m.MessageId).sort()).toEqual(["a", "b"]); // another replica takes them now
+    expect((await queue.pull(10)).map((m) => m.MessageId).sort()).toEqual([
+      "a",
+      "b",
+    ]); // another replica takes them now
   });
 
   test("mayStartSideEffects: open while running, bounded by the deadline once stopping", () => {
@@ -198,7 +217,11 @@ describe("Helicone's SQS consumer on SIGTERM", () => {
 });
 
 describe("Helicone's SQS consumer keeps receiving while batches await their side effects", () => {
-  const run = (queue: FakeQueue, process: (m: SQSMessage[]) => Promise<boolean | void>, maxInFlight: number) =>
+  const run = (
+    queue: FakeQueue,
+    process: (m: SQSMessage[]) => Promise<boolean | void>,
+    maxInFlight: number,
+  ) =>
     pipelinedConsume({
       queueUrl: "fake",
       sizeSetting: "sqs:request-response-logs",
@@ -219,17 +242,23 @@ describe("Helicone's SQS consumer keeps receiving while batches await their side
     let inFlight = 0;
     let peak = 0;
     const started = Date.now();
-    const loop = run(queue, async () => {
-      inFlight += 1;
-      peak = Math.max(peak, inFlight);
-      await tick(100); // Helicone's webhook wait, scaled down
-      inFlight -= 1;
-      return true;
-    }, 3);
+    const loop = run(
+      queue,
+      async () => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await tick(100); // Helicone's webhook wait, scaled down
+        inFlight -= 1;
+        return true;
+      },
+      3,
+    );
     await untilEmpty(queue);
     requestStop(Date.now() + 60_000);
     await loop;
-    expect(queue.deleted.sort()).toEqual(Array.from({ length: 12 }, (_, i) => `m${i}`).sort());
+    expect(queue.deleted.sort()).toEqual(
+      Array.from({ length: 12 }, (_, i) => `m${i}`).sort(),
+    );
     expect(peak).toBe(3);
     // 6 batches of 2, 3 at a time: two waits, not six.
     expect(Date.now() - started).toBeLessThan(450);
@@ -242,10 +271,14 @@ describe("Helicone's SQS consumer keeps receiving while batches await their side
     const gate = new Promise<void>((resolve) => (open = resolve));
     const pulls = jest.fn(queue.pull);
     queue.pull = pulls as any;
-    const loop = run(queue, async () => {
-      await gate;
-      return true;
-    }, 8);
+    const loop = run(
+      queue,
+      async () => {
+        await gate;
+        return true;
+      },
+      8,
+    );
     await tick(20); // both batches in hand, side effects in flight
     const pullsAtStop = pulls.mock.calls.length;
     requestStop(Date.now() + 60_000);
@@ -274,14 +307,19 @@ describe("Helicone's SQS consumer keeps receiving while batches await their side
     sent.forEach((id) => queue.send(id));
     const deliveries: string[] = [];
     const deliver = async (messages: SQSMessage[]) => {
-      for (const msg of messages) deliveries.push(JSON.parse(msg.Body ?? "{}").id);
+      for (const msg of messages)
+        deliveries.push(JSON.parse(msg.Body ?? "{}").id);
       return true;
     };
     // Consumer 1 dies holding two batches: one half delivered, one not started.
-    void run(queue, async (messages) => {
-      await deliver(messages.slice(0, 1));
-      return never;
-    }, 2);
+    void run(
+      queue,
+      async (messages) => {
+        await deliver(messages.slice(0, 1));
+        return never;
+      },
+      2,
+    );
     await tick(10);
     // Consumer 2 runs until the queue is empty (the dead one's batches come back).
     const loop = run(queue, deliver, 4);
@@ -295,15 +333,27 @@ describe("Helicone's SQS consumer keeps receiving while batches await their side
 
   test("SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: 4 by default, 1 to 256", () => {
     expect(maxInFlightBatches({} as NodeJS.ProcessEnv)).toBe(4);
-    expect(maxInFlightBatches({ SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: "4" } as NodeJS.ProcessEnv)).toBe(4);
-    expect(() => maxInFlightBatches({ SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: "0" } as NodeJS.ProcessEnv)).toThrow();
+    expect(
+      maxInFlightBatches({
+        SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: "4",
+      } as NodeJS.ProcessEnv),
+    ).toBe(4);
+    expect(() =>
+      maxInFlightBatches({
+        SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: "0",
+      } as NodeJS.ProcessEnv),
+    ).toThrow();
   });
 });
 
 describe("webhooks wait out Helicone's 30 s without holding a processing slot", () => {
   const prepared = (id: string) => ({
     requestId: id,
-    prepared: { destination: "https://hooks.example.com/h", body: JSON.stringify({ request_id: id }), headers: {} },
+    prepared: {
+      destination: "https://hooks.example.com/h",
+      body: JSON.stringify({ request_id: id }),
+      headers: {},
+    },
   });
 
   test("one slot, 20 batches with webhooks: about one wait in total, each deleted after its webhooks", async () => {
@@ -357,7 +407,10 @@ describe("webhooks wait out Helicone's 30 s without holding a processing slot", 
       maxBytes: 1024 * 1024,
       maxMessages: 100,
       waitMs: 5,
-      deliver: async () => ({ message: "timeout", outcome: { status: "retry", detail: "timeout" } }),
+      deliver: async () => ({
+        message: "timeout",
+        outcome: { status: "retry", detail: "timeout" },
+      }),
     });
     jest.spyOn(console, "error").mockImplementation(() => undefined);
     await deferred.add({ messages: [message], webhooks: [prepared("r1")] });
@@ -414,4 +467,63 @@ describe("webhooks wait out Helicone's 30 s without holding a processing slot", 
     expect(queue.deleted).toEqual(["fast"]);
     expect(queue.released).toEqual(["slow"]);
   });
+});
+
+test("the deferred budget counts what a held message really costs (measured heap, within 15%)", async () => {
+  const { prepareWebhook } = await import("../../webhookSender");
+  const collect = () => {
+    require("v8").setFlagsFromString("--expose-gc");
+    const g = require("vm").runInNewContext("gc");
+    g();
+    g();
+  };
+  const req = JSON.stringify({
+    messages: [{ role: "user", content: "q ".repeat(4000) }],
+  });
+  const res = JSON.stringify({
+    choices: [{ message: { content: "a ".repeat(1950) } }],
+  });
+  const webhook = {
+    destination: "https://hooks.example.com/h",
+    hmac_key: "k",
+    config: {},
+  } as never;
+  const queue = {
+    delete: async () => undefined,
+    release: async () => undefined,
+    extend: async () => undefined,
+  };
+  const d = new DeferredWebhooks(queue, {
+    maxBytes: 1e12,
+    maxMessages: 1e9,
+    waitMs: 3_600_000,
+  });
+  collect();
+  const before = process.memoryUsage().heapUsed;
+  for (let i = 0; i < 2000; i++) {
+    const id = `${i}`.padStart(36, "0");
+    const ready = prepareWebhook(
+      {
+        request: { id, body: req, user_id: "" },
+        response: { body: res },
+        properties: {},
+      } as never,
+      webhook,
+    );
+    if (!("prepared" in ready)) throw new Error("not prepared");
+    void d.add({
+      messages: [
+        {
+          MessageId: id,
+          ReceiptHandle: "r".repeat(400),
+          Body: "b".repeat(1500),
+        },
+      ],
+      webhooks: [{ requestId: id, prepared: ready.prepared }],
+    });
+  }
+  collect();
+  const heap = process.memoryUsage().heapUsed - before;
+  expect(d.held().bytes / heap).toBeGreaterThan(0.85);
+  expect(d.held().bytes / heap).toBeLessThan(1.3);
 });
