@@ -10,9 +10,14 @@
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { handleAiGatewaySidecar } from "../src/lib/experiential/aiGatewaySidecar";
+import { secretAdmits } from "../src/lib/experiential/logBuilderServer";
 
 const host = process.env.AIGW_SIDECAR_HOST ?? "127.0.0.1";
 const port = Number(process.env.AIGW_SIDECAR_PORT ?? "8797");
+// Experiential's container supervisor generates this per start and gives the
+// proxy the same value: a loopback request without it (another process, a
+// proxy upstream-guard regression) never reaches /build.
+const secret = process.env.AIGW_SIDECAR_SECRET;
 
 function toRequest(req: IncomingMessage): Request {
   const headers = new Headers();
@@ -49,6 +54,12 @@ async function send(res: ServerResponse, response: Response): Promise<void> {
 }
 
 createServer(async (req, res) => {
+  if (!secretAdmits(secret, req.headers["x-explabs-sidecar-secret"])) {
+    req.resume();
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "unauthorized" }));
+    return;
+  }
   try {
     const response =
       (await handleAiGatewaySidecar(toRequest(req), process.env)) ??

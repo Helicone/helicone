@@ -32,6 +32,7 @@ import {
 } from "./logBuilder";
 import { price, PriceInput } from "./pricing";
 import { Readable } from "node:stream";
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   generatePlan,
   generateValidate,
@@ -104,11 +105,36 @@ function reply(response: ServerResponse, status: number, body: unknown): void {
   response.end(text);
 }
 
-export function logBuilderServer() {
+// LOG_BUILDER_SECRET set: every route but /healthz (the readiness probe)
+// requires it in x-explabs-sidecar-secret, so only Experiential's proxy can call
+// the builder, not any other pod that reaches its cluster-private service.
+const SECRET_HEADER = "x-explabs-sidecar-secret";
+
+function digest(value: string): Buffer {
+  return createHash("sha256").update(value).digest();
+}
+
+export function secretAdmits(
+  expected: string | undefined,
+  presented: string | string[] | undefined
+): boolean {
+  if (!expected) {
+    return true;
+  }
+  const value = Array.isArray(presented) ? presented[0] : presented;
+  return value !== undefined && timingSafeEqual(digest(expected), digest(value));
+}
+
+export function logBuilderServer(secret: string | undefined = process.env.LOG_BUILDER_SECRET) {
   return createServer(async (request, response) => {
     try {
       if (request.method === "GET" && request.url === "/healthz") {
         reply(response, 200, "ok");
+        return;
+      }
+      if (!secretAdmits(secret, request.headers[SECRET_HEADER])) {
+        request.resume();
+        reply(response, 401, { error: "unauthorized" });
         return;
       }
       if (request.method === "POST" && request.url === "/v1/price") {
