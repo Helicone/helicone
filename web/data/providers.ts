@@ -265,6 +265,16 @@ export const providers: Provider[] = [
     relevanceScore: 4,
   },
   {
+    id: "seb-ai",
+    name: "Seb AI",
+    logoUrl: "https://sebaioffical.lovable.app/api/logo",
+    description: "Configure your Seb AI API keys",
+    docsUrl: "https://sebaioffical.lovable.app",
+    apiKeyLabel: "Seb AI API Key",
+    apiKeyPlaceholder: "...",
+    relevanceScore: 4,
+  },
+  {
     id: "chutes",
     name: "Chutes",
     logoUrl: "/assets/home/providers/chutes.webp",

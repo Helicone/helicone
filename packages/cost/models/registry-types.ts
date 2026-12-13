@@ -16,6 +16,7 @@ import { alibabaEndpointConfig, alibabaModels } from "./authors/alibaba";
 import { metaEndpointConfig, metaModels } from "./authors/meta";
 import { zaiEndpointConfig, zaiModels } from "./authors/zai";
 import { baiduEndpointConfig, baiduModels } from "./authors/baidu";
+import { sebaiEndpointConfig, sebaiModels } from "./authors/seb-ai";
 
 // Combine all models for type derivation
 const allModels = {
@@ -28,7 +29,8 @@ const allModels = {
   ...alibabaModels,
   ...metaModels,
   ...baiduModels,
-  ...zaiModels
+  ...zaiModels,
+  ...sebaiModels
 };
 
 export type ModelName = keyof typeof allModels;
@@ -44,7 +46,8 @@ const modelProviderConfigs = {
   ...alibabaEndpointConfig,
   ...metaEndpointConfig,
   ...baiduEndpointConfig,
-  ...zaiEndpointConfig
+  ...zaiEndpointConfig,
+  ...sebaiEndpointConfig
 };
 
 export type ModelProviderConfigId = keyof typeof modelProviderConfigs;

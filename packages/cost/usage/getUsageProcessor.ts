@@ -18,6 +18,7 @@ export function getUsageProcessor(
     case "azure":
     case "baseten":
     case "canopywave":
+    case "seb-ai":
     case "chutes":
     case "deepinfra":
     case "helicone":

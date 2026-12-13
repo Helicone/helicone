@@ -97,6 +97,9 @@ const cerebras = /^https:\/\/api\.cerebras\.ai(\/|$)/;
 
 // https://inference.canopywave.io
 const canopywave = /^https:\/\/inference\.canopywave\.io(\/|$)/;
+// https://sebaioffical.lovable.app/api/sebaiapi
+const sebai = /^https:\/\/sebaioffical\.lovable\.app\/api\/sebaiapi(\/|$)/;
+
 
 export const providersNames = [
   "OPENAI",
@@ -136,6 +139,7 @@ export const providersNames = [
   "CEREBRAS",
   "BASETEN",
   "CANOPYWAVE",
+  "SEB-AI",
 ] as const;
 
 export type ProviderName = (typeof providersNames)[number];
@@ -328,6 +332,11 @@ export const providers: {
   {
     pattern: canopywave,
     provider: "CANOPYWAVE",
+    costs: [],
+  },
+  {
+    pattern: sebai,
+    provider: "SEB-AI",
     costs: [],
   },
 ];
