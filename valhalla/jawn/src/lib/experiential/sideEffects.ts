@@ -43,6 +43,13 @@ export function sideEffectsTimeoutMs(
   return seconds * 1000;
 }
 
+/**
+ * A stopping consumer starts a batch's side effects only if they can finish
+ * this long before its deadline, so the batch is still deleted or handed back
+ * before the process exits.
+ */
+export const SIDE_EFFECTS_START_MARGIN_MS = 5000;
+
 /** A UUID fixed by (kind, request id): the same event gets the same id on every delivery. */
 export function stableEventUuid(kind: string, requestId: string): string {
   const hex = createHash("sha256")

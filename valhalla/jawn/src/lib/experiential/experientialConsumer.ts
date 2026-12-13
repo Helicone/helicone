@@ -24,10 +24,13 @@
  * ids (the webhook's request_id, Lytix's logId, Segment's messageId, PostHog's
  * uuid), so receivers can merge the copies.
  *
- * Stopping (stop(deadline)): no new receive (the long poll is aborted), the
- * messages in hand finish; a message whose side effects could no longer finish
- * before the deadline does not start them and is handed back at once
- * (visibility 0) for another replica.
+ * Stopping (stop(deadline)): no new receive, the messages in hand finish; a
+ * message whose side effects could no longer finish before the deadline does
+ * not start them and is handed back at once (visibility 0) for another
+ * replica. A receive in flight is never aborted: SQS may already have handed
+ * its messages out (invisible for the queue's visibility timeout, 960 s), and
+ * an aborted request drops them unseen. It is awaited (at most its 20 s long
+ * poll) and whatever it returned is handed back unprocessed.
  *
  * Configuration (only on the consumer deployment, CLICKHOUSE_BACKEND=experiential):
  * EXPERIENTIAL_CONSUMER_QUEUE_URL (the queue), EXPERIENTIAL_CONSUMER_REGION
@@ -51,7 +54,10 @@ import {
   LogManager,
 } from "../../managers/LogManager";
 import { RawBodies } from "./consumerHandlers";
-import { sideEffectsTimeoutMs } from "./sideEffects";
+import {
+  SIDE_EFFECTS_START_MARGIN_MS,
+  sideEffectsTimeoutMs,
+} from "./sideEffects";
 
 /** One queue message, as explabs/capture_etl/helicone_consumer.py writes it. */
 export interface ConsumerEnvelope {
@@ -136,7 +142,9 @@ export function parseConsumerEnvelope(body: string): ConsumerEnvelope {
 }
 
 /** Helicone's queue message as jawn's chain reads it (dates revived; no credential). */
-export function toKafkaMessage(envelope: ConsumerEnvelope): KafkaMessageContents {
+export function toKafkaMessage(
+  envelope: ConsumerEnvelope,
+): KafkaMessageContents {
   return mapMessageDates({
     authorization: "",
     heliconeMeta: envelope.message
@@ -146,14 +154,15 @@ export function toKafkaMessage(envelope: ConsumerEnvelope): KafkaMessageContents
 }
 
 export interface ConsumerDeps {
-  receive: (signal?: AbortSignal) => Promise<Message[]>;
+  /** One receive; never aborted (see "Stopping" above). */
+  receive: () => Promise<Message[]>;
   delete: (messages: Message[]) => Promise<void>;
   /** Make messages visible again now (a stopping consumer's unfinished ones). */
   release: (messages: Message[]) => Promise<void>;
   readObject: (bucket: string, key: string) => Promise<string>;
   process: (
     messages: KafkaMessageContents[],
-    options: ExperientialConsumerOptions
+    options: ExperientialConsumerOptions,
   ) => Promise<LogEntriesOutcome>;
 }
 
@@ -164,8 +173,6 @@ export interface BatchOutcome {
 }
 
 export interface ConsumeControl {
-  /** Aborts the receive's long poll (a stopping consumer takes nothing new). */
-  signal?: AbortSignal;
   /** False once a message's side effects could not finish before the stop deadline. */
   mayStartSideEffects?: () => boolean;
   /** True while stopping: failed messages are handed back at once. */
@@ -180,13 +187,22 @@ export interface ConsumeControl {
  */
 export async function consumeOnce(
   deps: ConsumerDeps,
-  control: ConsumeControl = {}
+  control: ConsumeControl = {},
 ): Promise<BatchOutcome> {
-  const received = await deps.receive(control.signal);
+  const received = await deps.receive();
   const outcome: BatchOutcome = { processed: 0, failed: 0, unreadable: 0 };
   if (received.length === 0) {
     return outcome;
   }
+  if (control.stopping?.() === true) {
+    // Received while stopping: handed back before any handler runs.
+    await deps.release(received);
+    outcome.failed = received.length;
+    return outcome;
+  }
+  // Readable messages whose body object could not be read now: not
+  // unreadable (they would reach the dead-letter queue), retried.
+  const unread: Message[] = [];
   const pending: {
     sqs: Message;
     kafka: KafkaMessageContents;
@@ -194,25 +210,38 @@ export async function consumeOnce(
     bodies: RawBodies | undefined;
   }[] = [];
   for (const sqs of received) {
+    let envelope: ConsumerEnvelope;
     try {
-      const envelope = parseConsumerEnvelope(sqs.Body ?? "");
+      envelope = parseConsumerEnvelope(sqs.Body ?? "");
+    } catch (error) {
+      outcome.unreadable += 1;
+      console.error(
+        `experiential_consumer_unreadable message_id=${sqs.MessageId}: ${error}`,
+      );
+      continue;
+    }
+    try {
       let bodies = envelope.bodies ?? undefined;
       if (envelope.bodies_object) {
         const text = await deps.readObject(
           envelope.bodies_object.bucket,
-          envelope.bodies_object.key
+          envelope.bodies_object.key,
         );
         bodies = parseBodies(JSON.parse(text)) ?? undefined;
       }
       pending.push({ sqs, kafka: toKafkaMessage(envelope), envelope, bodies });
     } catch (error) {
-      outcome.unreadable += 1;
+      unread.push(sqs);
       console.error(
-        `experiential_consumer_unreadable message_id=${sqs.MessageId}: ${error}`
+        `experiential_consumer_body_unread request_id=${envelope.request_id}: ${error}`,
       );
     }
   }
   if (pending.length === 0) {
+    outcome.failed = unread.length;
+    if (unread.length > 0 && control.stopping?.() === true) {
+      await deps.release(unread);
+    }
     return outcome;
   }
   const finished = await Promise.all(
@@ -232,27 +261,28 @@ export async function consumeOnce(
         return result.failed.length === 0;
       } catch (error) {
         console.error(
-          `experiential_consumer_failed request_id=${entry.envelope.request_id}: ${error}`
+          `experiential_consumer_failed request_id=${entry.envelope.request_id}: ${error}`,
         );
         return false;
       }
-    })
+    }),
   );
   const done = pending.filter((_, index) => finished[index]);
   const left = pending.filter((_, index) => !finished[index]);
-  outcome.failed = left.length;
+  outcome.failed = left.length + unread.length;
   outcome.processed = done.length;
   if (done.length > 0) {
     await deps.delete(done.map((entry) => entry.sqs));
   }
-  if (left.length > 0 && control.stopping?.() === true) {
-    await deps.release(left.map((entry) => entry.sqs));
+  const handBack = [...left.map((entry) => entry.sqs), ...unread];
+  if (handBack.length > 0 && control.stopping?.() === true) {
+    await deps.release(handBack);
   }
   return outcome;
 }
 
 export function experientialConsumerQueueUrl(
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   const url = (env.EXPERIENTIAL_CONSUMER_QUEUE_URL ?? "").trim();
   return url === "" ? undefined : url;
@@ -262,7 +292,7 @@ function awsDeps(queueUrl: string, region: string | undefined): ConsumerDeps {
   const sqs = new SQSClient({ region });
   const s3 = new AwsS3Client({ region });
   return {
-    receive: async (signal) =>
+    receive: async () =>
       (
         await sqs.send(
           new ReceiveMessageCommand({
@@ -270,7 +300,6 @@ function awsDeps(queueUrl: string, region: string | undefined): ConsumerDeps {
             MaxNumberOfMessages: 10,
             WaitTimeSeconds: 20,
           }),
-          { abortSignal: signal }
         )
       ).Messages ?? [],
     release: async (messages) => {
@@ -283,7 +312,7 @@ function awsDeps(queueUrl: string, region: string | undefined): ConsumerDeps {
               ReceiptHandle: message.ReceiptHandle,
               VisibilityTimeout: 0,
             })),
-          })
+          }),
         );
       } catch (error) {
         // Redelivered after the visibility timeout instead.
@@ -298,7 +327,7 @@ function awsDeps(queueUrl: string, region: string | undefined): ConsumerDeps {
             Id: String(index),
             ReceiptHandle: message.ReceiptHandle,
           })),
-        })
+        }),
       );
       if (result.Failed && result.Failed.length > 0) {
         // Redelivered later: the handlers run again (at least once).
@@ -307,7 +336,7 @@ function awsDeps(queueUrl: string, region: string | undefined): ConsumerDeps {
     },
     readObject: async (bucket, key) => {
       const answer = await s3.send(
-        new GetObjectCommand({ Bucket: bucket, Key: key })
+        new GetObjectCommand({ Bucket: bucket, Key: key }),
       );
       return (await answer.Body?.transformToString("utf-8")) ?? "";
     },
@@ -315,7 +344,7 @@ function awsDeps(queueUrl: string, region: string | undefined): ConsumerDeps {
       new LogManager().processLogEntries(
         messages,
         { batchId: "experiential", messageCount: messages.length },
-        { experiential: options }
+        { experiential: options },
       ),
   };
 }
@@ -335,17 +364,17 @@ export function startExperientialConsumer(
   env: NodeJS.ProcessEnv = process.env,
   deps: ConsumerDeps = awsDeps(
     queueUrl,
-    env.EXPERIENTIAL_CONSUMER_REGION || env.AWS_REGION || undefined
-  )
+    env.EXPERIENTIAL_CONSUMER_REGION || env.AWS_REGION || undefined,
+  ),
 ): ExperientialConsumerHandle {
   const timeoutMs = sideEffectsTimeoutMs(env);
   let running = true;
   let deadline: number | undefined;
-  const abort = new AbortController();
   const control: ConsumeControl = {
-    signal: abort.signal,
+    // The margin leaves time to delete or hand back the batch before the deadline.
     mayStartSideEffects: () =>
-      deadline === undefined || Date.now() + timeoutMs <= deadline,
+      deadline === undefined ||
+      Date.now() + timeoutMs + SIDE_EFFECTS_START_MARGIN_MS <= deadline,
     stopping: () => !running,
   };
   const loop = (async () => {
@@ -355,7 +384,7 @@ export function startExperientialConsumer(
         const outcome = await consumeOnce(deps, control);
         if (outcome.failed > 0 || outcome.unreadable > 0) {
           console.error(
-            `experiential_consumer_batch processed=${outcome.processed} failed=${outcome.failed} unreadable=${outcome.unreadable}`
+            `experiential_consumer_batch processed=${outcome.processed} failed=${outcome.failed} unreadable=${outcome.unreadable}`,
           );
         }
       } catch (error) {
@@ -372,7 +401,6 @@ export function startExperientialConsumer(
     stop: async (stopDeadline?: number) => {
       deadline = stopDeadline;
       running = false;
-      abort.abort();
       await loop;
     },
   };

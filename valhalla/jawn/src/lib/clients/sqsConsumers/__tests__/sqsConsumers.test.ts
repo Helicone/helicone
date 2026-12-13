@@ -8,7 +8,10 @@ jest.mock("../../../../utils/settings", () => ({
 import {
   QueueDeps,
   consumerStop,
+  handleBatch,
+  maxInFlightBatches,
   mayStartSideEffects,
+  pipelinedConsume,
   requestStop,
   withMessages,
 } from "../sqsConsumers";
@@ -176,7 +179,111 @@ describe("Helicone's SQS consumer on SIGTERM", () => {
   test("mayStartSideEffects: open while running, bounded by the deadline once stopping", () => {
     expect(mayStartSideEffects(0, 150_000)).toBe(true);
     requestStop(200_000);
+    // 5 s margin: room to delete or hand back the batch before the deadline.
     expect(mayStartSideEffects(40_000, 150_000)).toBe(true);
-    expect(mayStartSideEffects(60_000, 150_000)).toBe(false);
+    expect(mayStartSideEffects(46_000, 150_000)).toBe(false);
+  });
+});
+
+describe("Helicone's SQS consumer keeps receiving while batches await their side effects", () => {
+  const run = (queue: FakeQueue, process: (m: SQSMessage[]) => Promise<boolean | void>, maxInFlight: number) =>
+    pipelinedConsume({
+      queueUrl: "fake",
+      sizeSetting: "sqs:request-response-logs",
+      queue,
+      countOf: async () => 2,
+      idleMs: 5,
+      maxInFlight,
+      process,
+    });
+  const untilEmpty = async (queue: FakeQueue) => {
+    const deadline = Date.now() + 5000;
+    while (queue.size > 0 && Date.now() < deadline) await tick(5);
+  };
+
+  test("batches overlap up to the bound; each is deleted when its own side effects finish", async () => {
+    const queue = new FakeQueue(10_000);
+    for (let i = 0; i < 12; i++) queue.send(`m${i}`);
+    let inFlight = 0;
+    let peak = 0;
+    const started = Date.now();
+    const loop = run(queue, async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await tick(100); // Helicone's webhook wait, scaled down
+      inFlight -= 1;
+      return true;
+    }, 3);
+    await untilEmpty(queue);
+    requestStop(Date.now() + 60_000);
+    await loop;
+    expect(queue.deleted.sort()).toEqual(Array.from({ length: 12 }, (_, i) => `m${i}`).sort());
+    expect(peak).toBe(3);
+    // 6 batches of 2, 3 at a time: two waits, not six.
+    expect(Date.now() - started).toBeLessThan(450);
+  });
+
+  test("a stop: nothing new is received, the batches in hand finish and are deleted", async () => {
+    const queue = new FakeQueue(10_000);
+    for (let i = 0; i < 4; i++) queue.send(`m${i}`);
+    let open: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const pulls = jest.fn(queue.pull);
+    queue.pull = pulls as any;
+    const loop = run(queue, async () => {
+      await gate;
+      return true;
+    }, 8);
+    await tick(20); // both batches in hand, side effects in flight
+    const pullsAtStop = pulls.mock.calls.length;
+    requestStop(Date.now() + 60_000);
+    for (let i = 4; i < 6; i++) queue.send(`m${i}`); // arrives after the stop
+    open();
+    await loop;
+    expect(queue.deleted.sort()).toEqual(["m0", "m1", "m2", "m3"]);
+    expect(pulls.mock.calls.length).toBeLessThanOrEqual(pullsAtStop + 1);
+    expect(queue.size).toBe(2); // m4, m5 untouched
+  });
+
+  test("a batch received after the stop is handed back before any handler runs", async () => {
+    const queue = new FakeQueue(60_000);
+    queue.send("late");
+    const [message] = await queue.pull(1);
+    requestStop(Date.now() + 60_000);
+    const process = jest.fn(async () => true);
+    await handleBatch(queue, [message], process);
+    expect(process).not.toHaveBeenCalled();
+    expect(queue.released).toEqual(["late"]);
+  });
+
+  test("a pipelined consumer killed with batches in flight loses nothing", async () => {
+    const queue = new FakeQueue(50);
+    const sent = Array.from({ length: 20 }, (_, i) => `req-${i}`);
+    sent.forEach((id) => queue.send(id));
+    const deliveries: string[] = [];
+    const deliver = async (messages: SQSMessage[]) => {
+      for (const msg of messages) deliveries.push(JSON.parse(msg.Body ?? "{}").id);
+      return true;
+    };
+    // Consumer 1 dies holding two batches: one half delivered, one not started.
+    void run(queue, async (messages) => {
+      await deliver(messages.slice(0, 1));
+      return never;
+    }, 2);
+    await tick(10);
+    // Consumer 2 runs until the queue is empty (the dead one's batches come back).
+    const loop = run(queue, deliver, 4);
+    await untilEmpty(queue);
+    requestStop(Date.now() + 60_000);
+    await loop;
+    expect(queue.size).toBe(0);
+    expect([...new Set(deliveries)].sort()).toEqual([...sent].sort());
+    expect(deliveries.length - new Set(deliveries).size).toBe(2); // the dead batches' delivered part, same ids
+  });
+
+  test("SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: 32 by default, 1 to 256", () => {
+    expect(maxInFlightBatches({} as NodeJS.ProcessEnv)).toBe(32);
+    expect(maxInFlightBatches({ SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: "4" } as NodeJS.ProcessEnv)).toBe(4);
+    expect(() => maxInFlightBatches({ SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES: "0" } as NodeJS.ProcessEnv)).toThrow();
   });
 });

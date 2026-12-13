@@ -240,6 +240,13 @@ these requests). Each message runs in its organization's ClickHouse scope. A mes
 is deleted only after its handlers finished; a failure is redelivered, then
 dead-lettered (at least once). AWS credentials come from the pod's role.
 
+Experiential's consumer never aborts a receive at a stop: SQS may already have handed
+out its messages, and an aborted request drops them unseen until the visibility timeout
+(960 s; 3 messages in a rehearsal restart, 2026-12-13). The stop waits for the receive
+(its 20 s long poll) and hands back what it returned unprocessed; a message whose body
+object could not be read is retried and handed back at a stop (only a message that
+cannot be parsed is left for the dead-letter queue).
+
 ## Helicone's SQS consumer: nothing lost on a restart (lib/clients/sqsConsumers/sqsConsumers.ts)
 
 Helicone's own SQS consumer (`SQS_ENABLED=true`, worker threads) used to fire PostHog,
@@ -255,13 +262,20 @@ buffer included, was lost after its message was already deleted. Now:
   is deleted only after they finished, and an unfinished batch is left for redelivery
   (at least once; receivers merge copies by those ids). The async-log routes and the
   Kafka consumer keep Helicone's best-effort behavior;
+- each consumer thread keeps receiving while earlier batches await their side effects
+  (`SQS_CONSUMER_MAX_IN_FLIGHT_BATCHES`, 32 per thread), and deletes each batch when its
+  own side effects finished. Helicone's webhook waits 30 s for the log to be queryable
+  before it sends; awaiting that one batch at a time held a thread 30 s per batch (about
+  20 messages a minute, the cd2 rehearsal), so the batches now overlap;
 - on `SIGTERM` the main thread sends every consumer thread a stop: no new receive, the
   batch in hand finishes, and one whose side effects could not finish before the
   deadline does not start them and is handed back at once (visibility 0). The bound is
   `EXPERIENTIAL_CONSUMER_DRAIN_SECONDS` (25), shared with Experiential's consumer; keep
   `terminationGracePeriodSeconds` above `JAWN_SHUTDOWN_DRAIN_SECONDS` plus it plus 30 s.
-  A batch still in hand when the process ends is not deleted: it comes back after the
-  queue's visibility timeout. Keep that timeout above the side-effects bound, or a slow
+  A batch received after the stop is handed back before any handler runs, and side
+  effects start only if they can finish 5 s before the deadline (time to delete or hand
+  back the batch). A batch still in hand when the process ends is not deleted: it comes
+  back after the queue's visibility timeout. Keep that timeout above the side-effects bound, or a slow
   batch is also received by another replica (still at least once, merged by id).
 
 Sizing (both consumers): the drain must fit in the platform's stop grace, with jawn's
