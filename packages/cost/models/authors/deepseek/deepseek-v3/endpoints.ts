@@ -283,6 +283,45 @@ export const endpoints = {
       "*": {},
     },
   },
+  "deepseek-v3.2:atlascloud": {
+    provider: "atlascloud",
+    author: "deepseek",
+    providerModelId: "deepseek-ai/deepseek-v3.2",
+    pricing: [
+      {
+        threshold: 0,
+        input: 0.00000026, // $0.26 per 1M tokens
+        output: 0.00000038, // $0.38 per 1M tokens
+        cacheMultipliers: {
+          cachedInput: 0.5, // $0.13 per 1M tokens (cache hit) = $0.26 * 0.5
+        },
+      },
+    ],
+    quantization: "fp8",
+    contextLength: 163_840,
+    maxCompletionTokens: 163_840,
+    supportedParameters: [
+      "tools",
+      "tool_choice",
+      "max_tokens",
+      "temperature",
+      "top_p",
+      "stop",
+      "frequency_penalty",
+      "presence_penalty",
+      "seed",
+      "top_k",
+      "min_p",
+      "repetition_penalty",
+      "logit_bias",
+      "response_format",
+      "structured_outputs",
+    ],
+    ptbEnabled: true,
+    endpointConfigs: {
+      "*": {},
+    },
+  },
 } satisfies Partial<
   Record<`${DeepSeekV3ModelName}:${ModelProviderName}`, ModelProviderConfig>
 >;
