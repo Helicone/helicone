@@ -640,3 +640,28 @@ describe("100-message batches (production's messagesPerMiniBatch)", () => {
     expect(queue.deleted).toHaveLength(200);
   });
 });
+
+test("a batch handed back at a stop does not send its webhooks afterwards (its redelivery does)", async () => {
+  const queue = new FakeQueue(60_000);
+  queue.send("late");
+  const [message] = await queue.pull(1);
+  const sent: string[] = [];
+  const deferred = new DeferredWebhooks(queue, {
+    maxBytes: 1024 * 1024,
+    maxMessages: 100,
+    waitMs: 60,
+    deliver: async (p) => {
+      sent.push(JSON.parse(p.body).request_id);
+      return { message: "ok", outcome: { status: "delivered" } };
+    },
+  });
+  void deferred.add({
+    messages: [message],
+    webhooks: [{ requestId: "late", prepared: { destination: "https://h.example.com", body: JSON.stringify({ request_id: "late" }), headers: {} }, message }],
+  });
+  await deferred.drain(Date.now() + 10); // the deadline comes before the 60 ms wait ends
+  expect(queue.released).toEqual(["late"]);
+  await tick(100); // the wait ends while the process is still alive
+  expect(sent).toEqual([]);
+  expect(queue.deleted).toEqual([]);
+});
