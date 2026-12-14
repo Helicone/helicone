@@ -167,6 +167,11 @@ export class DeferredWebhooks {
         if (wait > 0) {
           await new Promise((resolve) => setTimeout(resolve, wait));
         }
+        if (entry.settled) {
+          // Handed back at a stop while waiting: its redelivery sends these,
+          // so sending them here too would deliver each webhook twice.
+          return;
+        }
         const reports: SideEffectReport[] = await Promise.all(
           batch.webhooks.map(async (w) => ({
             effect: "webhook" as const,
