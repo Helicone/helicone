@@ -63,6 +63,7 @@ const FIRST_PARTY_ORIGINS: Record<string, OriginRule[]> = {
   cohere: ["https://api.cohere.ai", "https://api.cohere.com"],
   llama: ["https://api.llama.com"],
   nvidia: ["https://integrate.api.nvidia.com"],
+  atlascloud: ["https://api.atlascloud.ai"],
   hyperbolic: ["https://api.hyperbolic.xyz"],
   vercel: ["https://ai-gateway.vercel.sh"],
   helicone: ["https://inference.helicone.ai"],

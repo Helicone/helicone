@@ -1970,6 +1970,34 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
         "*",
       ],
     },
+    "deepseek-v3.2:atlascloud": {
+      "context": 163840,
+      "crossRegion": false,
+      "maxTokens": 163840,
+      "modelId": "deepseek-ai/deepseek-v3.2",
+      "parameters": [
+        "frequency_penalty",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
+        "presence_penalty",
+        "repetition_penalty",
+        "response_format",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tool_choice",
+        "tools",
+        "top_k",
+        "top_p",
+      ],
+      "provider": "atlascloud",
+      "ptbEnabled": true,
+      "regions": [
+        "*",
+      ],
+    },
     "deepseek-v3.2:baseten": {
       "context": 128000,
       "crossRegion": false,
@@ -7424,6 +7452,7 @@ exports[`Registry Snapshots model coverage snapshot 1`] = `
     "openrouter",
   ],
   "deepseek/deepseek-v3": [
+    "atlascloud",
     "baseten",
     "canopywave",
     "deepinfra",
@@ -8749,6 +8778,16 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
     ],
   },
   "deepseek/deepseek-v3": {
+    "atlascloud": [
+      {
+        "cacheMultipliers": {
+          "cachedInput": 0.5,
+        },
+        "input": 2.6e-7,
+        "output": 3.8e-7,
+        "threshold": 0,
+      },
+    ],
     "baseten": [
       {
         "input": 3e-7,
@@ -10160,6 +10199,7 @@ exports[`Registry Snapshots verify registry state 1`] = `
     {
       "model": "deepseek-v3.2",
       "providers": [
+        "atlascloud",
         "baseten",
         "canopywave",
         "novita",
@@ -10850,6 +10890,10 @@ exports[`Registry Snapshots verify registry state 1`] = `
       "provider": "anthropic",
     },
     {
+      "modelCount": 1,
+      "provider": "atlascloud",
+    },
+    {
       "modelCount": 18,
       "provider": "azure",
     },
@@ -11049,9 +11093,9 @@ exports[`Registry Snapshots verify registry state 1`] = `
     "claude-3.5-haiku:anthropic:*",
   ],
   "totalArchivedConfigs": 0,
-  "totalEndpoints": 329,
-  "totalModelProviderConfigs": 329,
+  "totalEndpoints": 330,
+  "totalModelProviderConfigs": 330,
   "totalModelsWithPtb": 108,
-  "totalProviders": 21,
+  "totalProviders": 22,
 }
 `;
