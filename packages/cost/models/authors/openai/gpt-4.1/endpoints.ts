@@ -15,6 +15,9 @@ export const endpoints = {
         cacheMultipliers: {
           cachedInput: 0.25,
         },
+        serviceTierMultipliers: {
+          priority: 1.75, // $3.50/$14 per 1M on priority
+        },
       },
     ],
     contextLength: 1047576,
@@ -53,6 +56,9 @@ export const endpoints = {
         web_search: 0.01, // $10 per 1000 searches
         cacheMultipliers: {
           cachedInput: 0.25,
+        },
+        serviceTierMultipliers: {
+          priority: 1.75, // $0.70/$2.80 per 1M on priority
         },
       },
     ],

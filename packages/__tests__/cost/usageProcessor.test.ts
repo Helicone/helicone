@@ -803,3 +803,64 @@ describe("VertexOpenAIUsageProcessor vs OpenAIUsageProcessor", () => {
     expect(vertexResult.data?.cacheDetails?.cachedInput).toBe(30);
   });
 });
+
+describe("OpenAIUsageProcessor service tier", () => {
+  const processor = new OpenAIUsageProcessor();
+  const usage = { prompt_tokens: 10, completion_tokens: 5 };
+
+  it("should record a priority tier from a Chat Completions response", async () => {
+    const result = await processor.parse({
+      responseBody: JSON.stringify({ usage, service_tier: "priority" }),
+      isStream: false,
+      model: "gpt-5.1",
+    });
+
+    expect(result.data?.serviceTier).toBe("priority");
+  });
+
+  it("should not record the default tier", async () => {
+    const result = await processor.parse({
+      responseBody: JSON.stringify({ usage, service_tier: "default" }),
+      isStream: false,
+      model: "gpt-5.1",
+    });
+
+    expect(result.data?.serviceTier).toBeUndefined();
+  });
+
+  it("should record a priority tier from a Chat Completions stream", async () => {
+    const chunks = [
+      { choices: [{ delta: { content: "OK" } }], service_tier: "priority" },
+      { choices: [], usage, service_tier: "priority" },
+    ];
+    const result = await processor.parse({
+      responseBody:
+        chunks.map((c) => `data: ${JSON.stringify(c)}`).join("\n") +
+        "\ndata: [DONE]",
+      isStream: true,
+      model: "gpt-5.1",
+    });
+
+    expect(result.data?.serviceTier).toBe("priority");
+  });
+
+  it("should record a priority tier from a Responses API stream", async () => {
+    const completed = {
+      type: "response.completed",
+      response: {
+        id: "resp_1",
+        model: "gpt-5.1",
+        service_tier: "priority",
+        usage: { input_tokens: 10, output_tokens: 5 },
+      },
+    };
+    const result = await processor.parse({
+      responseBody: `event: response.completed\ndata: ${JSON.stringify(completed)}`,
+      isStream: true,
+      model: "gpt-5.1",
+    });
+
+    expect(result.data?.serviceTier).toBe("priority");
+    expect(result.data?.input).toBe(10);
+  });
+});

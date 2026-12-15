@@ -149,6 +149,10 @@ export interface ModelPricing {
   file?: ModalityPricing;
 
   web_search?: number;
+
+  // Token cost multipliers for non-default processing tiers, keyed by the
+  // service tier the provider reports (e.g. OpenAI "priority")
+  serviceTierMultipliers?: Record<string, number>;
 }
 
 export interface ModelConfig {

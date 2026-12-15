@@ -16,6 +16,9 @@ export const endpoints = {
         cacheMultipliers: {
           cachedInput: 0.1, // $0.175 per 1M tokens
         },
+        serviceTierMultipliers: {
+          priority: 2.0, // $3.50/$28 per 1M on priority
+        },
       },
     ],
     contextLength: 400000,
