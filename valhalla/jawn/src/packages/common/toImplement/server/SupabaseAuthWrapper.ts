@@ -149,6 +149,13 @@ export class SupabaseConnector {
       supabaseURL,
       supabaseServiceRoleKey,
       {
+        // HTTP requests and queue messages create short-lived clients. The SDK's
+        // default refresh interval keeps each one alive even without a session.
+        auth: {
+          autoRefreshToken: false,
+          persistSession: false,
+          detectSessionInUrl: false,
+        },
         // Node 20 (see valhalla/dockerfile: node:20.19.4) has no global
         // WebSocket. @supabase/realtime-js >=2.15 throws at client
         // construction time without a transport, which breaks all auth.
