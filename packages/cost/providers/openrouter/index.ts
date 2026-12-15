@@ -9,6 +9,18 @@ export const costs: ModelRow[] = [
   {
     model: {
       operator: "equals",
+      value: "google/gemini-3.1-flash-lite",
+    },
+    cost: {
+      prompt_token: 2.5e-7,
+      completion_token: 1.5e-6,
+      prompt_cache_read_token: 2.5e-8,
+      prompt_audio_token: 5e-7,
+    },
+  },
+  {
+    model: {
+      operator: "equals",
       value: "ibm-granite/granite-4.0-h-micro",
     },
     cost: {

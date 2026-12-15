@@ -263,6 +263,18 @@ export const costs: ModelRow[] = [
       prompt_cache_read_token: 0.0000002, // $0.20/1M = 10% of input
     },
   },
+  {
+    model: {
+      operator: "equals",
+      value: "gemini-3.1-flash-lite",
+    },
+    cost: {
+      prompt_token: 0.00000025,
+      completion_token: 0.0000015,
+      prompt_cache_read_token: 0.000000025,
+      prompt_audio_token: 0.0000005,
+    },
+  },
 ];
 
 export const modelDetails: ModelDetailsMap = {
