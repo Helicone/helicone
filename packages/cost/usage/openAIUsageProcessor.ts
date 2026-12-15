@@ -85,6 +85,7 @@ export class OpenAIUsageProcessor implements IUsageProcessor {
         usage: responsesAPIChunk.response.usage,
         model: responsesAPIChunk.response.model,
         id: responsesAPIChunk.response.id,
+        service_tier: responsesAPIChunk.response.service_tier,
       };
     }
 
@@ -119,6 +120,11 @@ export class OpenAIUsageProcessor implements IUsageProcessor {
         consolidated.model = chunk.model;
       } else if (chunk?.response?.model) {
         consolidated.model = chunk.response.model;
+      }
+
+      const serviceTier = chunk?.service_tier ?? chunk?.response?.service_tier;
+      if (serviceTier) {
+        consolidated.service_tier = serviceTier;
       }
     }
 
@@ -187,6 +193,13 @@ export class OpenAIUsageProcessor implements IUsageProcessor {
 
     if (reasoningTokens > 0) {
       modelUsage.thinking = reasoningTokens;
+    }
+
+    // The response reports the tier that actually served the request, so a
+    // priority request downgraded by the provider is billed as default.
+    const serviceTier = parsedResponse.service_tier;
+    if (typeof serviceTier === "string" && serviceTier !== "default") {
+      modelUsage.serviceTier = serviceTier;
     }
 
     // Handle audio tokens - use modality_tokens if available, otherwise fall back to legacy fields
