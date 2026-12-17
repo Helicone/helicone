@@ -140,7 +140,12 @@ export function logUndelivered(
   log: (line: string) => void = (line) => console.error(line)
 ): void {
   for (const report of reports) {
-    if (report.outcome.status === "delivered") {
+    // Only outcomes that matter: a destination's refusal ("answered") or no
+    // answer ("retry", redelivered). A delivery, or a side effect the
+    // customer's configuration skips (sample rate, property filter, an
+    // invalid or refused destination), is not logged: those are normal and
+    // were thousands of lines a day in production.
+    if (report.outcome.status === "delivered" || report.outcome.status === "skipped") {
       continue;
     }
     log(

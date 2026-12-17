@@ -223,3 +223,21 @@ describe("a prepared webhook is the one Helicone sends", () => {
     expect("send" in internal && internal.send.outcome.status).toBe("skipped");
   });
 });
+
+describe("logUndelivered logs only outcomes that matter", () => {
+  it("logs a refusal and a retry, never a delivery or a configuration skip", () => {
+    const lines: string[] = [];
+    logUndelivered(
+      [
+        { effect: "webhook", requestId: "a", destination: "h", outcome: { status: "delivered" } },
+        { effect: "webhook", requestId: "b", destination: "h", outcome: { status: "skipped", detail: "Skipping webhook due to sample rate" } },
+        { effect: "posthog", requestId: "c", destination: "p", outcome: { status: "skipped", detail: "Invalid destination URL format" } },
+        { effect: "webhook", requestId: "d", destination: "h", outcome: { status: "answered", detail: "Webhook request failed with status 500" } },
+        { effect: "segment", requestId: "e", destination: "s", outcome: { status: "retry", detail: "ECONNRESET" } },
+      ],
+      (line) => lines.push(line)
+    );
+    expect(lines.map((l) => JSON.parse(l.slice(l.indexOf("{"))).request_id)).toEqual(["d", "e"]);
+    expect(lines[0].startsWith("experiential_side_effect_undelivered ")).toBe(true);
+  });
+});
