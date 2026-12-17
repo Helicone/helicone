@@ -3,6 +3,7 @@ import {
   SessionQueryParams,
   SessionMetricsQueryParams,
 } from "../controllers/public/sessionController";
+import { mirrorClickhouseWrite } from "../lib/experiential/canaryMirror";
 import { clickhouseDb, Tags } from "../lib/db/ClickhouseWrapper";
 import { dbExecute, printRunnableQuery } from "../lib/shared/db/dbExecute";
 import { FilterNode } from "@helicone-package/filters/filterDefs";
@@ -556,6 +557,16 @@ export class SessionManager {
     tag: string
   ): Promise<Result<null, string>> {
     try {
+      // An ours_reads org forwarded here: Helicone's store first
+      // (lib/experiential/canaryMirror.ts).
+      const mirrored = await mirrorClickhouseWrite({
+        op: "session_tag",
+        sessionId,
+        tag,
+      });
+      if (mirrored !== null) {
+        return err(mirrored);
+      }
       const valuesToInsert: Tags = {
         organization_id: this.authParams.organizationId,
         entity_type: TagType.SESSION,

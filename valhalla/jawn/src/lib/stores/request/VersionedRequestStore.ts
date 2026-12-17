@@ -5,6 +5,7 @@ import {
 } from "../../db/ClickhouseWrapper";
 import { isExperientialClickhouse } from "../../db/experientialClickhouse";
 import { dbExecute } from "../../shared/db/dbExecute";
+import { mirrorClickhouseWrite } from "../../experiential/canaryMirror";
 import {
   PromiseGenericResult,
   Result,
@@ -224,6 +225,17 @@ export class VersionedRequestStore {
     property: string,
     value: string
   ): Promise<Result<null, string>> {
+    // An ours_reads org forwarded here: Helicone's store first (canaryMirror.ts).
+    const mirrored = await mirrorClickhouseWrite({
+      op: "request_property",
+      requestId,
+      key: property,
+      value,
+    });
+    if (mirrored !== null) {
+      return err(mirrored);
+    }
+
     // Fetch existing request from ClickHouse
     const request = await this.getRequestFromClickhouse(requestId);
 

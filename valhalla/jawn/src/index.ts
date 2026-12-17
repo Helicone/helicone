@@ -53,6 +53,7 @@ import {
   postgresBackend,
 } from "./lib/db/experientialPostgres";
 import { verifyProxyKeyRoute } from "./lib/proxyKeys/verifyRoute";
+import { canaryMirrorRoute } from "./lib/experiential/canaryMirrorRoute";
 import { sodiumPool } from "../../../packages/common/proxyKeys/sodiumPool";
 import { startDBListener } from "./controlPlane/dbListener";
 import { ValidateError } from "tsoa";
@@ -254,6 +255,13 @@ unAuthenticatedRouter.use("/download/swagger.json", (req, res) => {
 // access key; lib/proxyKeys/verifyRoute.ts).
 unAuthenticatedRouter.post("/v1/internal/proxy-keys/verify", (req, res) => {
   void verifyProxyKeyRoute(req, res);
+});
+
+// Experiential's receiving jawn applies an ours_reads org's dashboard
+// ClickHouse writes here too (lib/experiential/canaryMirror.ts); 403 unless
+// the canary secret is configured and presented.
+unAuthenticatedRouter.post("/v1/internal/canary/clickhouse-op", (req, res) => {
+  void canaryMirrorRoute(req, res);
 });
 
 v1APIRouter.use(

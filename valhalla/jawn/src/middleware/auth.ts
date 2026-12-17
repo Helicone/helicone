@@ -1,8 +1,11 @@
 import { NextFunction, Request, Response } from "express";
 import {
+  CANARY_STAGE_HEADER,
+  canaryReceiverEnabled,
   canaryReceiverOrgOk,
   maybeForwardToCanary,
 } from "../lib/experiential/canaryProxy";
+import { runWithCanaryStage } from "../lib/experiential/canaryMirror";
 import { authCheckThrow } from "../controllers/private/adminController";
 import { RequestWrapper } from "../lib/requestWrapper";
 import { AuthParams } from "../packages/common/auth/types";
@@ -335,13 +338,26 @@ export const authMiddleware = async (
     ) {
       return;
     }
+    // On the receiver, the stage Helicone's jawn routed this request at
+    // decides whether its ClickHouse writes go to Helicone's store too
+    // (lib/experiential/canaryMirror.ts).
+    const proceed = canaryReceiverEnabled()
+      ? (fn: () => void) =>
+          runWithCanaryStage(
+            authParams.data!.organizationId,
+            typeof req.headers[CANARY_STAGE_HEADER] === "string"
+              ? (req.headers[CANARY_STAGE_HEADER] as string)
+              : undefined,
+            fn
+          )
+      : (fn: () => void) => fn();
     if (isExperientialClickhouse()) {
       // Every ClickHouse query this request makes is scoped to the
       // organization it authenticated as (lib/db/experientialClickhouse.ts).
-      runWithClickhouseOrg(authParams.data.organizationId, next);
+      proceed(() => runWithClickhouseOrg(authParams.data!.organizationId, next));
       return;
     }
-    next();
+    proceed(next);
   } catch (error) {
     auditState.denyReason = auditState.denyReason ?? "auth_exception";
     res.status(400).send("Invalid token.");

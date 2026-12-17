@@ -22,6 +22,8 @@ import {
 } from "../../managers/helpers/getXOverTime";
 import { Result, resultMap } from "../../packages/common/result";
 import type { JawnAuthenticatedRequest } from "../../types/request";
+import { mirrorClickhouseWrite } from "../../lib/experiential/canaryMirror";
+import { setHiddenProperty } from "../../lib/stores/HiddenPropertyStore";
 
 export interface Property {
   property: string;
@@ -135,29 +137,17 @@ export class PropertyController extends Controller {
       throw new Error("Property key is required");
     }
 
-    // Ensure any existing entry is removed, then insert hidden flag
-    const deleteQuery = `
-      ALTER TABLE hidden_property_keys
-      DELETE WHERE organization_id = {val_0: UUID} AND key = {val_1: String}
-    `;
-    // Experiential's ClickHouse takes no mutation: a hide or restore is an
-    // event row there and hidden_property_keys reads the newest one.
-    if (!isExperientialClickhouse()) {
-      const delRes = await dbQueryClickhouse(deleteQuery, [orgId, key]);
-      if (delRes.error) {
-        return delRes;
-      }
+    // An ours_reads org forwarded here: Helicone's store first
+    // (lib/experiential/canaryMirror.ts).
+    const mirrored = await mirrorClickhouseWrite({
+      op: "hidden_property",
+      key,
+      hidden: true,
+    });
+    if (mirrored !== null) {
+      return { data: null, error: mirrored };
     }
-
-    const insRes = await clickhouseDb.dbInsertClickhouse(
-      "hidden_property_keys",
-      [{ organization_id: orgId, key, is_hidden: 1 }]
-    );
-    if (insRes.error) {
-      return insRes;
-    }
-
-    return { data: { ok: true }, error: null };
+    return setHiddenProperty(orgId, key, true);
   }
 
   @Post("hidden/query")
@@ -190,28 +180,17 @@ export class PropertyController extends Controller {
       throw new Error("Property key is required");
     }
 
-    const deleteQuery = `
-      ALTER TABLE hidden_property_keys
-      DELETE WHERE organization_id = {val_0: UUID} AND key = {val_1: String}
-    `;
-    // Experiential's ClickHouse takes no mutation: a hide or restore is an
-    // event row there and hidden_property_keys reads the newest one.
-    if (!isExperientialClickhouse()) {
-      const delRes = await dbQueryClickhouse(deleteQuery, [orgId, key]);
-      if (delRes.error) {
-        return delRes;
-      }
+    // An ours_reads org forwarded here: Helicone's store first
+    // (lib/experiential/canaryMirror.ts).
+    const mirrored = await mirrorClickhouseWrite({
+      op: "hidden_property",
+      key,
+      hidden: false,
+    });
+    if (mirrored !== null) {
+      return { data: null, error: mirrored };
     }
-
-    const insRes = await clickhouseDb.dbInsertClickhouse(
-      "hidden_property_keys",
-      [{ organization_id: orgId, key, is_hidden: 0 }]
-    );
-    if (insRes.error) {
-      return insRes;
-    }
-
-    return { data: { ok: true }, error: null };
+    return setHiddenProperty(orgId, key, false);
   }
 
   // Gets all possible values for a property

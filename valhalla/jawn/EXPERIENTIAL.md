@@ -387,7 +387,14 @@ process that cannot read it (or is not configured to) changes nothing.
 - **jawn async logs** (`lib/experiential/orgCutovers.ts`). `/v1/trace/...`
   routes per org: `dual` / `ours_reads` → `both`, `ours` → `experiential`
   (only where `EXPERIENTIAL_INGEST_URL` / `_SECRET` are set). The map is read
-  every 30 s; the outbox drain starts when any org can reach the ingest.
+  every 30 s; the outbox drain starts when any org can reach the ingest. The
+  SDK call never waits on the ingest: the log is written ahead to
+  `experiential_log_outbox` (leased 60 s), a bounded background send (64 per
+  process) POSTs it and deletes the row, and a failed send or a dead process
+  leaves the row for the drain. Only where the outbox refuses the INSERT is
+  the log POSTed inline (the call fails only when neither works). Measured
+  locally against a 200 ms ingest: p50 204 ms before, 1.5 ms after
+  (experiential), 203 ms vs 0.8 ms (both); 1,200 of 1,200 logs delivered.
 - **jawn dashboard reads** (`lib/experiential/canaryProxy.ts`). After
   authentication, Helicone's jawn reverse-proxies every request of an
   `ours_reads` / `ours` org (except `/v1/trace/...` and `/v1/admin...`) to
@@ -402,6 +409,28 @@ process that cannot read it (or is not configured to) changes nothing.
   explicitly and matched: `HELICONE_CANARY_EXPECT_POSTGRES_HOST`,
   `HELICONE_CANARY_EXPECT_S3_BUCKET_NAME`, `_S3_PROMPT_BUCKET_NAME`,
   `_HQL_STORE_BUCKET`.
+- **Dashboard writes at ours_reads** (`lib/experiential/canaryMirror.ts`). The
+  sender names the stage (`X-Helicone-Canary-Stage`). For an `ours_reads`
+  request every dashboard ClickHouse write is first applied to Helicone's
+  ClickHouse through `POST /v1/internal/canary/clickhouse-op` on Helicone's
+  jawn (`HELICONE_CANARY_MIRROR_URL`, required on the receiver; the canary
+  secret; the org), by the same code Helicone's jawn runs; only then does the
+  receiver write its own store, and a failed mirror fails the request. The
+  four operations and their routes: request property (`PUT
+  /v1/request/{id}/property`, `POST /v1/session/{id}/feedback`), scores (`POST
+  /v1/request/{id}/score`, `POST /v1/request/{id}/feedback`), session tag
+  (`PUT /v1/session/{id}/tag`), hidden property (`POST /v1/property/hide`,
+  `/restore`). The other ClickHouse writers never run for a forwarded request
+  (the log consumer, `/v1/admin`, `jawn_http_logs`). At `ours` nothing is
+  mirrored (Helicone's ClickHouse no longer has the org's rows); the
+  write-back of Experiential's tables covers that stage.
+- **Worker copy parity** (`worker/src/lib/experiential/consumerParity.ts`).
+  Experiential's copy carries what Helicone's consumer adds: a cache hit's
+  `helicone-stripe-integration-status=skipped` /
+  `helicone-stripe-skip-reason=cache-hit`, and a cache hit's bodies (jawn
+  stores the referenced request's), so `size_bytes` agrees. The Stripe
+  integration's other skip reasons need an active integration: canary orgs
+  must not have one.
 - **web** (`web/lib/api/db/orgCutovers.ts`, `clickhouseRelayAuth.ts`). With
   the map (`EXPERIENTIAL_BILLING_BASE_URL` / `_KEY`) and the relay
   (`HELICONE_CH_RELAY_URL` https, `HELICONE_CH_RELAY_KEY` 32+ bytes)

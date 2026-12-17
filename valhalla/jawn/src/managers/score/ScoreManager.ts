@@ -1,4 +1,5 @@
 import * as Sentry from "@sentry/node";
+import { mirrorClickhouseWrite } from "../../lib/experiential/canaryMirror";
 import { validate as uuidValidate } from "uuid";
 import { dataDogClient } from "../../lib/clients/DataDogClient";
 import { HeliconeQueueProducer } from "../../lib/clients/HeliconeQueueProducer";
@@ -92,6 +93,20 @@ export class ScoreManager extends BaseManager {
     scoresMessage: HeliconeScoresMessage[],
     delayMs?: number
   ): Promise<Result<null, string>> {
+    // An ours_reads org forwarded here: Helicone's scores path first
+    // (lib/experiential/canaryMirror.ts).
+    const mirrored = await mirrorClickhouseWrite({
+      op: "scores",
+      messages: scoresMessage.map((m) => ({
+        requestId: m.requestId,
+        scores: m.scores,
+        createdAt: new Date(m.createdAt).toISOString(),
+      })),
+      ...(delayMs !== undefined ? { delayMs } : {}),
+    });
+    if (mirrored !== null) {
+      return err(mirrored);
+    }
     // With CLICKHOUSE_BACKEND=experiential the scores go to Experiential's
     // store inline (ScoreStore writes the annotation rows jawn reads), whatever
     // QUEUE_PROVIDER says: Helicone's scores queue feeds Helicone's ClickHouse,

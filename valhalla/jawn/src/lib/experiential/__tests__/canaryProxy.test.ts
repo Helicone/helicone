@@ -47,6 +47,7 @@ function fakeReq(over: Partial<Request> = {}): Request {
 const ENV_OK = {
   HELICONE_CANARY_RECEIVER: "true",
   HELICONE_CANARY_PROXY_SECRET: SECRET,
+  HELICONE_CANARY_MIRROR_URL: "https://helicone-jawn.example.test",
   CLICKHOUSE_BACKEND: "experiential",
   SUPABASE_DATABASE_URL: "postgres://u:p@db.helicone.test:5432/postgres",
   HELICONE_CANARY_EXPECT_POSTGRES_HOST: "db.helicone.test",
@@ -189,6 +190,8 @@ describe("canary proxy, receiver", () => {
     expect(canaryReceiverConfigErrors(ENV_OK)).toEqual([]);
     const cases: [Partial<NodeJS.ProcessEnv>, string][] = [
       [{ HELICONE_CANARY_PROXY_SECRET: "short" }, "32-byte"],
+      [{ HELICONE_CANARY_MIRROR_URL: undefined }, "HELICONE_CANARY_MIRROR_URL"],
+      [{ HELICONE_CANARY_MIRROR_URL: "http://x" }, "HELICONE_CANARY_MIRROR_URL"],
       [{ CLICKHOUSE_BACKEND: "helicone" }, "CLICKHOUSE_BACKEND"],
       [{ POSTGRES_BACKEND: "experiential" }, "POSTGRES_BACKEND"],
       [{ SQS_ENABLED: "true" }, "SQS_ENABLED"],

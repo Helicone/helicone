@@ -6,6 +6,7 @@ import {
   outboxBackoffSeconds,
   routeAsyncLog,
   sendExperientialLog,
+  settleBackgroundSends,
 } from "../experientialLogs";
 import { KafkaMessageContents } from "../../handlers/HandlerContext";
 
@@ -95,8 +96,14 @@ describe("sendExperientialLog", () => {
         return { data: null, error: "connection refused" };
       }
       if (query.includes("INSERT INTO")) {
-        rows.push({ id: next++, payload: JSON.parse(String(parameters[2])), attempts: 0, due: 0 });
-        return { data: [], error: null };
+        const id = next++;
+        rows.push({
+          id,
+          payload: JSON.parse(String(parameters[2])),
+          attempts: 0,
+          due: Date.now() + Number(parameters[3]) * 1000,
+        });
+        return { data: [{ id: String(id) }], error: null };
       }
       if (query.startsWith("WITH due")) {
         const claimed = rows.filter((row) => row.due <= Date.now()).slice(0, Number(parameters[0]));
@@ -121,7 +128,11 @@ describe("sendExperientialLog", () => {
         if (row) {
           row.due = query.includes("'infinity'")
             ? Number.POSITIVE_INFINITY
-            : Date.now() + Number(parameters[1]) * 1000;
+            : query.includes("next_attempt_at = now() WHERE")
+              ? 0
+              : Date.now() + Number(parameters[1]) * 1000;
+          if (query.includes("attempts = attempts + 1")) row.attempts += 1;
+          if (typeof parameters[2] === "string") row.payload = JSON.parse(parameters[2]);
         }
         return { data: [], error: null };
       }
@@ -133,8 +144,33 @@ describe("sendExperientialLog", () => {
   it("parks the log in the durable outbox when the ingest stays down (verify 3)", async () => {
     const { rows, sql } = fakeOutbox();
     await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, sql, down);
+    await settleBackgroundSends();
     expect(rows).toHaveLength(1);
     expect((rows[0].payload as { request_id: string }).request_id).toBe("req-1");
+    // Handed to the drain on its first backoff.
+    expect(rows[0].attempts).toBe(1);
+    expect(rows[0].due).toBeLessThanOrEqual(Date.now() + 2_000);
+  }, 20_000);
+
+  it("never waits on the ingest: the log is parked first, delivered and removed after the call returns", async () => {
+    const { rows, sql } = fakeOutbox();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let posts = 0;
+    const slow = (async () => {
+      posts += 1;
+      await gate;
+      return Response.json({ accepted: 1 });
+    }) as unknown as typeof fetch;
+    await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, sql, slow);
+    // The call returned with the POST still open; the log is durable and leased.
+    expect(rows).toHaveLength(1);
+    expect(rows[0].due).toBeGreaterThan(Date.now() + 30_000);
+    expect(await drainExperientialOutbox(sql, slow)).toBe(0);
+    release();
+    await settleBackgroundSends();
+    expect(posts).toBe(1);
+    expect(rows).toHaveLength(0);
   }, 20_000);
 
   it("fails the SDK call only when the log can be neither delivered nor parked", async () => {
@@ -147,6 +183,8 @@ describe("sendExperientialLog", () => {
   it("the drain delivers parked logs once the ingest is back, and keeps them while it is down", async () => {
     const { rows, sql } = fakeOutbox();
     await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, sql, down);
+    await settleBackgroundSends();
+    rows[0].due = 0;
     expect(await drainExperientialOutbox(sql, down)).toBe(0);
     expect(rows).toHaveLength(1);
     expect(rows[0].due).toBeGreaterThan(Date.now());
@@ -163,6 +201,7 @@ describe("sendExperientialLog", () => {
       return new Response("", { status: only.bodies ? 413 : 503 });
     }) as unknown as typeof fetch;
     await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, sql, refusingBodies);
+    await settleBackgroundSends();
     expect(rows).toHaveLength(1);
     const parked = rows[0].payload as { bodies?: unknown; storage_note?: string };
     expect(parked.bodies).toBeUndefined();
@@ -173,6 +212,7 @@ describe("sendExperientialLog", () => {
     const errors = jest.spyOn(console, "error").mockImplementation(() => {});
     const { rows, sql } = fakeOutbox();
     await sendExperientialLog(message(), ORG, { request: "{}", response: "{}" }, sql, down);
+    await settleBackgroundSends();
     rows[0].attempts = 99;
     rows[0].due = 0;
     await drainExperientialOutbox(sql, down);

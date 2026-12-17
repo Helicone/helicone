@@ -28,6 +28,8 @@ import { OrgCutoverSetting, OrgStage, orgCutovers } from "./orgCutovers";
 
 export const CANARY_SECRET_HEADER = "x-helicone-canary-secret";
 export const CANARY_ORG_HEADER = "x-helicone-canary-org";
+// The stage Helicone's jawn routed the request at (canaryMirror.ts).
+export const CANARY_STAGE_HEADER = "x-helicone-canary-stage";
 const FORWARD_TIMEOUT_MS = 120_000;
 
 /** Stages whose dashboard reads Experiential serves. */
@@ -83,13 +85,15 @@ const HOP_BY_HOP = new Set([
   "content-length",
   CANARY_SECRET_HEADER,
   CANARY_ORG_HEADER,
+  CANARY_STAGE_HEADER,
 ]);
 
 /** The forwarded request's headers: the caller's, minus hop-by-hop, plus the canary pair. */
 export function forwardHeaders(
   incoming: Request["headers"],
   organizationId: string,
-  secret: string
+  secret: string,
+  stage?: OrgStage
 ): Headers {
   const headers = new Headers();
   for (const [name, value] of Object.entries(incoming)) {
@@ -100,6 +104,9 @@ export function forwardHeaders(
   }
   headers.set(CANARY_SECRET_HEADER, secret);
   headers.set(CANARY_ORG_HEADER, organizationId);
+  if (stage !== undefined) {
+    headers.set(CANARY_STAGE_HEADER, stage);
+  }
   return headers;
 }
 
@@ -135,14 +142,15 @@ export async function forwardToCanary(
   res: Response,
   organizationId: string,
   config: CanaryProxyConfig,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  stage?: OrgStage
 ): Promise<void> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), FORWARD_TIMEOUT_MS);
   try {
     const upstream = await fetchImpl(`${config.url}${req.originalUrl}`, {
       method: req.method,
-      headers: forwardHeaders(req.headers, organizationId, config.secret),
+      headers: forwardHeaders(req.headers, organizationId, config.secret, stage),
       body: forwardBody(req),
       signal: controller.signal,
       redirect: "manual",
@@ -193,14 +201,15 @@ export async function maybeForwardToCanary(
   if (canaryReceiverEnabled() || !cutovers.enabled()) {
     return false;
   }
-  if (!readsForwarded(cutovers.stage(organizationId)) || pathStaysLocal(normalizedPath)) {
+  const stage = cutovers.stage(organizationId);
+  if (!readsForwarded(stage) || pathStaysLocal(normalizedPath)) {
     return false;
   }
   if (config === null) {
     console.error(`canary_forward_unconfigured org=${organizationId}`);
     return false;
   }
-  await forwardToCanary(req, res, organizationId, config, fetchImpl);
+  await forwardToCanary(req, res, organizationId, config, fetchImpl, stage ?? undefined);
   return true;
 }
 
@@ -234,6 +243,11 @@ export function canaryReceiverConfigErrors(
   const errors: string[] = [];
   if (!secretOk(env.HELICONE_CANARY_PROXY_SECRET)) {
     errors.push("HELICONE_CANARY_RECEIVER needs a 32-byte HELICONE_CANARY_PROXY_SECRET");
+  }
+  if (!(env.HELICONE_CANARY_MIRROR_URL ?? "").startsWith("https://")) {
+    errors.push(
+      "HELICONE_CANARY_RECEIVER needs HELICONE_CANARY_MIRROR_URL (https, Helicone's jawn: ours_reads dashboard writes go there too)"
+    );
   }
   if (env.CLICKHOUSE_BACKEND !== "experiential") {
     errors.push("HELICONE_CANARY_RECEIVER needs CLICKHOUSE_BACKEND=experiential");

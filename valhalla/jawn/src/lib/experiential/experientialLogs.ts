@@ -187,15 +187,23 @@ export type OutboxSql = <T>(
 ) => Promise<{ data: T[] | null; error: string | null }>;
 
 /**
- * Deliver one async log: POST inside a budget, else park it in the durable
- * outbox (Helicone's Postgres) for the drain to retry. The SDK call fails only
- * when the log can be neither delivered nor parked. A log the ingest refuses
- * (413, 400) even without its bodies is dropped and counted.
+ * Deliver one async log without the SDK call waiting on the ingest.
+ *
+ * Write-ahead: the log is first written to the durable outbox (Helicone's
+ * Postgres), leased for OUTBOX_LEASE_SECONDS so the drain leaves it alone, and
+ * the call returns. A bounded background send (at most BACKGROUND_SENDS at once
+ * per process) then POSTs it and deletes the row; if that send fails, or the
+ * process dies first, the row stays and the drain delivers it. So the request
+ * waits for one INSERT, never for Experiential, and no log is held only in
+ * memory. Where the outbox refuses the INSERT, the log is POSTed inline as
+ * before, and the SDK call fails only when the log can be neither parked nor
+ * delivered. A log the ingest refuses (413, 400) even without its bodies is
+ * dropped and counted.
  *
  * ``shadow`` (LOG_SINK=both): the same log already went to Helicone's queue,
  * whose consumer meters it and runs its side effects; this copy only fills
  * Experiential's store, so it is not metered here, carries no consumer
- * message, and a failure to deliver or park is logged, never the SDK's error.
+ * message, and a failure to park or deliver is logged, never the SDK's error.
  */
 export async function sendExperientialLog(
   message: KafkaMessageContents,
@@ -207,54 +215,131 @@ export async function sendExperientialLog(
   options: { shadow?: boolean } = {},
 ): Promise<void> {
   const shadow = options.shadow === true;
-  let log = await buildExperientialLog(message, organizationId, bodies, !shadow);
+  const log = await buildExperientialLog(message, organizationId, bodies, !shadow);
   if (!shadow) {
     // A log created before the meter cutover is jawn's to meter, whatever
     // happens to its delivery (Experiential records it but never bills it).
     await meter(log);
   }
+  // Text, not jsonb: jsonb refuses a \u0000 inside a body (review 1b W8).
+  const parked = await sql<{ id: string }>(
+    `INSERT INTO experiential_log_outbox
+       (organization_id, request_id, payload_text, next_attempt_at)
+     VALUES ($1, $2, $3, now() + make_interval(secs => $4))
+     RETURNING id::text AS id`,
+    [organizationId, log.request_id, JSON.stringify(log), OUTBOX_LEASE_SECONDS],
+  );
+  const id = parked.error === null ? parked.data?.[0]?.id : undefined;
+  if (id !== undefined) {
+    startBackgroundSend(log, id, sql, fetcher);
+    return;
+  }
+  // The outbox did not take it: deliver inline, the call waits.
+  const outcome = await deliverNow(log, fetcher);
+  if (outcome === "delivered" || outcome === "dropped") {
+    return;
+  }
+  const text = `Experiential log ingest did not take request ${log.request_id} (${outcome}) and it could not be parked`;
+  if (shadow) {
+    console.error(`experiential_log_dropped request_id=${log.request_id} reason=unparked source=jawn-shadow`);
+    return;
+  }
+  throw new ExperientialDeliveryError(text);
+}
+
+type DeliveryOutcome = "delivered" | "dropped" | "failed";
+
+/** POST one log inside LIVE_DELIVERY_BUDGET_MS, without its bodies if they are refused. */
+async function deliverNow(
+  log: HeliconeLog,
+  fetcher: typeof fetch,
+): Promise<DeliveryOutcome | "failed_without_bodies"> {
   const target = ingestTarget();
   const started = Date.now();
-  let outcome = await postWithRetry(
-    target,
-    [log],
-    fetcher,
-    undefined,
-    LIVE_DELIVERY_BUDGET_MS,
-  );
+  let outcome = await postWithRetry(target, [log], fetcher, undefined, LIVE_DELIVERY_BUDGET_MS);
   if (outcome === "refused" && log.bodies) {
     // Refused for its size or shape (413, 400): the row travels on without the
-    // bodies, here and in the outbox (review 1b W3).
-    log = withoutBodies(log, "too_large");
+    // bodies (review 1b W3).
     outcome = await postWithRetry(
       target,
-      [log],
+      [withoutBodies(log, "too_large")],
       fetcher,
       undefined,
       Math.max(0, LIVE_DELIVERY_BUDGET_MS - (Date.now() - started)),
     );
+    if (outcome !== "delivered" && outcome !== "refused") {
+      return "failed_without_bodies";
+    }
   }
   if (outcome === "delivered") {
-    return;
+    return "delivered";
   }
   if (outcome === "refused") {
     countDropped(log);
+    return "dropped";
+  }
+  return "failed";
+}
+
+// Background sends in flight on this process; past the cap a parked log waits
+// for the drain (it is already durable), so memory stays bounded.
+export const BACKGROUND_SENDS = 64;
+const backgroundSends = new Set<Promise<void>>();
+
+/** Wait for this process's background sends (tests, graceful shutdown). */
+export async function settleBackgroundSends(): Promise<void> {
+  while (backgroundSends.size > 0) {
+    await Promise.all(Array.from(backgroundSends));
+  }
+}
+
+function startBackgroundSend(
+  log: HeliconeLog,
+  id: string,
+  sql: OutboxSql,
+  fetcher: typeof fetch,
+): void {
+  if (backgroundSends.size >= BACKGROUND_SENDS) {
+    // Hand it to the drain now rather than after the lease.
+    const handoff = sql(
+      `UPDATE experiential_log_outbox SET next_attempt_at = now() WHERE id = $1::bigint`,
+      [id],
+    ).then(() => undefined, () => undefined);
+    track(handoff);
     return;
   }
-  // Text, not jsonb: jsonb refuses a \u0000 inside a body (review 1b W8).
-  const parked = await sql(
-    `INSERT INTO experiential_log_outbox (organization_id, request_id, payload_text)
-     VALUES ($1, $2, $3)`,
-    [organizationId, log.request_id, JSON.stringify(log)],
+  track(
+    (async () => {
+      const outcome = await deliverNow(log, fetcher);
+      if (outcome === "delivered" || outcome === "dropped") {
+        await sql(`DELETE FROM experiential_log_outbox WHERE id = ANY($1::bigint[])`, [[id]]);
+        return;
+      }
+      // Left for the drain, on its first backoff (and without bodies the
+      // ingest already refused).
+      await sql(
+        `UPDATE experiential_log_outbox
+            SET next_attempt_at = now() + make_interval(secs => $2),
+                attempts = attempts + 1,
+                payload_text = coalesce($3, payload_text)
+          WHERE id = $1::bigint`,
+        [
+          id,
+          outboxBackoffSeconds(1),
+          outcome === "failed_without_bodies"
+            ? JSON.stringify(withoutBodies(log, "too_large"))
+            : null,
+        ],
+      );
+    })().catch((error) =>
+      console.error(`experiential_log_background_failed request_id=${log.request_id} error=${error}`),
+    ),
   );
-  if (parked.error !== null) {
-    const message = `Experiential log ingest did not take request ${log.request_id} (${outcome}) and it could not be parked`;
-    if (shadow) {
-      console.error(`experiential_log_dropped request_id=${log.request_id} reason=unparked source=jawn-shadow`);
-      return;
-    }
-    throw new ExperientialDeliveryError(message);
-  }
+}
+
+function track(work: Promise<void>): void {
+  backgroundSends.add(work);
+  void work.finally(() => backgroundSends.delete(work));
 }
 
 /**

@@ -32,6 +32,10 @@ import { normalizeAIGatewayResponse } from "@helicone-package/llm-mapper/transfo
 import { HeliconeProducer } from "../clients/producers/HeliconeProducer";
 import { MessageData } from "../clients/producers/types";
 import { DEFAULT_UUID } from "@helicone-package/llm-mapper/types";
+import {
+  experientialProperties,
+  experientialSkipsBodies,
+} from "../experiential/consumerParity";
 import { Attempt, AttemptFinality, EscrowInfo } from "../ai-gateway/types";
 import {
   IRequestBodyBuffer,
@@ -1001,7 +1005,7 @@ export class DBLoggable {
       target_url: request.targetUrl,
       path: request.path,
       user_id: request.userId || undefined,
-      properties: request.properties ?? {},
+      properties: experientialProperties(request),
       is_stream: request.isStream,
       country_code: request.countryCode,
       threat: request.threat,
@@ -1375,7 +1379,15 @@ export class DBLoggable {
         organizationId: authParams.organizationId,
         rawResponse: rawResponseBody.join(""),
         responseEndTime: endTime,
-        skipBodies: skipS3Storage || S3_ENABLED !== "true",
+        // A cache hit never uploads (the cached call passes S3_ENABLED=false):
+        // jawn's consumer reads the referenced request's bodies instead
+        // (S3ReaderHandler), which are this request and the cached response
+        // in hand here, so Experiential's copy carries them too.
+        skipBodies: experientialSkipsBodies({
+          skipS3Storage,
+          s3Enabled: S3_ENABLED === "true",
+          cacheReferenceId,
+        }),
         percentLog: org.data.percentLog ?? 100_000,
         forConsumer: sinkMode === "experiential",
       });
