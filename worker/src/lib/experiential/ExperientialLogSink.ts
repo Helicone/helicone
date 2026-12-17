@@ -33,6 +33,7 @@
  * fallback consumer batches (up to 50 messages, 8 MiB of JSON per POST).
  */
 
+import { OrgStage, orgStage, sinkModeForStage } from "./orgCutover";
 import {
   HeliconeLog,
   IngestTarget,
@@ -87,6 +88,8 @@ export interface IngestEnv extends IngestTarget {
 export interface ExperientialLogEnv {
   mode: LogSinkMode;
   env: IngestEnv;
+  // The organization's canary stage (orgCutover.ts); unset keeps `mode` for all.
+  orgStage?: (orgId: string) => Promise<OrgStage | null>;
   // Replaces deliverLog: the Experiential log builder (logBuilder.ts) captures
   // the assembled log instead of posting it. Unset everywhere in the worker.
   deliver?: (env: IngestEnv, log: HeliconeLog) => Promise<PostOutcome | "parked" | "lost">;
@@ -94,7 +97,24 @@ export interface ExperientialLogEnv {
 
 /** The worker env's Experiential log settings (EU env forces "sqs", see index.ts). */
 export function experientialLogEnv(env: Env): ExperientialLogEnv {
-  return { mode: logSinkMode(env), env };
+  const kv = env.WALLET_KV;
+  const orgStageRead =
+    env.ORG_CUTOVER === "off" || !kv
+      ? undefined
+      : (orgId: string) => orgStage(kv, orgId);
+  return { mode: logSinkMode(env), env, orgStage: orgStageRead };
+}
+
+/** The sink for one organization's log: the env mode, raised by its canary stage. */
+export async function sinkModeForOrg(
+  experiential: ExperientialLogEnv | undefined,
+  orgId: string
+): Promise<LogSinkMode> {
+  const base = experiential?.mode ?? "sqs";
+  if (!experiential?.orgStage) {
+    return base;
+  }
+  return sinkModeForStage(base, await experiential.orgStage(orgId));
 }
 
 export type FallbackMessage =

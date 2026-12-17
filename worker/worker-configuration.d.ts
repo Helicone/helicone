@@ -16,6 +16,12 @@ declare namespace Cloudflare {
 		SECURE_CACHE: KVNamespace;
 		EU_SECURE_CACHE: KVNamespace;
 		LOG_SINK: string;
+		/** "off" on the EU env: no per-organization canary stages (lib/experiential/orgCutover.ts). */
+		ORG_CUTOVER?: string;
+		/** Experiential's base URL for the org cutover map (the minute cron copies it into WALLET_KV). */
+		EXPERIENTIAL_ORG_CUTOVER_URL?: string;
+		/** Signing key for that read (Experiential's billing key). */
+		EXPERIENTIAL_ORG_CUTOVER_KEY?: string;
 		SUPABASE_SERVICE_ROLE_KEY: string;
 		SUPABASE_URL: string;
 		/** "experiential": SUPABASE_URL is Experiential's compatibility PostgREST (no pgsodium; proxy keys verified in the worker). */

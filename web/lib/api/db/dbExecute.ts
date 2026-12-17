@@ -8,8 +8,11 @@ import {
   bindClickhouseOrgHeader,
   clickhouseOrgSettings,
   compatDatabase,
+  currentClickhouseRelayed,
   isExperientialClickhouse,
 } from "./experientialClickhouse";
+import { relayTarget } from "./orgCutovers";
+import { relayClient } from "./clickhouseRelayAuth";
 import {
   PostgresMode,
   currentPostgresMode,
@@ -89,14 +92,21 @@ export async function dbQueryClickhouse<T>(
     // Experiential's ClickHouse: the compatibility database, and every query
     // names its organization (lib/api/db/experientialClickhouse.ts).
     const experiential = isExperientialClickhouse();
+    // A canary org on Helicone's web: Experiential's ClickHouse through the
+    // relay, which binds the organization from a signature over it
+    // (lib/api/db/orgCutovers.ts, valhalla/jawn/.../clickhouseRelay.ts).
+    const relay = !experiential && currentClickhouseRelayed() ? relayTarget() : null;
     const scope = experiential ? clickhouseOrgSettings() : {};
 
-    const created = clickhouseCreateClient({
-      host: getClickhouseHost(),
-      username: SecretManager.getSecret("CLICKHOUSE_USER") ?? "default",
-      password: SecretManager.getSecret("CLICKHOUSE_PASSWORD") ?? "",
-      ...(experiential ? { database: compatDatabase() } : {}),
-    });
+    const created =
+      relay !== null
+        ? relayClient(relay)
+        : clickhouseCreateClient({
+            host: getClickhouseHost(),
+            username: SecretManager.getSecret("CLICKHOUSE_USER") ?? "default",
+            password: SecretManager.getSecret("CLICKHOUSE_PASSWORD") ?? "",
+            ...(experiential ? { database: compatDatabase() } : {}),
+          });
     // The organization again, as a header the query text cannot change.
     const client = experiential ? bindClickhouseOrgHeader(created) : created;
 

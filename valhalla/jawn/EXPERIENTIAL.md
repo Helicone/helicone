@@ -361,6 +361,65 @@ the instance. Every alert and report query already reads one organization; none 
 split. `worker/test/alerts/experientialCrons.spec.ts` covers the wrapper, the stores and
 the gating.
 
+## The per-org canary ("Level A")
+
+A few orgs at a time move to Experiential while Helicone's worker keeps
+serving every request. The map lives in Experiential's Postgres and is read by
+every Helicone process; an org absent from it runs exactly as before, and a
+process that cannot read it (or is not configured to) changes nothing.
+
+- **The map.** `GET {EXPERIENTIAL_BILLING_BASE_URL}/api/helicone/org-cutovers?expires=&signature=`,
+  HMAC-SHA256 (hex) under `EXPERIENTIAL_BILLING_KEY` over
+  `helicone-org-cutovers.v1\n<expires>` (expires at most 300 s ahead; golden
+  vector: key `"k"*32`, expires 1767225600 →
+  `058d8a10…e85d883f`). Answer `{"orgs": {...}, "worker_orgs": {...}, "read_at"}`;
+  stages `dual`, `ours_reads`, `ours`. jawn and web read `orgs`, the worker
+  `worker_orgs`; Experiential moves `worker_orgs` first on a promotion and
+  `orgs` first on a demotion.
+- **Worker** (`worker/src/lib/experiential/orgCutover.ts`, `orgState.ts`). The
+  minute cron writes `worker_orgs` into `WALLET_KV` as `org_cutover:<org>` =
+  stage (needs `EXPERIENTIAL_ORG_CUTOVER_URL` https and a 32-byte
+  `EXPERIENTIAL_ORG_CUTOVER_KEY`; a failed read changes nothing). Requests read
+  it (KV `cacheTtl` 60 s plus a 30 s isolate cache). Log sink: `dual` /
+  `ours_reads` → `both` (Helicone keeps the side effects), `ours` →
+  `experiential`. Rate-limit, cache and bucket state: `ours` → Experiential's
+  state service; earlier stages unchanged. The EU worker sets `ORG_CUTOVER=off`.
+- **jawn async logs** (`lib/experiential/orgCutovers.ts`). `/v1/trace/...`
+  routes per org: `dual` / `ours_reads` → `both`, `ours` → `experiential`
+  (only where `EXPERIENTIAL_INGEST_URL` / `_SECRET` are set). The map is read
+  every 30 s; the outbox drain starts when any org can reach the ingest.
+- **jawn dashboard reads** (`lib/experiential/canaryProxy.ts`). After
+  authentication, Helicone's jawn reverse-proxies every request of an
+  `ours_reads` / `ours` org (except `/v1/trace/...` and `/v1/admin...`) to
+  `HELICONE_CANARY_PROXY_URL` with the caller's credentials,
+  `X-Helicone-Canary-Secret` (`HELICONE_CANARY_PROXY_SECRET`, 32+ bytes) and
+  `X-Helicone-Canary-Org`. A failed forward answers 502. Experiential's
+  receiving jawn (`HELICONE_CANARY_RECEIVER=true`) refuses every request but
+  `/healthcheck` and `/readyz` without the secret (constant-time compare), and
+  refuses a forwarded org that is not the one it authenticated itself. It
+  boots only with `CLICKHOUSE_BACKEND=experiential`, `POSTGRES_BACKEND=helicone`,
+  no SQS consumers, and Helicone's Postgres host and buckets each named
+  explicitly and matched: `HELICONE_CANARY_EXPECT_POSTGRES_HOST`,
+  `HELICONE_CANARY_EXPECT_S3_BUCKET_NAME`, `_S3_PROMPT_BUCKET_NAME`,
+  `_HQL_STORE_BUCKET`.
+- **web** (`web/lib/api/db/orgCutovers.ts`, `clickhouseRelayAuth.ts`). With
+  the map (`EXPERIENTIAL_BILLING_BASE_URL` / `_KEY`) and the relay
+  (`HELICONE_CH_RELAY_URL` https, `HELICONE_CH_RELAY_KEY` 32+ bytes)
+  configured, `withAuth` reads the map (refreshed on read every 30 s; a
+  failed read keeps the last map) and an `ours_reads` / `ours` org's
+  `dbQueryClickhouse` goes to the relay with Basic credentials
+  `<org>:<expires>.<HMAC over "helicone-ch-relay.v1\n<org>\n<expires>">`.
+- **The ClickHouse relay** (`src/clickhouseRelay.ts`, run from this image
+  with `node dist/valhalla/jawn/src/clickhouseRelay.js` on Experiential's
+  cluster, whose networks the login admits). It holds the jawn dashboard
+  login (`HELICONE_JAWN_CLICKHOUSE_USERNAME` / `_PASSWORD`, never HQL, runtime
+  or admin), takes the org from the verified signature only and sets
+  `database=helicone_compat`, `SQL_helicone_organization_id`, `quota_key` and
+  `X-Helicone-Organization-Id` itself. It relays `GET /ping` and `POST /` with
+  a read (SELECT / WITH, no SETTINGS clause) and only `param_*`, `query_id`,
+  `wait_end_of_query` (any other URL setting is 400), at most
+  `HELICONE_CH_RELAY_MAX_IN_FLIGHT` (default 16, at most 40) at once.
+
 ## Tests
 
 `packages/__tests__/poolerMode.test.ts` (the mode reader: unknown until read, stale and

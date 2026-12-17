@@ -2,6 +2,7 @@ import {
   logSinkMode,
   routeAsyncLog,
 } from "../lib/experiential/experientialLogs";
+import { asyncLogModeForOrg } from "../lib/experiential/orgCutovers";
 import { HeliconeHeaders } from "../../../../shared/proxy/heliconeHeaders";
 import { HeliconeQueueProducer } from "../lib/clients/HeliconeQueueProducer";
 import type { KafkaMessageContents } from "../lib/handlers/HandlerContext";
@@ -183,7 +184,7 @@ export class CustomTraceManager {
     // LOG_SINK: Helicone's S3 upload plus queue message, Experiential's log
     // ingest, or both (lib/experiential/experientialLogs.ts routeAsyncLog).
     await routeAsyncLog(
-      logSinkMode(),
+      asyncLogModeForOrg(logSinkMode(), authParams.organizationId),
       kafkaMessage,
       authParams.organizationId,
       { request: requestBodyString, response: responseBodyString },

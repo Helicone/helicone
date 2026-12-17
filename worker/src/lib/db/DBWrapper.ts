@@ -1,4 +1,5 @@
 import { SupabaseClient, createClient } from "@supabase/supabase-js";
+import { stateEnvForOrg } from "../experiential/orgCutover";
 import { hash } from "../..";
 import { Database } from "../../../supabase/database.types";
 import { getProviderKeyFromProxyCache } from "../RequestWrapper";
@@ -196,10 +197,15 @@ export class DBWrapper {
     if (authParams.error !== null) {
       return err(authParams.error);
     }
+    // The tier limit's home, raised per organization by its canary stage.
     this.rateLimiter = new RateLimiter(
       this.atomicRateLimiter,
       authParams.data,
-      stateEnv(this.env)
+      await stateEnvForOrg(
+        this.env,
+        stateEnv(this.env),
+        authParams.data.organizationId
+      )
     );
 
     return ok(this.rateLimiter);

@@ -30,7 +30,9 @@ import {
 import { RequestWrapper } from "../RequestWrapper";
 import { ResponseBuilder } from "../ResponseBuilder";
 import { getCachedResponse, saveToCache } from "../util/cache/cacheFunctions";
-import { StateClient, stateEnv } from "../experiential/stateClient";
+import { StateClient, StateEnv, stateEnv } from "../experiential/stateClient";
+import { stateEnvForOrg } from "../experiential/orgCutover";
+import { orgStateResolver } from "../experiential/orgState";
 import { responseCacheStore } from "../experiential/cacheStores";
 import { CacheSettings, getCacheSettings } from "../util/cache/cacheSettings";
 import { DBQueryTimer } from "../util/loggers/DBQueryTimer";
@@ -109,17 +111,10 @@ export async function proxyForwarder(
   }
 
   // Where the rate-limit buckets and the response cache live while they move to
-  // Experiential (experiential/stateClient.ts). Every mode defaults to "off".
-  const stateSettings = stateEnv(env);
-  const stateClient = new StateClient(stateSettings);
-  const waitUntil = (work: Promise<unknown>) => ctx.waitUntil(work);
-  const bucketRouting = bucketRoutingFor(env, ctx);
-  const cacheStore = responseCacheStore(
-    env.CACHE_KV,
-    stateSettings.cacheMode,
-    stateClient,
-    waitUntil
-  );
+  // Experiential (experiential/stateClient.ts). Every mode defaults to "off";
+  // an organization's canary stage can raise them (experiential/orgCutover.ts),
+  // so they are resolved once the organization is known, once per request.
+  const orgState = orgStateResolver(env, ctx, routingFromSettings);
 
   let rateLimited = false;
   if (cacheSettings.shouldReadFromCache) {
@@ -139,7 +134,7 @@ export async function proxyForwarder(
           const cachedResponse = await getCachedResponse(
             proxyRequest,
             cacheSettings.bucketSettings,
-            cacheStore,
+            await orgState.cacheStore(orgData.organizationId),
             cacheSettings.cacheSeed,
             orgData.organizationId
           );
@@ -235,11 +230,14 @@ export async function proxyForwarder(
             },
             tracer,
             traceContext,
-            routing: bucketRouting,
+            routing: await orgState.bucketRouting(orgData.organizationId),
           });
 
           responseBuilder.addTokenBucketRateLimitHeaders(bucketResult.headers);
-          if (stateSettings.shadowHeader && bucketResult.shadow) {
+          if (
+            (await orgState.settings(orgData.organizationId)).shadowHeader &&
+            bucketResult.shadow
+          ) {
             responseBuilder.setHeader(
               "Helicone-State-Shadow",
               bucketResult.shadow
@@ -427,6 +425,7 @@ export async function proxyForwarder(
       if (orgError !== null || !orgData?.organizationId) {
         console.error("Error getting org", orgError);
       } else {
+        const cacheStore = await orgState.cacheStore(orgData.organizationId);
         ctx.waitUntil(
           loggable.waitForResponse().then(async (responseBody) => {
             const status = await loggable.getStatus();
@@ -508,11 +507,21 @@ export async function proxyForwarder(
 }
 
 /** Where Helicone's bucket decisions are made (experiential/stateClient.ts modes). */
-function bucketRoutingFor(
+async function bucketRoutingFor(
   env: Env,
+  ctx: ExecutionContext,
+  organizationId: string
+): Promise<BucketStateRouting | undefined> {
+  return routingFromSettings(
+    await stateEnvForOrg(env, stateEnv(env), organizationId),
+    ctx
+  );
+}
+
+function routingFromSettings(
+  settings: StateEnv,
   ctx: ExecutionContext
 ): BucketStateRouting | undefined {
-  const settings = stateEnv(env);
   if (settings.rateLimitMode === "off") {
     return undefined;
   }
@@ -759,7 +768,7 @@ async function log(
             costCents: costInCents,
             tracer,
             traceContext,
-            routing: bucketRoutingFor(env, ctx),
+            routing: await bucketRoutingFor(env, ctx, orgData.organizationId),
           });
         }
       }

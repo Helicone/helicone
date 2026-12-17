@@ -1,6 +1,7 @@
 import { getSSRHeliconeAuthClient } from "@/packages/common/auth/client/getSSRHeliconeAuthClient";
 import { HeliconeAuthClient } from "@/packages/common/auth/client/HeliconeAuthClient";
 import { HeliconeUser } from "@/packages/common/auth/types";
+import { clickhouseReadsRelayed } from "./db/orgCutovers";
 import {
   GetServerSideProps,
   GetServerSidePropsContext,
@@ -168,10 +169,16 @@ export function withAuth<T>(
         body: new RequestBodyParser(req),
       });
     // Experiential's ClickHouse: every ClickHouse read of this request is
-    // scoped to the signed-in organization.
-    await (isExperientialClickhouse()
-      ? runWithClickhouseOrg(org.data.org.id, run)
-      : run());
+    // scoped to the signed-in organization. On Helicone's web, a canary org
+    // (lib/api/db/orgCutovers.ts) reads Experiential's through the relay;
+    // every other org runs exactly as before.
+    if (isExperientialClickhouse()) {
+      await runWithClickhouseOrg(org.data.org.id, run);
+    } else if (await clickhouseReadsRelayed(org.data.org.id)) {
+      await runWithClickhouseOrg(org.data.org.id, run, true);
+    } else {
+      await run();
+    }
   };
 }
 

@@ -1,4 +1,8 @@
 import { NextFunction, Request, Response } from "express";
+import {
+  canaryReceiverOrgOk,
+  maybeForwardToCanary,
+} from "../lib/experiential/canaryProxy";
 import { authCheckThrow } from "../controllers/private/adminController";
 import { RequestWrapper } from "../lib/requestWrapper";
 import { AuthParams } from "../packages/common/auth/types";
@@ -312,6 +316,24 @@ export const authMiddleware = async (
         return;
       }
       await authCheckThrow(authParams.data);
+    }
+    // The org canary (lib/experiential/canaryProxy.ts): on Experiential's
+    // receiving jawn the forwarded org must be the one authenticated here; on
+    // Helicone's jawn a reads-stage org's request is forwarded there.
+    if (!canaryReceiverOrgOk(req, authParams.data.organizationId)) {
+      auditState.denyReason = "canary_org_mismatch";
+      res.status(403).json({ error: "Forbidden", trace: "canary.org" });
+      return;
+    }
+    if (
+      await maybeForwardToCanary(
+        req,
+        res,
+        authParams.data.organizationId,
+        normalizedPath
+      )
+    ) {
+      return;
     }
     if (isExperientialClickhouse()) {
       // Every ClickHouse query this request makes is scoped to the

@@ -27,9 +27,18 @@ import { initSentry } from "./utils/injectSentry";
 import { startConsumers, startSQSConsumers } from "./workers/consumerInterface";
 import { isExperientialClickhouse } from "./lib/db/experientialClickhouse";
 import {
-  experientialLogsEnabled,
+  logSinkMode,
   startExperientialOutboxDrain,
 } from "./lib/experiential/experientialLogs";
+import {
+  canaryProxyConfig,
+  canaryReceiverConfigErrors,
+  canaryReceiverGate,
+} from "./lib/experiential/canaryProxy";
+import {
+  experientialLogsPossible,
+  orgCutovers,
+} from "./lib/experiential/orgCutovers";
 import {
   experientialConsumerQueueUrl,
   startExperientialConsumer,
@@ -139,7 +148,12 @@ const SQS_ENABLED = SecretManager.getSecret("SQS_ENABLED") === "true";
 
 // On Experiential's Postgres (lib/db/experientialPostgres.ts) refuse to boot
 // with configuration that cannot work there.
-const postgresConfigErrors = experientialPostgresConfigErrors();
+const postgresConfigErrors = [
+  ...experientialPostgresConfigErrors(),
+  ...canaryReceiverConfigErrors(),
+];
+// A misconfigured canary forward refuses to boot (throws here).
+canaryProxyConfig();
 if (postgresConfigErrors.length > 0) {
   throw new Error(postgresConfigErrors.join("; "));
 }
@@ -215,6 +229,10 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Experiential's canary receiver answers only requests carrying the shared
+// secret (lib/experiential/canaryProxy.ts); a no-op elsewhere.
+app.use(canaryReceiverGate());
 
 initSentry(app);
 initLogs(app);
@@ -330,8 +348,11 @@ const port = parseInt(process.env.PORT ?? "8585");
 const server = app.listen(port, "0.0.0.0", () => {
   console.log(`Server is running on http://localhost:${port}`);
 });
-if (experientialLogsEnabled()) {
-  // Logs the ingest could not take are parked in Postgres and retried here.
+// The per-org canary map (lib/experiential/orgCutovers.ts); a no-op where unconfigured.
+orgCutovers();
+if (experientialLogsPossible(logSinkMode())) {
+  // Logs the ingest could not take are parked in Postgres and retried here
+  // (LOG_SINK not sqs, or an org on the canary map may send to the ingest).
   startExperientialOutboxDrain();
 }
 

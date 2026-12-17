@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { syncOrgCutovers } from "./lib/experiential/orgCutover";
 import { createClient } from "@supabase/supabase-js";
 import { Database } from "../supabase/database.types";
 import { InMemoryRateLimiter } from "./lib/clients/InMemoryRateLimiter";
@@ -10,6 +11,7 @@ import { ClickhouseClientWrapper } from "./lib/db/ClickhouseWrapper";
 import { AlertManager } from "./lib/managers/AlertManager";
 import { updateLoopUsers } from "./lib/managers/LoopsManager";
 import {
+  ALERT_CRON,
   alertReportCronsMode,
   cronJobs,
   usCronClickhouseEnv,
@@ -107,6 +109,8 @@ async function modifyEnvBasedOnPath(
       HELICONE_ORG_ID: env.EU_HELICONE_ORG_ID,
       // EU logs stay on Helicone's EU stack (Experiential serves no EU region).
       LOG_SINK: "sqs",
+      // and no EU organization takes a canary stage (orgCutover.ts).
+      ORG_CUTOVER: "off",
     };
 
     request.requestBodyBuffer.resetS3Client(env);
@@ -442,6 +446,19 @@ export default {
     env: Env,
     _ctx: ExecutionContext
   ): Promise<void> {
+    // Every minute: copy Experiential's per-organization canary stages into
+    // WALLET_KV (lib/experiential/orgCutover.ts). Nothing happens unless
+    // EXPERIENTIAL_ORG_CUTOVER_URL and _KEY are set; a failed read changes no key.
+    if (controller.cron === ALERT_CRON) {
+      try {
+        const synced = await syncOrgCutovers(env);
+        if (synced && (synced.put > 0 || synced.deleted > 0)) {
+          console.log(`[org-cutover] synced: ${synced.put} set, ${synced.deleted} removed`);
+        }
+      } catch (error) {
+        console.error("[org-cutover] sync failed; keys unchanged", error);
+      }
+    }
     // ALERT_REPORT_CRONS decides where the US alert and report crons run
     // (lib/experiential/alertReportCrons.ts); unset runs everything, as before.
     const jobs = cronJobs(controller.cron, alertReportCronsMode(env));

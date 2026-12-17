@@ -44,18 +44,36 @@ export function compatDatabase(env: NodeJS.ProcessEnv = process.env): string {
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const orgScope = new AsyncLocalStorage<string>();
+interface OrgScope {
+  orgId: string;
+  /** Read through the relay (a canary org on Helicone's web; lib/api/db/orgCutovers.ts). */
+  relayed: boolean;
+}
 
-/** Run `fn` with every ClickHouse query inside it scoped to `orgId`. */
-export function runWithClickhouseOrg<T>(orgId: string, fn: () => T): T {
+const orgScope = new AsyncLocalStorage<OrgScope>();
+
+/**
+ * Run `fn` with every ClickHouse query inside it scoped to `orgId`; with
+ * `relayed`, those queries go to Experiential's ClickHouse through the relay.
+ */
+export function runWithClickhouseOrg<T>(
+  orgId: string,
+  fn: () => T,
+  relayed = false,
+): T {
   if (!UUID_PATTERN.test(orgId)) {
     throw new Error("A ClickHouse organization scope must be a UUID");
   }
-  return orgScope.run(orgId.toLowerCase(), fn);
+  return orgScope.run({ orgId: orgId.toLowerCase(), relayed }, fn);
 }
 
 export function currentClickhouseOrg(): string | undefined {
-  return orgScope.getStore();
+  return orgScope.getStore()?.orgId;
+}
+
+/** Whether this request's ClickHouse reads go through the relay. */
+export function currentClickhouseRelayed(): boolean {
+  return orgScope.getStore()?.relayed === true;
 }
 
 export class MissingClickhouseOrgError extends Error {

@@ -50,6 +50,7 @@ import {
   consumerMessage,
   deliverLog,
   utf8Bytes,
+  sinkModeForOrg,
 } from "../experiential/ExperientialLogSink";
 import {
   LegacyParsedResponse,
@@ -1207,7 +1208,11 @@ export class DBLoggable {
       requestHeaders?.omitHeaders?.omitResponse === true;
     const skipS3Storage = skipS3ForFreeTier || skipS3ForOmitHeaders;
 
-    const sinkMode: LogSinkMode = db.experiential?.mode ?? "sqs";
+    // The env's mode, raised per organization by its canary stage (orgCutover.ts).
+    const sinkMode: LogSinkMode = await sinkModeForOrg(
+      db.experiential,
+      authParams.organizationId
+    );
     if (
       S3_ENABLED === "true" &&
       !skipS3Storage &&
