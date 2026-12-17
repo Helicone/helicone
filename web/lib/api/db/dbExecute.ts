@@ -1,6 +1,9 @@
 import { Client } from "pg";
 import { Result } from "@/packages/common/result";
 import { createClient as clickhouseCreateClient } from "@clickhouse/client";
+import { currentRelayedOrg } from "./clickhouseRelayScope";
+import { relayClient } from "./clickhouseRelayAuth";
+import { relayTarget } from "./orgCutovers";
 import dateFormat from "dateformat";
 import { logger } from "@/lib/telemetry/logger";
 import { SecretManager } from "@helicone-package/secrets/SecretManager";
@@ -63,11 +66,18 @@ export async function dbQueryClickhouse<T>(
       }
     };
 
-    const client = clickhouseCreateClient({
-      host: getClickhouseHost(),
-      username: SecretManager.getSecret("CLICKHOUSE_USER") ?? "default",
-      password: SecretManager.getSecret("CLICKHOUSE_PASSWORD") ?? "",
-    });
+    // A canary org's dashboard read (clickhouseRelayScope.ts): Experiential's
+    // ClickHouse through the relay. Everyone else: Helicone's, as before.
+    const relayedOrg = currentRelayedOrg();
+    const relay = relayedOrg !== undefined ? relayTarget() : null;
+    const client =
+      relayedOrg !== undefined && relay !== null
+        ? relayClient(relay, relayedOrg)
+        : clickhouseCreateClient({
+            host: getClickhouseHost(),
+            username: SecretManager.getSecret("CLICKHOUSE_USER") ?? "default",
+            password: SecretManager.getSecret("CLICKHOUSE_PASSWORD") ?? "",
+          });
 
     const queryResult = await client.query({
       query,

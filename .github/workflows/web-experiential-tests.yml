@@ -1,0 +1,35 @@
+name: Web Experiential Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - "web/lib/api/db/**"
+      - "web/lib/api/handlerWrappers.ts"
+      - ".github/workflows/web-experiential-tests.yml"
+
+jobs:
+  web-experiential-tests:
+    name: Web Experiential Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: ./.github/actions/free-disk-space
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "yarn"
+          cache-dependency-path: yarn.lock
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Run the canary read tests (node:test)
+        run: npx tsx --test lib/api/db/__tests__/orgCanary.test.ts
+        working-directory: web

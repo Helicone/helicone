@@ -12,6 +12,8 @@ import { Result, err, ok } from "@/packages/common/result";
 import { FilterNode, TimeFilter } from "@helicone-package/filters/filterDefs";
 import { Permission, Role, hasPermission } from "../../services/lib/user";
 import { dbExecute } from "./db/dbExecute";
+import { clickhouseReadsRelayed } from "./db/orgCutovers";
+import { runWithClickhouseRelay } from "./db/clickhouseRelayScope";
 import { logger } from "@/lib/telemetry/logger";
 
 export interface HandlerWrapperNext<RetVal> {
@@ -114,20 +116,29 @@ export function withAuth<T>(
       return;
     }
 
-    await handler({
-      req,
-      res,
-      heliconeClient: client,
-      userData: {
-        orgHasOnboarded: org.data.org.has_onboarded,
-        orgId: org.data.org.id,
-        org: org.data.org,
-        user: user.data,
-        role: org.data.role,
-        userId: user.data.id,
-      },
-      body: new RequestBodyParser(req),
-    });
+    const run = () =>
+      handler({
+        req,
+        res,
+        heliconeClient: client,
+        userData: {
+          orgHasOnboarded: org.data.org.has_onboarded,
+          orgId: org.data.org.id,
+          org: org.data.org,
+          user: user.data,
+          role: org.data.role,
+          userId: user.data.id,
+        },
+        body: new RequestBodyParser(req),
+      });
+    // An org at a reads stage on Experiential's canary map reads Experiential's
+    // ClickHouse through the relay (lib/api/db/orgCutovers.ts); every other org,
+    // and every org where the map is not configured, runs exactly as before.
+    if (await clickhouseReadsRelayed(org.data.org.id)) {
+      await runWithClickhouseRelay(org.data.org.id, run);
+    } else {
+      await run();
+    }
   };
 }
 
