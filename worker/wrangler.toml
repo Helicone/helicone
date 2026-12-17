@@ -207,9 +207,8 @@ containers = [
 	{ image = "./RequestBodyBufferContainer/Dockerfile", class_name = "RequestBodyBufferContainer", max_instances = 10, instance_type = "standard" },
 ]
 
-[env.production.triggers]
-crons = ["* * * * *", "0 * * * *", "0 10 * * mon", "*/5 * * * *"]
-
+# The queues sit in [env.production] itself: under [env.production.triggers]
+# wrangler ignores them ("Unexpected fields found in triggers field: queues").
 queues.producers = [
 	{ binding = "FALLBACK_QUEUE", queue = "fallback-queue-prod" },
 ]
@@ -224,6 +223,9 @@ queues.producers = [
 queues.consumers = [
 	{ queue = "fallback-queue-prod", max_batch_size = 50, max_batch_timeout = 5, max_retries = 100, dead_letter_queue = "fallback-queue-prod-dlq" },
 ]
+
+[env.production.triggers]
+crons = ["* * * * *", "0 * * * *", "0 10 * * mon", "*/5 * * * *"]
 
 [env.production.vars]
 # Log transport: "sqs" (S3 + SQS, the rollback), "experiential" (Experiential ingest), "both" (shadow).
