@@ -244,6 +244,14 @@ export function canaryReceiverConfigErrors(
   if (!secretOk(env.HELICONE_CANARY_PROXY_SECRET)) {
     errors.push("HELICONE_CANARY_RECEIVER needs a 32-byte HELICONE_CANARY_PROXY_SECRET");
   }
+  if (
+    !(env.EXPERIENTIAL_BILLING_BASE_URL ?? "").startsWith("https://") ||
+    !secretOk(env.EXPERIENTIAL_BILLING_KEY)
+  ) {
+    errors.push(
+      "HELICONE_CANARY_RECEIVER needs the canary map (EXPERIENTIAL_BILLING_BASE_URL https and a 32-byte EXPERIENTIAL_BILLING_KEY): it serves only orgs at ours_reads or ours"
+    );
+  }
   if (!(env.HELICONE_CANARY_MIRROR_URL ?? "").startsWith("https://")) {
     errors.push(
       "HELICONE_CANARY_RECEIVER needs HELICONE_CANARY_MIRROR_URL (https, Helicone's jawn: ours_reads dashboard writes go there too)"
@@ -316,11 +324,18 @@ export function canaryReceiverGate(env: NodeJS.ProcessEnv = process.env) {
 export function canaryReceiverOrgOk(
   req: Request,
   organizationId: string,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  cutovers: () => OrgCutoverSetting = orgCutovers
 ): boolean {
   if (!canaryReceiverEnabled(env)) {
     return true;
   }
   const claimed = req.headers[CANARY_ORG_HEADER];
-  return typeof claimed === "string" && claimed.toLowerCase() === organizationId.toLowerCase();
+  if (typeof claimed !== "string" || claimed.toLowerCase() !== organizationId.toLowerCase()) {
+    return false;
+  }
+  // Only an org the canary map has at a reads stage: a leaked secret (or a
+  // forward from a stale map) never reads any other org's data here. Before
+  // the first read the map is empty, so nothing is served (fail closed).
+  return readsForwarded(cutovers().stage(organizationId));
 }

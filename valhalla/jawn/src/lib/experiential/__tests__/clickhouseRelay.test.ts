@@ -12,6 +12,7 @@ import {
   upstreamParams,
   verifiedOrg,
 } from "../clickhouseRelay";
+import { OrgCutoverSetting, parseOrgCutovers } from "../orgCutovers";
 
 const KEY = "r".repeat(32);
 const ORG = "6f1c1f9e-1f2a-4b6e-9d0c-2b8f0f3a7e11";
@@ -108,14 +109,21 @@ describe("ClickHouse relay parameters", () => {
       CLICKHOUSE_HOST: "https://ch.example.test/",
       HELICONE_JAWN_CLICKHOUSE_USERNAME: "dash",
       HELICONE_JAWN_CLICKHOUSE_PASSWORD: "pw",
+      EXPERIENTIAL_BILLING_BASE_URL: "https://api.example.test",
+      EXPERIENTIAL_BILLING_KEY: "b".repeat(32),
     } as NodeJS.ProcessEnv;
-    expect(relayConfig(env)).toEqual({
+    const { cutovers, ...rest } = relayConfig(env);
+    expect(rest).toEqual({
       key: KEY,
       clickhouseUrl: "https://ch.example.test",
       username: "dash",
       password: "pw",
       maxInFlight: 16,
     });
+    expect(cutovers.enabled()).toBe(true);
+    // Without the canary map it refuses to boot: it would have no org to serve.
+    expect(() => relayConfig({ ...env, EXPERIENTIAL_BILLING_BASE_URL: "" })).toThrow("canary map");
+    expect(() => relayConfig({ ...env, EXPERIENTIAL_BILLING_KEY: "short" })).toThrow("canary map");
     expect(() => relayConfig({ ...env, HELICONE_CH_RELAY_KEY: "short" })).toThrow("32 bytes");
     expect(() => relayConfig({ ...env, HELICONE_JAWN_CLICKHOUSE_USERNAME: "" })).toThrow("dashboard login");
     expect(() => relayConfig({ ...env, CLICKHOUSE_COMPAT_DATABASE: "explabs" })).toThrow("helicone_compat");
@@ -133,13 +141,22 @@ describe("ClickHouse relay server", () => {
       headers: { "content-type": "application/x-ndjson", "x-clickhouse-summary": "{}", "set-cookie": "x" },
     });
 
+  // The canary map: ORG at ours_reads, OTHER at dual (not a reads stage).
+  let mapAnswer: Record<string, string> = { [ORG]: "ours_reads", [OTHER]: "dual" };
+  let mapFails = false;
+  const cutovers = new OrgCutoverSetting(async () => {
+    if (mapFails) throw new Error("map down");
+    return parseOrgCutovers({ orgs: mapAnswer });
+  });
+
   beforeAll(async () => {
+    await cutovers.refresh();
     const fetchImpl = (async (url: string, init: RequestInit) => {
       calls.push({ url, init });
       return answer();
     }) as unknown as typeof fetch;
     const handler = relayHandler(
-      { key: KEY, clickhouseUrl: "https://ch.example.test", username: "dash", password: "pw", maxInFlight: 1 },
+      { key: KEY, cutovers, clickhouseUrl: "https://ch.example.test", username: "dash", password: "pw", maxInFlight: 1 },
       fetchImpl,
       () => NOW
     );
@@ -211,5 +228,53 @@ describe("ClickHouse relay server", () => {
       throw new Error("down");
     };
     expect((await fetch(`${base}/`, { method: "POST", headers: auth, body: "SELECT 1" })).status).toBe(502);
+  });
+
+  it("serves only an org at ours_reads or ours on the canary map; a leaked key reads nothing else", async () => {
+    const signed = (org: string) => ({ authorization: basic(org, relayPassword(KEY, org, NOW)) });
+    const ask = (org: string) =>
+      fetch(`${base}/`, { method: "POST", headers: signed(org), body: "SELECT 1" });
+    answer = async () => new Response("ok", { status: 200 });
+    // At dual, and not on the map at all: refused before ClickHouse.
+    expect((await ask(OTHER)).status).toBe(403);
+    const unmapped = "11111111-2222-4333-8444-555555555555";
+    expect((await ask(unmapped)).status).toBe(403);
+    expect((await fetch(`${base}/ping`, { headers: signed(unmapped) })).status).toBe(403);
+    expect(calls).toHaveLength(0);
+    // At ours_reads and at ours: served.
+    expect((await ask(ORG)).status).toBe(200);
+    mapAnswer = { [ORG]: "ours" };
+    await cutovers.refresh();
+    expect((await ask(ORG)).status).toBe(200);
+    // A failed map read keeps the last good map.
+    mapFails = true;
+    await cutovers.refresh();
+    expect((await ask(ORG)).status).toBe(200);
+    mapFails = false;
+    // Demoted to dual: refused from the next read.
+    mapAnswer = { [ORG]: "dual" };
+    await cutovers.refresh();
+    expect((await ask(ORG)).status).toBe(403);
+    mapAnswer = { [ORG]: "ours_reads", [OTHER]: "dual" };
+    await cutovers.refresh();
+  });
+
+  it("refuses every org before the first map read", async () => {
+    const empty = new OrgCutoverSetting(async () => parseOrgCutovers({ orgs: { [ORG]: "ours" } }));
+    const handler = relayHandler(
+      { key: KEY, cutovers: empty, clickhouseUrl: "https://ch.example.test", username: "dash", password: "pw", maxInFlight: 1 },
+      (async () => new Response("ok")) as unknown as typeof fetch,
+      () => NOW
+    );
+    const fresh = createServer((req, res) => void handler(req, res));
+    await new Promise<void>((r) => fresh.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${(fresh.address() as AddressInfo).port}/`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { authorization: basic(ORG, relayPassword(KEY, ORG, NOW)) },
+      body: "SELECT 1",
+    });
+    expect(res.status).toBe(403);
+    await new Promise<void>((r) => fresh.close(() => r()));
   });
 });

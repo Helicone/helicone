@@ -48,6 +48,8 @@ const ENV_OK = {
   HELICONE_CANARY_RECEIVER: "true",
   HELICONE_CANARY_PROXY_SECRET: SECRET,
   HELICONE_CANARY_MIRROR_URL: "https://helicone-jawn.example.test",
+  EXPERIENTIAL_BILLING_BASE_URL: "https://api.example.test",
+  EXPERIENTIAL_BILLING_KEY: "b".repeat(32),
   CLICKHOUSE_BACKEND: "experiential",
   SUPABASE_DATABASE_URL: "postgres://u:p@db.helicone.test:5432/postgres",
   HELICONE_CANARY_EXPECT_POSTGRES_HOST: "db.helicone.test",
@@ -192,6 +194,8 @@ describe("canary proxy, receiver", () => {
       [{ HELICONE_CANARY_PROXY_SECRET: "short" }, "32-byte"],
       [{ HELICONE_CANARY_MIRROR_URL: undefined }, "HELICONE_CANARY_MIRROR_URL"],
       [{ HELICONE_CANARY_MIRROR_URL: "http://x" }, "HELICONE_CANARY_MIRROR_URL"],
+      [{ EXPERIENTIAL_BILLING_BASE_URL: undefined }, "canary map"],
+      [{ EXPERIENTIAL_BILLING_KEY: "short" }, "canary map"],
       [{ CLICKHOUSE_BACKEND: "helicone" }, "CLICKHOUSE_BACKEND"],
       [{ POSTGRES_BACKEND: "experiential" }, "POSTGRES_BACKEND"],
       [{ SQS_ENABLED: "true" }, "SQS_ENABLED"],
@@ -231,11 +235,28 @@ describe("canary proxy, receiver", () => {
     expect(secretMatches(["a"], SECRET)).toBe(false);
   });
 
-  it("refuses a forwarded org that is not the one the receiver authenticated", () => {
+  it("refuses a forwarded org that is not the one the receiver authenticated", async () => {
+    const map = await cutovers({ [ORG]: "ours_reads" });
     const req = (org?: string) => fakeReq({ headers: org ? { [CANARY_ORG_HEADER]: org } : {} } as any);
-    expect(canaryReceiverOrgOk(req(ORG), ORG, ENV_OK)).toBe(true);
-    expect(canaryReceiverOrgOk(req(ORG.toUpperCase()), ORG, ENV_OK)).toBe(true);
-    expect(canaryReceiverOrgOk(req(OTHER), ORG, ENV_OK)).toBe(false);
-    expect(canaryReceiverOrgOk(req(), ORG, ENV_OK)).toBe(false);
+    expect(canaryReceiverOrgOk(req(ORG), ORG, ENV_OK, () => map)).toBe(true);
+    expect(canaryReceiverOrgOk(req(ORG.toUpperCase()), ORG, ENV_OK, () => map)).toBe(true);
+    expect(canaryReceiverOrgOk(req(OTHER), ORG, ENV_OK, () => map)).toBe(false);
+    expect(canaryReceiverOrgOk(req(), ORG, ENV_OK, () => map)).toBe(false);
+  });
+
+  it("serves only an org at ours_reads or ours on the canary map (fail closed before the first read)", async () => {
+    const req = (org: string) => fakeReq({ headers: { [CANARY_ORG_HEADER]: org } } as any);
+    for (const [stage, served] of [["ours_reads", true], ["ours", true], ["dual", false]] as const) {
+      const map = await cutovers({ [ORG]: stage });
+      expect(canaryReceiverOrgOk(req(ORG), ORG, ENV_OK, () => map)).toBe(served);
+    }
+    // Not on the map at all, even with the right secret and org header.
+    const map = await cutovers({ [OTHER]: "ours" });
+    expect(canaryReceiverOrgOk(req(ORG), ORG, ENV_OK, () => map)).toBe(false);
+    // Before the first read the map is empty.
+    const unread = new OrgCutoverSetting(async () => parseOrgCutovers({ orgs: { [ORG]: "ours" } }));
+    expect(canaryReceiverOrgOk(req(ORG), ORG, ENV_OK, () => unread)).toBe(false);
+    // Not a receiver: the check does not apply (Helicone's own jawn).
+    expect(canaryReceiverOrgOk(req(OTHER), ORG, {} as NodeJS.ProcessEnv, () => unread)).toBe(true);
   });
 });

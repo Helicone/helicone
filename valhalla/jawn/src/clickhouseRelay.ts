@@ -7,6 +7,8 @@ import { createServer } from "http";
 import { relayConfig, relayHandler } from "./lib/experiential/clickhouseRelay";
 
 const config = relayConfig();
+// The canary map, read now and every 30 s; the last good map is kept.
+config.cutovers.start();
 const handler = relayHandler(config);
 const port = parseInt(process.env.HELICONE_CH_RELAY_PORT ?? "8124");
 createServer((req, res) => void handler(req, res)).listen(port, "0.0.0.0", () => {

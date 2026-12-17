@@ -403,7 +403,10 @@ process that cannot read it (or is not configured to) changes nothing.
   `X-Helicone-Canary-Org`. A failed forward answers 502. Experiential's
   receiving jawn (`HELICONE_CANARY_RECEIVER=true`) refuses every request but
   `/healthcheck` and `/readyz` without the secret (constant-time compare), and
-  refuses a forwarded org that is not the one it authenticated itself. It
+  refuses a forwarded org that is not the one it authenticated itself, or that
+  the canary map (read like jawn's sender, `EXPERIENTIAL_BILLING_BASE_URL` /
+  `_KEY`, required at boot) does not have at `ours_reads` or `ours`: a leaked
+  secret reads no other org. Before its first map read it refuses every org. It
   boots only with `CLICKHOUSE_BACKEND=experiential`, `POSTGRES_BACKEND=helicone`,
   no SQS consumers, and Helicone's Postgres host and buckets each named
   explicitly and matched: `HELICONE_CANARY_EXPECT_POSTGRES_HOST`,
@@ -445,7 +448,10 @@ process that cannot read it (or is not configured to) changes nothing.
   or admin), takes the org from the verified signature only and sets
   `database=helicone_compat`, `SQL_helicone_organization_id`, `quota_key` and
   `X-Helicone-Organization-Id` itself. It relays `GET /ping` and `POST /` with
-  a read (SELECT / WITH, no SETTINGS clause) and only `param_*`, `query_id`,
+  a read (SELECT / WITH, no SETTINGS clause), only for an org the canary map
+  (`EXPERIENTIAL_BILLING_BASE_URL` / `_KEY`, required at boot, read every 30 s,
+  last good map kept, empty before the first read) has at `ours_reads` or `ours`
+  (403 otherwise, so a leaked key reads only canary orgs), and only `param_*`, `query_id`,
   `wait_end_of_query` (any other URL setting is 400), at most
   `HELICONE_CH_RELAY_MAX_IN_FLIGHT` (default 16, at most 40) at once.
 

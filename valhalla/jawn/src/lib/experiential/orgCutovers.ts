@@ -21,7 +21,7 @@
  * nothing is read (the EU jawn), and nothing changes.
  */
 import { createHmac } from "crypto";
-import { LogSinkMode } from "./experientialLogs";
+import type { LogSinkMode } from "./experientialLogs";
 
 export const ORG_CUTOVERS_PATH = "/api/helicone/org-cutovers";
 const LABEL = "helicone-org-cutovers.v1";

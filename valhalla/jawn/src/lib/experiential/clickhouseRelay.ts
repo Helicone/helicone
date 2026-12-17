@@ -19,9 +19,19 @@
  * (overwritten). Any other setting is refused, so nothing raises the login's
  * limits (the login's own profile pins max_execution_time 60 s, 4 GiB, 8
  * threads, 48 concurrent); the relay caps its own in-flight queries below that.
+ *
+ * And only for an org Experiential's canary map (orgCutovers.ts, the signed
+ * map jawn polls; EXPERIENTIAL_BILLING_BASE_URL / _KEY) has at "ours_reads" or
+ * "ours": any other org is 403, so a leaked key reads only canary orgs' data.
+ * The map is read every 30 s and the last good one kept; before the first read
+ * it is empty and every org is refused.
  */
 import { createHmac, timingSafeEqual } from "crypto";
 import { IncomingMessage, ServerResponse } from "http";
+import {
+  OrgCutoverSetting,
+  experientialOrgCutoversFetch,
+} from "./orgCutovers";
 
 export const RELAY_LABEL = "helicone-ch-relay.v1";
 export const MAX_SIGNED_SECONDS = 300;
@@ -117,6 +127,8 @@ export function namesSettings(query: string): boolean {
 
 export interface RelayConfig {
   key: string;
+  /** The canary map's signed read (relayConfig refuses to boot without one). */
+  cutovers: OrgCutoverSetting;
   clickhouseUrl: string;
   username: string;
   password: string;
@@ -141,6 +153,12 @@ export function relayConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
   if ((env.CLICKHOUSE_COMPAT_DATABASE ?? COMPAT_DATABASE) !== COMPAT_DATABASE) {
     errors.push(`the relay serves ${COMPAT_DATABASE} only`);
   }
+  const mapRead = experientialOrgCutoversFetch(env);
+  if (mapRead === null) {
+    errors.push(
+      "the relay needs the canary map (EXPERIENTIAL_BILLING_BASE_URL https and a 32-byte EXPERIENTIAL_BILLING_KEY): it serves only orgs at ours_reads or ours"
+    );
+  }
   const maxInFlight = Number(env.HELICONE_CH_RELAY_MAX_IN_FLIGHT ?? "16");
   if (!Number.isInteger(maxInFlight) || maxInFlight < 1 || maxInFlight > 40) {
     errors.push("HELICONE_CH_RELAY_MAX_IN_FLIGHT must be 1..40 (the login allows 48 concurrent)");
@@ -148,7 +166,14 @@ export function relayConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
   if (errors.length > 0) {
     throw new Error(errors.join("; "));
   }
-  return { key, clickhouseUrl, username, password, maxInFlight };
+  return {
+    key,
+    cutovers: new OrgCutoverSetting(mapRead),
+    clickhouseUrl,
+    username,
+    password,
+    maxInFlight,
+  };
 }
 
 function readBody(req: IncomingMessage): Promise<Buffer | null> {
@@ -191,6 +216,11 @@ export function relayHandler(
     const org = verifiedOrg(req.headers.authorization, config.key, now());
     if (org === null) {
       refuse(res, 401, "unauthorized");
+      return;
+    }
+    const stage = config.cutovers.stage(org);
+    if (stage !== "ours_reads" && stage !== "ours") {
+      refuse(res, 403, "organization is not on the canary's reads stage");
       return;
     }
     if (req.method === "GET" && url.pathname === "/ping") {
