@@ -97,6 +97,18 @@ Add your ngrok URL to Helicone's webhook settings:
 </Step>
 </Steps>
 
+## Alternative: Hookdeck CLI and Inspect
+
+If you want a persistent public URL with a web dashboard for inspecting and replaying Helicone webhook events during local development, you can use [Hookdeck CLI](https://hookdeck.com/cli) instead of ngrok:
+
+```bash
+hookdeck listen 8000 helicone --path /webhook
+```
+
+Copy the `Requests to` HTTPS URL printed by the CLI and paste it into your Helicone webhook settings.
+
+To inspect incoming Helicone webhook payloads without running a local server, you can also generate a free test URL (no sign-up required) with [Hookdeck Inspect](https://inspect.hookdeck.com/).
+
 ## Use Cases
 
 <Tabs>
