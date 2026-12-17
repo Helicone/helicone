@@ -24,6 +24,8 @@ describe("orgStateResolver (ProxyForwarder, after authentication)", () => {
     store.data.set(ORG_CUTOVER_KEY(ORG), "ours");
     const env = {
       WALLET_KV: store,
+      EXPERIENTIAL_ORG_CUTOVER_URL: "https://x.example",
+      EXPERIENTIAL_ORG_CUTOVER_KEY: "k".repeat(32),
       CACHE_KV: kv(),
       EXPERIENTIAL_STATE_URL: "https://experiential.example",
       EXPERIENTIAL_STATE_SECRET: "s".repeat(40),

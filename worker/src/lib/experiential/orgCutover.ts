@@ -138,6 +138,24 @@ export interface OrgCutoverEnv {
   EXPERIENTIAL_ORG_CUTOVER_KEY?: string;
 }
 
+/**
+ * Whether this worker reads canary stages at all: the cutover is configured
+ * (the URL and key the minute cron syncs with), WALLET_KV is bound and the env
+ * is not "off" (the EU environment). Unconfigured, no request reads WALLET_KV
+ * for a stage, so every organization runs exactly as without this file.
+ */
+export function orgCutoverReadable(
+  env: OrgCutoverEnv & { ORG_CUTOVER?: string }
+): env is OrgCutoverEnv & { ORG_CUTOVER?: string; WALLET_KV: KVNamespace } {
+  const base = (env.EXPERIENTIAL_ORG_CUTOVER_URL ?? "").trim();
+  return (
+    env.ORG_CUTOVER !== "off" &&
+    !!env.WALLET_KV &&
+    base.startsWith("https://") &&
+    (env.EXPERIENTIAL_ORG_CUTOVER_KEY ?? "").length >= 32
+  );
+}
+
 /** Copy Experiential's worker stages into WALLET_KV; returns what changed, or null when not configured. */
 export async function syncOrgCutovers(
   env: OrgCutoverEnv,
@@ -194,11 +212,11 @@ export async function syncOrgCutovers(
 
 /** The state-service modes for one organization: the env's, raised by its stage. */
 export async function stateEnvForOrg(
-  env: { WALLET_KV?: KVNamespace; ORG_CUTOVER?: string },
+  env: OrgCutoverEnv & { ORG_CUTOVER?: string },
   base: StateEnv,
   orgId: string
 ): Promise<StateEnv> {
-  if (env.ORG_CUTOVER === "off" || !env.WALLET_KV) {
+  if (!orgCutoverReadable(env)) {
     return base;
   }
   return stateEnvForStage(base, await orgStage(env.WALLET_KV, orgId));

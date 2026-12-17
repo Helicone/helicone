@@ -112,11 +112,28 @@ describe("orgStage (WALLET_KV)", () => {
   });
 });
 
+// The cutover as configured on a worker (the URL and key the cron syncs with).
+const CONFIGURED = {
+  EXPERIENTIAL_ORG_CUTOVER_URL: "https://x.example",
+  EXPERIENTIAL_ORG_CUTOVER_KEY: "k".repeat(32),
+};
+
 describe("the worker env", () => {
+  it("unconfigured (production today): no request reads a stage, even with keys present", async () => {
+    const store = kv();
+    store.data.set(ORG_CUTOVER_KEY(ORG), "ours");
+    const env = { WALLET_KV: store } as unknown as Env;
+    expect(await sinkModeForOrg(experientialLogEnv(env), ORG)).toBe("sqs");
+    expect(await stateEnvForOrg(env, STATE, ORG)).toBe(STATE);
+    const shortKey = { ...env, ...CONFIGURED, EXPERIENTIAL_ORG_CUTOVER_KEY: "short" } as unknown as Env;
+    expect(await sinkModeForOrg(experientialLogEnv(shortKey), ORG)).toBe("sqs");
+    expect(store.gets).toBe(0);
+  });
+
   it("an organization not in the map keeps the env's LOG_SINK (default path unchanged)", async () => {
     const store = kv();
     store.data.set(ORG_CUTOVER_KEY(ORG), "ours");
-    const env = { LOG_SINK: "sqs", WALLET_KV: store } as unknown as Env;
+    const env = { LOG_SINK: "sqs", WALLET_KV: store, ...CONFIGURED } as unknown as Env;
     const logEnv = experientialLogEnv(env);
     expect(await sinkModeForOrg(logEnv, OTHER)).toBe("sqs");
     expect(await sinkModeForOrg(logEnv, ORG)).toBe("experiential");
@@ -126,7 +143,7 @@ describe("the worker env", () => {
   it("EU (ORG_CUTOVER=off) never reads a stage: forced sqs stays sqs", async () => {
     const store = kv();
     store.data.set(ORG_CUTOVER_KEY(ORG), "ours");
-    const env = { LOG_SINK: "sqs", WALLET_KV: store, ORG_CUTOVER: "off" } as unknown as Env;
+    const env = { LOG_SINK: "sqs", WALLET_KV: store, ORG_CUTOVER: "off", ...CONFIGURED } as unknown as Env;
     expect(await sinkModeForOrg(experientialLogEnv(env), ORG)).toBe("sqs");
     expect(await stateEnvForOrg(env, STATE, ORG)).toBe(STATE);
     expect(store.gets).toBe(0);
@@ -135,7 +152,7 @@ describe("the worker env", () => {
   it("state per org: ours raises the modes, others keep the env's", async () => {
     const store = kv();
     store.data.set(ORG_CUTOVER_KEY(ORG), "ours");
-    const env = { WALLET_KV: store };
+    const env = { WALLET_KV: store, ...CONFIGURED };
     expect((await stateEnvForOrg(env, STATE, ORG)).cacheMode).toBe("experiential");
     expect(await stateEnvForOrg(env, STATE, OTHER)).toBe(STATE);
   });

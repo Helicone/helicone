@@ -33,7 +33,12 @@
  * fallback consumer batches (up to 50 messages, 8 MiB of JSON per POST).
  */
 
-import { OrgStage, orgStage, sinkModeForStage } from "./orgCutover";
+import {
+  OrgStage,
+  orgCutoverReadable,
+  orgStage,
+  sinkModeForStage,
+} from "./orgCutover";
 import {
   HeliconeLog,
   IngestTarget,
@@ -97,11 +102,9 @@ export interface ExperientialLogEnv {
 
 /** The worker env's Experiential log settings (EU env forces "sqs", see index.ts). */
 export function experientialLogEnv(env: Env): ExperientialLogEnv {
-  const kv = env.WALLET_KV;
-  const orgStageRead =
-    env.ORG_CUTOVER === "off" || !kv
-      ? undefined
-      : (orgId: string) => orgStage(kv, orgId);
+  const orgStageRead = orgCutoverReadable(env)
+    ? (orgId: string) => orgStage(env.WALLET_KV, orgId)
+    : undefined;
   return { mode: logSinkMode(env), env, orgStage: orgStageRead };
 }
 
