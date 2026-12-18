@@ -131,7 +131,7 @@ export function toFilterNode(
       String(condition.field.column) === "ai_gateway"
     ) {
       const isGateway = String(condition.value) === "true";
-      const referrerValue = isGateway ? "ai-gateway" : "";
+      const referrerValue = isGateway ? "ai-gateway" : "__empty__";
       const result: FilterLeaf = {
         request_response_rmt: {
           request_referrer: {

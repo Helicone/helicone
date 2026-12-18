@@ -533,5 +533,27 @@ describe("toFilterNode", () => {
 
       expect(result.request_response_rmt?.threat).toHaveProperty("equals", false);
     });
+
+    it("should map ai_gateway true to the ai-gateway referrer", () => {
+      const filter = FilterAST.condition("ai_gateway", "eq", "true");
+      const result = toFilterNode(filter);
+
+      expect(result).toEqual({
+        request_response_rmt: {
+          request_referrer: { equals: "ai-gateway" },
+        },
+      });
+    });
+
+    it("should map ai_gateway false to the empty referrer sentinel", () => {
+      const filter = FilterAST.condition("ai_gateway", "eq", "false");
+      const result = toFilterNode(filter);
+
+      expect(result).toEqual({
+        request_response_rmt: {
+          request_referrer: { equals: "__empty__" },
+        },
+      });
+    });
   });
 });
