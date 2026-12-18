@@ -71,7 +71,14 @@ export class HeliconeTemplateManager {
       case 'string':
         return true;
       case 'number':
-        return typeof value === 'number' || !isNaN(Number(value));
+        // A cleared playground field arrives as an empty string, and
+        // Number("") is 0, so blank strings must not count as numbers.
+        return (
+          (typeof value === 'number' && Number.isFinite(value)) ||
+          (typeof value === 'string' &&
+            value.trim() !== '' &&
+            Number.isFinite(Number(value)))
+        );
       case 'boolean':
         return typeof value === 'boolean' || 
           (typeof value === 'string' && BOOLEAN_VALUES.includes(value.toLowerCase()));
@@ -98,7 +105,7 @@ export class HeliconeTemplateManager {
     
     for (const variable of variables) {
       const value = variable.name in inputs ? inputs[variable.name] : undefined;
-      if (!value) {
+      if (value === undefined || value === null) {
         continue;
       }
       
@@ -129,7 +136,7 @@ export class HeliconeTemplateManager {
     TEMPLATE_REGEX.lastIndex = 0;
     result = result.replace(TEMPLATE_REGEX, (match, name) => {
       const value = name.trim() in inputs ? inputs[name.trim()] : undefined;
-      return value ? String(value) : match;
+      return value !== undefined && value !== null ? String(value) : match;
     });
     
     return {
@@ -188,7 +195,7 @@ export class HeliconeTemplateManager {
           if (this.isWholeMatch(key)) {
             // Key wholly matches -> must be string replacement only
             const varName = this.getVariableName(key);
-            if (varName && inputs[varName]) {
+            if (varName && inputs[varName] !== undefined && inputs[varName] !== null) {
               const inputValue = inputs[varName];
               if (typeof inputValue === 'string') {
                 processedKey = inputValue;
@@ -234,7 +241,7 @@ export class HeliconeTemplateManager {
     for (const variable of variables) {
       const value = inputs[variable.name];
       
-      if (!value || !this.isTypeCompatible(value, variable.type)) {
+      if (value === undefined || value === null || !this.isTypeCompatible(value, variable.type)) {
         errors.push({
           variable: variable.name,
           expected: variable.type,
