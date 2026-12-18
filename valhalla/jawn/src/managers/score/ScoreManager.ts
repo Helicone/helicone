@@ -1,5 +1,4 @@
 import * as Sentry from "@sentry/node";
-import { validate as uuidValidate } from "uuid";
 import { dataDogClient } from "../../lib/clients/DataDogClient";
 import { HeliconeQueueProducer } from "../../lib/clients/HeliconeQueueProducer";
 import { HeliconeScoresMessage } from "../../lib/handlers/HandlerContext";
@@ -167,8 +166,13 @@ export class ScoreManager extends BaseManager {
       if (scoresMessages.length === 0) {
         return ok(null);
       }
+      // The uuid package version in use only validates versions 1 to 5,
+      // which would silently drop scores for requests stored with a
+      // version 6 to 8 id. Accept the same versions getValidUUID keeps.
+      const uuidRegex =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
       const validScoresMessages = scoresMessages.filter((message) =>
-        uuidValidate(message.requestId)
+        uuidRegex.test(message.requestId)
       );
       // Filter out duplicate scores messages and only keep the latest one
       const filteredMessages = Array.from(
