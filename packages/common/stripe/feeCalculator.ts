@@ -71,11 +71,12 @@ export function calculateGrossFromNet(
   netAmountCents: number,
   transactionCount: number
 ): number {
-  // Formula: grossAmount = (netAmount + fixedFees) / (1 - percentFeeRate)
-  const fixedFees = STRIPE_FIXED_FEE_CENTS * transactionCount;
-  const grossAmount =
-    (netAmountCents + fixedFees) / (1 - STRIPE_PERCENT_FEE_RATE);
-  return Math.ceil(grossAmount);
+  // Checkout charges the credit amount plus the fee computed on those
+  // credits, and calculateNetAmount recovers the credits from the charged
+  // amount on that basis. Grossing up by dividing by (1 - rate) instead
+  // overcharged by about 0.09% and did not round-trip through
+  // calculateNetAmount.
+  return netAmountCents + calculateStripeFee(netAmountCents, transactionCount);
 }
 
 /**

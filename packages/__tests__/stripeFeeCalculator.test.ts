@@ -36,11 +36,10 @@ describe("Stripe Fee Calculator", () => {
     // If we want to receive $97 net
     const netCents = 9700;
     const gross = calculateGrossFromNet(netCents, 1);
-    // (9700 + 30) / 0.97 = 10030.927... rounded up to 10031
-    expect(gross).toBe(10031);
-
-    // Verify: 10031 * 0.03 = 301 (rounded up), plus 30 = 331 fee
-    // 10031 - 331 = 9700 ✓
+    // Checkout charges credits plus the fee on those credits:
+    // 9700 + 291 (3% of 9700) + 30 = 10021
+    expect(gross).toBe(10021);
+    expect(calculateNetAmount(gross, 1)).toBe(netCents);
   });
 
   it("should convert dollars to cents correctly", () => {
