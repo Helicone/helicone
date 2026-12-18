@@ -71,7 +71,14 @@ export class HeliconeTemplateManager {
       case 'string':
         return true;
       case 'number':
-        return typeof value === 'number' || !isNaN(Number(value));
+        // A cleared playground field arrives as an empty string, and
+        // Number("") is 0, so blank strings must not count as numbers.
+        return (
+          (typeof value === 'number' && Number.isFinite(value)) ||
+          (typeof value === 'string' &&
+            value.trim() !== '' &&
+            Number.isFinite(Number(value)))
+        );
       case 'boolean':
         return typeof value === 'boolean' || 
           (typeof value === 'string' && BOOLEAN_VALUES.includes(value.toLowerCase()));

@@ -43,6 +43,16 @@ describe("HeliconeTemplateManager falsy input values", () => {
     });
   });
 
+  it("rejects a blank string for a number variable", () => {
+    const result = HeliconeTemplateManager.substituteVariables(
+      "count={{hc:count:number}}",
+      { count: "" },
+      {}
+    );
+
+    expect(result.success).toBe(false);
+  });
+
   it("still rejects a missing variable in a JSON template", () => {
     const result = HeliconeTemplateManager.substituteVariablesJSON(
       { count: "{{hc:count:number}}" },
