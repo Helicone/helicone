@@ -37,6 +37,7 @@ import {
   perplexityModels,
   perplexityEndpointConfig,
 } from "./authors/perplexity/sonar";
+import { safesliceModels, safesliceEndpointConfig } from "./authors/safeslice";
 
 // Combine all models
 const allModels = {
@@ -52,6 +53,7 @@ const allModels = {
   ...zaiModels,
   ...baiduModels,
   ...perplexityModels,
+  ...safesliceModels,
 } satisfies Record<string, ModelConfig>;
 
 // Combine all endpoint configs
@@ -68,6 +70,7 @@ const modelProviderConfigs = {
   ...zaiEndpointConfig,
   ...baiduEndpointConfig,
   ...perplexityEndpointConfig,
+  ...safesliceEndpointConfig,
 } satisfies Record<string, ModelProviderConfig>;
 
 // Combine all archived endpoints

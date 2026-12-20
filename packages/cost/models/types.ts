@@ -27,6 +27,7 @@ export const AUTHORS = [
   "alibaba",
   "zai",
   "baidu",
+  "safeslice",
 ] as const;
 
 export type AuthorName = (typeof AUTHORS)[number] | "passthrough";
