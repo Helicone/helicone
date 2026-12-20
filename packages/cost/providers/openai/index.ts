@@ -463,7 +463,7 @@ const baseCosts: ModelRow[] = [
     cost: {
       prompt_token: 0.0000025,
       completion_token: 0.00001,
-      prompt_cache_read_token: 0.000000125,
+      prompt_cache_read_token: 0.00000125,
     },
   },
   {
@@ -474,7 +474,7 @@ const baseCosts: ModelRow[] = [
     cost: {
       prompt_token: 0.0000025,
       completion_token: 0.00001,
-      prompt_cache_read_token: 0.000000125,
+      prompt_cache_read_token: 0.00000125,
     },
     showInPlayground: true,
   },
