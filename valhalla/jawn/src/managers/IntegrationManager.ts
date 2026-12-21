@@ -82,6 +82,61 @@ function containsMask(value: Json | undefined): boolean {
   return false;
 }
 
+const DROPPED = Symbol("dropped-secret");
+
+/**
+ * Restores masked leaves recursively so arrays and nested objects under a
+ * secret-named key keep their unmasked edits while masked siblings are filled
+ * back in from the stored settings. Masked leaves with no stored counterpart
+ * are dropped rather than persisted.
+ */
+function restoreSecretValue(
+  incoming: Json | undefined,
+  existing: Json | undefined,
+  secretContext: boolean
+): Json | undefined | typeof DROPPED {
+  if (typeof incoming === "string") {
+    if (secretContext && containsMask(incoming)) {
+      return typeof existing === "string" ? existing : DROPPED;
+    }
+    return incoming;
+  }
+  if (Array.isArray(incoming)) {
+    const existingArray = Array.isArray(existing) ? existing : [];
+    const out: Json[] = [];
+    incoming.forEach((item, index) => {
+      const restored = restoreSecretValue(
+        item,
+        existingArray[index],
+        secretContext
+      );
+      if (restored !== DROPPED) {
+        out.push(restored as Json);
+      }
+    });
+    return out;
+  }
+  if (incoming && typeof incoming === "object") {
+    const existingObj =
+      existing && typeof existing === "object" && !Array.isArray(existing)
+        ? existing
+        : {};
+    const out: { [key: string]: Json | undefined } = {};
+    for (const [k, v] of Object.entries(incoming)) {
+      const restored = restoreSecretValue(
+        v,
+        existingObj[k],
+        secretContext || isSecretSettingKey(k)
+      );
+      if (restored !== DROPPED) {
+        out[k] = restored;
+      }
+    }
+    return out;
+  }
+  return incoming;
+}
+
 /**
  * For an update, replaces credential-like values that are still masked (the
  * client echoed back what GET returned) with the stored value. Masked values
@@ -91,32 +146,8 @@ export function restoreRedactedSecrets(
   incoming: Json | undefined,
   existing: Json | undefined
 ): Json | undefined {
-  if (
-    !incoming ||
-    typeof incoming !== "object" ||
-    Array.isArray(incoming)
-  ) {
-    return incoming;
-  }
-  const existingObj =
-    existing && typeof existing === "object" && !Array.isArray(existing)
-      ? existing
-      : {};
-  const out: { [key: string]: Json | undefined } = {};
-  for (const [k, v] of Object.entries(incoming)) {
-    if (isSecretSettingKey(k) && containsMask(v)) {
-      if (k in existingObj) {
-        out[k] = existingObj[k];
-      }
-      continue;
-    }
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      out[k] = restoreRedactedSecrets(v, existingObj[k]);
-    } else {
-      out[k] = v;
-    }
-  }
-  return out;
+  const restored = restoreSecretValue(incoming, existing, false);
+  return restored === DROPPED ? undefined : restored;
 }
 
 export class IntegrationManager extends BaseManager {

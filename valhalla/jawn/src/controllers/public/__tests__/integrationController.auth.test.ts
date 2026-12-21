@@ -87,6 +87,69 @@ describe("redactIntegrationSettings", () => {
     ) as any;
     expect(restored).toEqual({});
   });
+
+  it("restores masked secrets nested in arrays without dropping edits", () => {
+    const existing = {
+      accounts: [
+        { apiKey: "first-account-secret-0123456789", label: "Primary" },
+        { apiKey: "second-account-secret-0123456789", label: "Backup" },
+      ],
+    };
+    const redacted = redactIntegrationSettings(existing) as any;
+    const restored = restoreRedactedSecrets(
+      {
+        accounts: [
+          { ...redacted.accounts[0], label: "Renamed" },
+          redacted.accounts[1],
+        ],
+      },
+      existing
+    ) as any;
+
+    expect(restored.accounts[0].apiKey).toBe(existing.accounts[0].apiKey);
+    expect(restored.accounts[1].apiKey).toBe(existing.accounts[1].apiKey);
+    expect(restored.accounts[0].label).toBe("Renamed");
+    expect(JSON.stringify(restored)).not.toContain("•");
+  });
+
+  it("drops masked secrets in arrays that have no stored counterpart", () => {
+    const restored = restoreRedactedSecrets(
+      { accounts: [{ apiKey: "••••missing", label: "New" }] },
+      { accounts: [{ label: "Old" }] }
+    ) as any;
+    expect(restored).toEqual({ accounts: [{ label: "New" }] });
+  });
+
+  it("keeps edits inside secret-named objects while restoring masked siblings", () => {
+    const existing = {
+      credentials: {
+        region: "us-east-1",
+        clientSecret: "real-client-secret-0123456789",
+        nested: { token: "real-nested-token-0123456789" },
+      },
+    };
+    const redacted = redactIntegrationSettings(existing) as any;
+    const restored = restoreRedactedSecrets(
+      {
+        credentials: {
+          ...redacted.credentials,
+          region: "eu-west-1",
+          extraField: "added",
+        },
+      },
+      existing
+    ) as any;
+
+    expect(restored.credentials.region).toBe("eu-west-1");
+    expect(restored.credentials.extraField).toBe("added");
+    expect(restored.credentials.clientSecret).toBe(
+      existing.credentials.clientSecret
+    );
+    expect(restored.credentials.nested.token).toBe(
+      existing.credentials.nested.token
+    );
+    expect(JSON.stringify(restored)).not.toContain("•");
+  });
 });
 
 describe("IntegrationController", () => {
