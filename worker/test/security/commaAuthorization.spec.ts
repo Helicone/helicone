@@ -7,11 +7,18 @@ const PK = "Bearer pk-helicone-abcdefg-hijklmn-opqrstu-vwxyz12";
 const EU = "Bearer sk-helicone-eu-abcdefg-hijklmn-opqrstu-vwxyz12";
 const PROVIDER = "Bearer sk-proj-provider-key";
 
-function mutate(headers: Record<string, string>): Headers {
+let lastWrapper: any;
+function mutate(
+  headers: Record<string, string>,
+  url = "https://oai.helicone.ai/v1/chat/completions"
+): Headers {
   const wrapper = Object.create(RequestWrapper.prototype) as any;
-  wrapper.url = new URL("https://oai.helicone.ai/v1/chat/completions");
+  lastWrapper = wrapper;
+  wrapper.url = new URL(url);
   const request = new Request(wrapper.url, { headers });
-  return wrapper.mutatedAuthorizationHeaders(request);
+  const out = wrapper.mutatedAuthorizationHeaders(request);
+  (out as any).__url = wrapper.url;
+  return out;
 }
 
 function expectOutboundClean(headers: Headers) {
@@ -78,5 +85,77 @@ describe("comma-separated Authorization", () => {
     const headers = mutate({ authorization: sigv4 });
     expect(headers.get("authorization")).toBe(sigv4);
     expect(headers.has("helicone-auth")).toBe(false);
+  });
+
+  it("path key with provider-only auth is extracted and stripped", () => {
+    const headers = mutate(
+      { authorization: PROVIDER },
+      "https://oai.helicone.ai/sk-helicone-pathkey/v1/chat/completions"
+    );
+    expect(headers.get("helicone-auth")).toBe("Bearer sk-helicone-pathkey");
+    expect((headers as any).__url.pathname).toBe("/v1/chat/completions");
+  });
+
+  it("comma auth plus path key: stripped, conflict rejected", () => {
+    expect(() =>
+      mutate(
+        { authorization: `${PROVIDER}, ${SK}` },
+        "https://oai.helicone.ai/sk-helicone-pathkey/v1/chat/completions"
+      )
+    ).toThrow("Cannot have both");
+    expect(lastWrapper.url.pathname).toBe("/v1/chat/completions");
+    expect(lastWrapper.url.href).not.toContain("sk-helicone-");
+  });
+
+  it("path key stripped even when helicone-auth header present", () => {
+    const headers = mutate(
+      { authorization: PROVIDER, "helicone-auth": SK },
+      "https://oai.helicone.ai/sk-helicone-pathkey/v1/chat/completions"
+    );
+    expect(headers.get("helicone-auth")).toBe(SK);
+    expect((headers as any).__url.pathname).toBe("/v1/chat/completions");
+    expect((headers as any).__url.href).not.toContain("sk-helicone-");
+  });
+
+  it.each([
+    ["customer-portal", "Bearer sk-helicone-cp-aaaaaaa-bbbbbbb-ccccccc-ddddddd"],
+    ["proxy", "Bearer sk-helicone-proxy-aaaaaaa"],
+    ["pk proxy", "Bearer pk-helicone-proxy-aaaaaaa"],
+  ])("comma provider + %s key rejected (vault route)", (_n, vaultKey) => {
+    expect(() =>
+      mutate({ authorization: `${PROVIDER}, ${vaultKey}` })
+    ).toThrow("vault");
+  });
+
+  it.each([
+    ["customer-portal", "Bearer sk-helicone-cp-aaaaaaa-bbbbbbb-ccccccc-ddddddd"],
+    ["proxy", "Bearer sk-helicone-proxy-aaaaaaa"],
+  ])("%s key alone unchanged for vault resolution", (_n, vaultKey) => {
+    const headers = mutate({ authorization: vaultKey });
+    expect(headers.get("authorization")).toBe(vaultKey);
+    expect(headers.get("helicone-auth")).toBeNull();
+  });
+
+  it.each([
+    "sk-cp-aaaaaaa-bbbbbbb-ccccccc-ddddddd",
+    "sk-eu-cp-aaaaaaa-bbbbbbb-ccccccc-ddddddd",
+    "sk%2Dhelicone-pathkey",
+  ])("path key %s extracted and stripped", (segment) => {
+    const headers = mutate(
+      { authorization: PROVIDER },
+      `https://oai.helicone.ai/${segment}/v1/chat/completions`
+    );
+    expect(headers.get("helicone-auth")).toContain("Bearer ");
+    expect((headers as any).__url.pathname).toBe("/v1/chat/completions");
+    expect((headers as any).__url.href).not.toContain(segment);
+  });
+
+  it("two path keys both stripped, first wins", () => {
+    const headers = mutate(
+      { authorization: PROVIDER },
+      "https://oai.helicone.ai/sk-helicone-first/sk-helicone-second/v1/chat"
+    );
+    expect(headers.get("helicone-auth")).toBe("Bearer sk-helicone-first");
+    expect((headers as any).__url.pathname).toBe("/v1/chat");
   });
 });
