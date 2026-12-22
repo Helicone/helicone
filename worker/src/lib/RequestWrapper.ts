@@ -38,6 +38,7 @@ import {
 import { Result, err, ok } from "./util/results";
 import { parseJSXObject } from "@helicone/prompts";
 import { HELICONE_API_KEY_REGEX } from "./util/apiKeyRegex";
+import { containsHeliconeKey } from "./security/outboundHeaders";
 import { Attempt } from "./ai-gateway/types";
 import { DataDogClient, getDataDogClient } from "./monitoring/DataDogClient";
 import {
@@ -107,41 +108,65 @@ export class RequestWrapper {
     const HELICONE_PUBLIC_KEY_ID = "pk-helicone-";
     const headers = new Headers(request.headers);
     const authorization = request.headers.get("Authorization");
+    // Always strip Helicone keys from the path so they are never forwarded
+    // upstream, including when another Authorization form is also present.
+    let pathApiKey: string | undefined;
+    try {
+      const url = new URL(request.url);
+      const remainingPathParts = url.pathname.split("/").filter((part) => {
+        let decodedPart = part;
+        try {
+          decodedPart = decodeURIComponent(part);
+        } catch {
+          // Keep the raw segment if it is not valid percent-encoding.
+        }
+        const isHeliconeKey =
+          containsHeliconeKey(decodedPart) ||
+          /^[sp]k(-helicone)?(-eu)?-cp(-gov)?(-rl)?(-\w{7}){4}$/.test(
+            decodedPart
+          );
+        if (isHeliconeKey && !pathApiKey) {
+          pathApiKey = decodedPart;
+        }
+        return !isHeliconeKey;
+      });
+      if (pathApiKey) {
+        this.url.pathname = remainingPathParts.join("/") || "/";
+      }
+    } catch (error) {
+      console.error(`Failed retrieving API key from path: ${error}`);
+    }
+    if (authorization?.includes(",")) {
+      const authorizationTokens = authorization
+        .split(",")
+        .map((x) => x.trim());
+      if (
+        authorizationTokens.some(
+          (x) =>
+            x.includes("-cp-") ||
+            x.includes("sk-helicone-proxy") ||
+            x.includes("pk-helicone-proxy")
+        )
+      ) {
+        throw new Error(
+          "Cannot combine proxy/customer-portal keys with other Authorization keys; send the proxy/customer-portal key alone so it can be resolved from the vault"
+        );
+      }
+    }
 
     if (
       !authorization ||
       !authorization.includes(",") ||
-      !authorization.includes(HELICONE_KEY_ID) ||
-      !authorization.includes(HELICONE_PUBLIC_KEY_ID)
+      (!authorization.includes(HELICONE_KEY_ID) &&
+      !authorization.includes(HELICONE_PUBLIC_KEY_ID))
     ) {
-      if (!headers.has("helicone-auth")) {
-        try {
-          const url = new URL(request.url);
-          const urlPath = url.pathname;
-          const pathParts = urlPath.split("/");
-          const apiKeyIndex = pathParts.findIndex(
-            (part) =>
-              part.startsWith("sk-helicone") || part.startsWith("pk-helicone")
-          );
-
-          if (apiKeyIndex > -1 && apiKeyIndex < pathParts.length) {
-            const potentialApiKey = pathParts[apiKeyIndex];
-            headers.set("helicone-auth", `Bearer ${potentialApiKey}`);
-            pathParts.splice(apiKeyIndex, 1);
-            this.url.pathname = pathParts.join("/");
-          }
-
-          return headers;
-        } catch (error) {
-          console.error(`Failed retrieving API key from path: ${error}`);
-          return headers;
-        }
+      if (pathApiKey && !headers.has("helicone-auth")) {
+        headers.set("helicone-auth", `Bearer ${pathApiKey}`);
       }
-
       return headers;
     }
 
-    if (headers.has("helicone-auth")) {
+    if (headers.has("helicone-auth") || pathApiKey) {
       throw new Error(
         "Cannot have both helicone-auth and Helicone Authorization headers"
       );
@@ -153,7 +178,7 @@ export class RequestWrapper {
       (x) => x.includes(HELICONE_KEY_ID) || x.includes(HELICONE_PUBLIC_KEY_ID)
     );
     const providerAuth = authorizationKeys.find(
-      (x) => !x.includes(HELICONE_KEY_ID) || !x.includes(HELICONE_PUBLIC_KEY_ID)
+      (x) => !x.includes(HELICONE_KEY_ID) && !x.includes(HELICONE_PUBLIC_KEY_ID)
     );
 
     if (providerAuth) {
