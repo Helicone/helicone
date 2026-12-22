@@ -116,7 +116,7 @@ describe("Simple Cache Test", () => {
       organizationId: "test-org-id",
     });
     
-    expect(saveResult).toBe(true);
+    expect(saveResult).toBe("saved");
     
     // Step 4: Retrieve from cache
     const cachedResponse = await getCachedResponse(

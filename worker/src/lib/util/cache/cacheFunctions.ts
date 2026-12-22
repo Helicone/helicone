@@ -11,6 +11,26 @@ import { DBLoggable } from "../../dbLogger/DBLoggable";
 import { RESPONSE_CACHE_KEY_VERSION } from "./cacheKeys";
 const CACHE_BACKOFF_RETRIES = 5;
 
+// Cloudflare KV rejects expirationTtl values below 60 seconds.
+export const MIN_KV_EXPIRATION_TTL = 60;
+export const MAX_BUCKET_SIZE = 20;
+
+/**
+ * Discriminated outcome of a cache save. Only "failed" is an error:
+ * "full" (bucket has no free slot) and "skipped" (sub-60s TTL or
+ * invalid bucket size) are terminal, expected outcomes that must not
+ * be retried or reported as failures.
+ */
+export type SaveToCacheOutcome = "saved" | "full" | "skipped" | "failed";
+
+function isValidBucketSize(bucketSize: number): boolean {
+  return (
+    Number.isInteger(bucketSize) &&
+    bucketSize >= 1 &&
+    bucketSize <= MAX_BUCKET_SIZE
+  );
+}
+
 function isGoogleAuthHeader(value: string): boolean {
   if (typeof value !== "string") {
     return false;
@@ -89,22 +109,21 @@ interface SaveToCacheOptions {
   organizationId: string;
 }
 
-async function trySaveToCache(options: SaveToCacheOptions): Promise<boolean> {
+async function trySaveToCache(
+  options: SaveToCacheOptions,
+  expirationTtl: number
+): Promise<SaveToCacheOutcome> {
   try {
     const {
       request,
       response,
       responseBody,
-      cacheControl,
       settings,
       cacheKv,
       cacheSeed,
       organizationId,
     } = options;
-    const expirationTtl = cacheControl.includes("max-age=")
-      ? parseInt(cacheControl.split("max-age=")[1])
-      : 0;
-    const { freeIndexes } = await getMaxCachedResponses(
+        const { freeIndexes } = await getMaxCachedResponses(
       request,
       settings,
       cacheKv,
@@ -113,6 +132,9 @@ async function trySaveToCache(options: SaveToCacheOptions): Promise<boolean> {
     );
     if (freeIndexes.length > 0) {
       const result = await safePut({
+        // Retries are handled by saveToCacheBackoff; do not retry
+        // again inside safePut.
+        maxRetries: 0,
         key: cacheKv,
         keyName: await kvKeyFromRequest(
           request,
@@ -132,31 +154,47 @@ async function trySaveToCache(options: SaveToCacheOptions): Promise<boolean> {
       if (!result.success) {
         console.error("Error saving to cache:", result.error);
       }
-      return result.success;
+      return result.success ? "saved" : "failed";
     } else {
-      return false;
+      // Bucket is full: a terminal, expected outcome.
+      return "full";
     }
   } catch (error) {
     console.error("Error saving to cache:", error);
-    return false;
+    return "failed";
   }
 }
 
 async function saveToCacheBackoff(
-  options: SaveToCacheOptions
-): Promise<boolean> {
+  options: SaveToCacheOptions,
+  expirationTtl: number
+): Promise<SaveToCacheOutcome> {
   for (let i = 0; i < CACHE_BACKOFF_RETRIES; i++) {
-    const result = await trySaveToCache(options);
-    if (result) return result;
-    await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** i));
+    const outcome = await trySaveToCache(options, expirationTtl);
+    // Only genuine failures are retried; "saved" and the terminal
+    // "full" outcome return immediately.
+    if (outcome !== "failed") return outcome;
+    if (i < CACHE_BACKOFF_RETRIES - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** i));
+    }
   }
-  return false;
+  return "failed";
 }
 
 export async function saveToCache(
   options: SaveToCacheOptions
-): Promise<boolean> {
-  return await saveToCacheBackoff(options);
+): Promise<SaveToCacheOutcome> {
+  if (!isValidBucketSize(options.settings.bucketSize)) {
+    return "skipped";
+  }
+  const maxAgeMatch = options.cacheControl?.match(/max-age=(-?\d+)/);
+  const expirationTtl = maxAgeMatch ? parseInt(maxAgeMatch[1], 10) : 0;
+  // KV rejects expirationTtl below 60s, so a shorter TTL can never be
+  // stored; skip it instead of retrying a doomed write.
+  if (expirationTtl < MIN_KV_EXPIRATION_TTL) {
+    return "skipped";
+  }
+  return await saveToCacheBackoff(options, expirationTtl);
 }
 
 export async function getCachedResponse(
@@ -166,6 +204,9 @@ export async function getCachedResponse(
   cacheSeed: string | null,
   organizationId: string
 ): Promise<Response | null> {
+  if (!isValidBucketSize(settings.bucketSize)) {
+    return null;
+  }
   const CACHE_TIMEOUT = 2000;
 
   try {
