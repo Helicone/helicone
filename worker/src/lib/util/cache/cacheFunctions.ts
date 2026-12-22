@@ -184,7 +184,7 @@ async function saveToCacheBackoff(
 export async function saveToCache(
   options: SaveToCacheOptions
 ): Promise<SaveToCacheOutcome> {
-  if (!isValidBucketSize(options.bucketSize)) {
+  if (!isValidBucketSize(options.settings.bucketSize)) {
     return "skipped";
   }
   const maxAgeMatch = options.cacheControl?.match(/max-age=(-?\d+)/);
@@ -204,7 +204,7 @@ export async function getCachedResponse(
   cacheSeed: string | null,
   organizationId: string
 ): Promise<Response | null> {
-  if (!isValidBucketSize(bucketSize)) {
+  if (!isValidBucketSize(settings.bucketSize)) {
     return null;
   }
   const CACHE_TIMEOUT = 2000;
