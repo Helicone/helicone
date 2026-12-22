@@ -404,7 +404,7 @@ export async function proxyForwarder(
             const status = await loggable.getStatus();
             if (status >= 200 && status < 300) {
               try {
-                const success = await saveToCache({
+                const outcome = await saveToCache({
                   request: proxyRequest,
                   response,
                   responseBody: responseBody.body,
@@ -416,7 +416,7 @@ export async function proxyForwarder(
                   cacheSeed: cacheSettings.cacheSeed ?? null,
                   organizationId: orgData.organizationId,
                 });
-                if (!success) {
+                if (outcome === "failed") {
                   const sentryManager = new SentryManager(env);
                   await sentryManager.sendError(
                     "Failed to save to cache",
