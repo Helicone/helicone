@@ -22,6 +22,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Free disk space
+        uses: ./.github/actions/free-disk-space
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -36,3 +39,6 @@ jobs:
       - name: Run TypeScript compiler
         run: yarn tsc
         working-directory: valhalla/jawn
+
+      - name: Run organization authorization regression tests
+        run: yarn test:jawn organizationScope.test.ts orgAuthz.test.ts OrganizationManager.members.test.ts --runInBand

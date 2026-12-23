@@ -21,6 +21,12 @@ out
 .env
 .env.*
 *.env
+**/.env
+**/.env.*
+**/*.env
+**/.dev.vars*
+**/.wrangler
+**/node_modules
 .vscode
 .idea
 .DS_Store
