@@ -42,7 +42,7 @@ import LegacyWarning from "/snippets/legacy-provider-warning.mdx";
     azure_openai_api_key = os.getenv("AZURE_OPENAI_API_KEY")
 
     client = AzureOpenAI(
-        api_version="[API_VERSION]" # "2024-12-01-preview",
+        api_version="[API_VERSION]", # "2024-12-01-preview"
         azure_endpoint="https://[AZURE_DOMAIN].openai.azure.com/",
         api_key=azure_openai_api_key,
         default_headers={
