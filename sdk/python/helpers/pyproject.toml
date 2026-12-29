@@ -2,6 +2,7 @@
 name = "helicone_helpers"
 version = "1.2.1"
 description = "A Python wrapper for some of Helicone's common functionalities"
+readme = "README.md"
 license = "Apache-2.0"
 authors = ["Helicone, Inc. <help@helicone.ai>"]
 homepage = "https://www.helicone.ai"
