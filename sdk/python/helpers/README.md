@@ -19,60 +19,100 @@ pip install helicone-helpers openai
 
 ### Manual Logging
 
+Set `HELICONE_API_KEY` and `OPENAI_API_KEY` in your environment. The operation sends the request to OpenAI. After it returns, `log_request` sends the request body and the results you recorded to Helicone. Use non-sensitive inputs and keep API keys out of both bodies. The provider may charge for inference.
+
 ```python
-from helicone_helpers import HeliconeManualLogger, HeliconeResultRecorder
+import os
 
-logger = HeliconeManualLogger(api_key="sk-helicone-...", headers={...})
+from helicone_helpers import HeliconeManualLogger
+from helicone_helpers.manual_logger import HeliconeResultRecorder
+from openai import OpenAI
 
-# This is just an example request body, Helicone supports embedding models with the Proxy as well.
-reqBody = {
-  "model": "text-embedding-ada-002",
-  "input": "The food was delicious and the waiter was very friendly.",
-  "encoding_format": "float"
-}
+logger = HeliconeManualLogger(api_key=os.environ["HELICONE_API_KEY"])
+client = OpenAI()
 
-def operation(result_recorder: HeliconeResultRecorder):
-  r = requests.post("https://api.openai.com/v1/embeddings", json=reqBody, headers={"Authorization": f"Bearer {os.getenv('OPENAI_API_KEY')}"})
-  result_recorder.append_results(r.json())
-  return r.json()
 
-logger.log_request(
-  request=reqBody,
-  operation=operation,
-  additional_headers={
-    # Additional headers to include with the log request
-  },
-  provider="openai"  # Optional: specify the provider ("openai", "anthropic", or custom)
+def embed(recorder: HeliconeResultRecorder):
+    response = client.embeddings.create(**recorder.request)
+    recorder.append_results(response.model_dump(mode="json", exclude_none=True))
+    return response
+
+
+result = logger.log_request(
+    request={"model": "text-embedding-3-small", "input": "A short sentence."},
+    operation=embed,
+    provider="openai",
 )
+print(result.usage.total_tokens)
 ```
 
-You can also use the `HeliconeManualLogger` for [VectorDB Logging](https://docs.helicone.ai/integrations/vectordb/python) and [Tools Logging](https://docs.helicone.ai/integrations/tools/python).
+#### Chat completions from an OpenAI-compatible endpoint
+
+The client's `base_url` selects the inference endpoint. The logger's `provider` selects the log endpoint. Use `provider=None` to send a custom model log to `/custom/v1/log`, even when you use the OpenAI SDK.
+
+This example uses [SparkRay's Chat Completions API](https://sparkray.ai/developers/openai-compatible). Set `SPARKRAY_API_KEY` and `HELICONE_API_KEY`. Choose a chat model available to your key. SparkRay bills this request in USD based on usage.
+
+```python
+import os
+
+from helicone_helpers import HeliconeManualLogger
+from helicone_helpers.manual_logger import HeliconeResultRecorder
+from openai import OpenAI
+
+logger = HeliconeManualLogger(api_key=os.environ["HELICONE_API_KEY"])
+client = OpenAI(
+    base_url="https://api.sparkray.ai/v1",
+    api_key=os.environ["SPARKRAY_API_KEY"],
+)
+
+
+def chat(recorder: HeliconeResultRecorder):
+    response = client.chat.completions.create(**recorder.request)
+    recorder.append_results(response.model_dump(mode="json", exclude_none=True))
+    return response
+
+
+result = logger.log_request(
+    request={
+        "model": "deepseek/v4.1-flash/chat",
+        "messages": [{"role": "user", "content": "Name a primary color."}],
+    },
+    operation=chat,
+    provider=None,
+)
+print(result.choices[0].message.content)
+```
+
+You can also use `HeliconeManualLogger` for [VectorDB logging](https://docs.helicone.ai/integrations/vectordb/logger-sdk) and [tool logging](https://docs.helicone.ai/integrations/tools/logger-sdk).
 
 ### Direct Logging
 
-For more control over the logging process, you can use the `send_log` method directly:
+Use `send_log` if you already have the response and the request times. Pass Unix timestamps in seconds for the start and end times.
 
 ```python
-from helicone_helpers import HeliconeManualLogger, LoggingOptions
+import os
+import time
 
-logger = HeliconeManualLogger(api_key="sk-helicone-...")
+from helicone_helpers import HeliconeManualLogger
+from helicone_helpers.manual_logger import LoggingOptions
 
-# Log a request and response
+logger = HeliconeManualLogger(api_key=os.environ["HELICONE_API_KEY"])
+
+# Replace this local operation with your model call.
+request = {"model": "local-example", "prompt": "Name a primary color."}
 start_time = time.time()
-# ... perform your operation ...
+response = "Blue"
 end_time = time.time()
 
-# You can log either dictionary or string responses
 logger.send_log(
-    provider="openai",  # Optional provider
-    request={"model": "gpt-4", "messages": [...]},
-    response={"choices": [...]},  # Can also be a string for text responses
+    provider=None,
+    request=request,
+    response=response,
     options=LoggingOptions(
         start_time=start_time,
         end_time=end_time,
         additional_headers={"Helicone-User-Id": "user-123"},
-        time_to_first_token_ms=150  # Optional time to first token in milliseconds
-    )
+    ),
 )
 ```
 
@@ -83,17 +123,19 @@ Note: The default logging endpoint is now `https://api.worker.helicone.ai`.
 For streaming responses, you can use the `send_log` method to manually track time to first token:
 
 ```python
+import os
 import time
-from helicone_helpers import HeliconeManualLogger, LoggingOptions
-import openai
 
-# Initialize the logger and client
-helicone_logger = HeliconeManualLogger(api_key="sk-helicone-...")
-client = openai.OpenAI(api_key="sk-openai-...")
+from helicone_helpers import HeliconeManualLogger
+from helicone_helpers.manual_logger import LoggingOptions
+from openai import OpenAI
+
+helicone_logger = HeliconeManualLogger(api_key=os.environ["HELICONE_API_KEY"])
+client = OpenAI()
 
 # Define your request
 request_body = {
-    "model": "gpt-3.5-turbo",
+    "model": "gpt-4o-mini",
     "messages": [{"role": "user", "content": "Write a story about a robot"}],
     "stream": True,
     "stream_options": {
@@ -276,4 +318,4 @@ response = client.chat.completions.create(**result["body"])
 - `{{hcp:abc123:1:staging}}` - Message 1 from prompt abc123 (staging environment)
 - `{{hcp:xyz789:2:development}}` - Message 2 from prompt xyz789 (development environment)
 
-For more examples, see the [example.py](example.py) file in this repository.
+For more examples, see the [Python manual logger guide](https://docs.helicone.ai/getting-started/integration-method/manual-logger-python).
