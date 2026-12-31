@@ -4,6 +4,8 @@
  */
 
 import type { ModelConfig, ModelProviderConfig } from "../../types";
+import { models as protofaceModels } from "./deepseek-v4.1-flash/models";
+import { endpoints as protofaceEndpoints } from "./deepseek-v4.1-flash/endpoints";
 
 // Import models
 import { models as r1Models } from "./r1-distill/models";
@@ -17,6 +19,7 @@ import { endpoints as reasonerEndpoints } from "./deepseek-reasoner/endpoints";
 
 // Aggregate models
 export const deepseekModels = {
+  ...protofaceModels,
   ...r1Models,
   ...v3Models,
   ...reasonerModels,
@@ -24,6 +27,7 @@ export const deepseekModels = {
 
 // Aggregate endpoints
 export const deepseekEndpointConfig = {
+  ...protofaceEndpoints,
   ...r1Endpoints,
   ...v3Endpoints,
   ...reasonerEndpoints,

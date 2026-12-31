@@ -237,6 +237,15 @@ vi.mock("@supabase/supabase-js", () => ({
             config: null,
             byok_enabled: isByokEnabled,
           },
+          protoface: {
+            org_id: "test-org-id",
+            provider_name: "protoface",
+            decrypted_provider_key: "test-protoface-api-key",
+            decrypted_provider_secret_key: null,
+            auth_type: "api_key",
+            config: null,
+            byok_enabled: isByokEnabled,
+          },
           nebius: {
             org_id: "test-org-id",
             provider_name: "nebius",
