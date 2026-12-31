@@ -54,6 +54,7 @@ const FIRST_PARTY_ORIGINS: Record<string, OriginRule[]> = {
   deepinfra: ["https://api.deepinfra.com"],
   openrouter: ["https://openrouter.ai", "https://api.openrouter.ai"],
   novita: ["https://api.novita.ai"],
+  protoface: ["https://llm.protoface.com"],
   baseten: ["https://inference.baseten.co"],
   fireworks: ["https://api.fireworks.ai"],
   cerebras: ["https://api.cerebras.ai"],

@@ -2127,6 +2127,31 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
       ],
     },
   },
+  "deepseek/deepseek-v4.1-flash": {
+    "deepseek-v4.1-flash-1214:protoface": {
+      "context": 1048576,
+      "crossRegion": false,
+      "maxTokens": 1048576,
+      "modelId": "deepseek/deepseek-v4.1-flash-1214",
+      "parameters": [
+        "include_reasoning",
+        "max_tokens",
+        "reasoning",
+        "response_format",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tool_choice",
+        "tools",
+        "top_p",
+      ],
+      "provider": "protoface",
+      "ptbEnabled": false,
+      "regions": [
+        "*",
+      ],
+    },
+  },
   "deepseek/r1-distill": {
     "deepseek-r1-distill-llama-70b:chutes": {
       "context": 128000,
@@ -4044,6 +4069,31 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
       ],
       "provider": "openrouter",
       "ptbEnabled": true,
+      "regions": [
+        "*",
+      ],
+    },
+  },
+  "moonshotai/kimi-k3.1-pro": {
+    "kimi-k3.1-pro:protoface": {
+      "context": 1048576,
+      "crossRegion": false,
+      "maxTokens": 131072,
+      "modelId": "moonshotai/kimi-k3.1-pro",
+      "parameters": [
+        "include_reasoning",
+        "max_tokens",
+        "reasoning",
+        "response_format",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tool_choice",
+        "tools",
+        "top_p",
+      ],
+      "provider": "protoface",
+      "ptbEnabled": false,
       "regions": [
         "*",
       ],
@@ -7292,6 +7342,54 @@ exports[`Registry Snapshots endpoint configurations snapshot 1`] = `
       ],
     },
   },
+  "zai/glm-5.3": {
+    "glm-5.3-flash:protoface": {
+      "context": 1048576,
+      "crossRegion": false,
+      "maxTokens": 196608,
+      "modelId": "z-ai/glm-5.3-flash",
+      "parameters": [
+        "include_reasoning",
+        "max_tokens",
+        "reasoning",
+        "response_format",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tool_choice",
+        "tools",
+        "top_p",
+      ],
+      "provider": "protoface",
+      "ptbEnabled": false,
+      "regions": [
+        "*",
+      ],
+    },
+    "glm-5.3:protoface": {
+      "context": 1048576,
+      "crossRegion": false,
+      "maxTokens": 1048576,
+      "modelId": "z-ai/glm-5.3",
+      "parameters": [
+        "include_reasoning",
+        "max_tokens",
+        "reasoning",
+        "response_format",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tool_choice",
+        "tools",
+        "top_p",
+      ],
+      "provider": "protoface",
+      "ptbEnabled": false,
+      "regions": [
+        "*",
+      ],
+    },
+  },
 }
 `;
 
@@ -7433,6 +7531,9 @@ exports[`Registry Snapshots model coverage snapshot 1`] = `
     "novita",
     "openrouter",
   ],
+  "deepseek/deepseek-v4.1-flash": [
+    "protoface",
+  ],
   "deepseek/r1-distill": [
     "chutes",
     "deepinfra",
@@ -7549,6 +7650,9 @@ exports[`Registry Snapshots model coverage snapshot 1`] = `
     "fireworks",
     "novita",
     "openrouter",
+  ],
+  "moonshotai/kimi-k3.1-pro": [
+    "protoface",
   ],
   "openai/gpt-4.1": [
     "azure",
@@ -7731,6 +7835,10 @@ exports[`Registry Snapshots model coverage snapshot 1`] = `
     "fireworks",
     "novita",
     "novita",
+  ],
+  "zai/glm-5.3": [
+    "protoface",
+    "protoface",
   ],
 }
 `;
@@ -8798,6 +8906,18 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
       },
     ],
   },
+  "deepseek/deepseek-v4.1-flash": {
+    "protoface": [
+      {
+        "cacheMultipliers": {
+          "cachedInput": 0.02727272727272727,
+        },
+        "input": 4.4e-8,
+        "output": 2.2e-7,
+        "threshold": 0,
+      },
+    ],
+  },
   "deepseek/r1-distill": {
     "chutes": [
       {
@@ -9428,6 +9548,18 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
       },
     ],
   },
+  "moonshotai/kimi-k3.1-pro": {
+    "protoface": [
+      {
+        "cacheMultipliers": {
+          "cachedInput": 0.1,
+        },
+        "input": 0.000002,
+        "output": 0.00001,
+        "threshold": 0,
+      },
+    ],
+  },
   "openai/gpt-4.1": {
     "azure": [
       {
@@ -9953,6 +10085,18 @@ exports[`Registry Snapshots pricing snapshot 1`] = `
       },
     ],
   },
+  "zai/glm-5.3": {
+    "protoface": [
+      {
+        "cacheMultipliers": {
+          "cachedInput": 0.2,
+        },
+        "input": 1.5e-7,
+        "output": 5e-7,
+        "threshold": 0,
+      },
+    ],
+  },
 }
 `;
 
@@ -10166,6 +10310,12 @@ exports[`Registry Snapshots verify registry state 1`] = `
       ],
     },
     {
+      "model": "deepseek-v4.1-flash-1214",
+      "providers": [
+        "protoface",
+      ],
+    },
+    {
       "model": "ernie-4.5-21b-a3b-thinking",
       "providers": [
         "novita",
@@ -10276,6 +10426,18 @@ exports[`Registry Snapshots verify registry state 1`] = `
         "cerebras",
         "fireworks",
         "novita",
+      ],
+    },
+    {
+      "model": "glm-5.3",
+      "providers": [
+        "protoface",
+      ],
+    },
+    {
+      "model": "glm-5.3-flash",
+      "providers": [
+        "protoface",
       ],
     },
     {
@@ -10627,6 +10789,12 @@ exports[`Registry Snapshots verify registry state 1`] = `
       ],
     },
     {
+      "model": "kimi-k3.1-pro",
+      "providers": [
+        "protoface",
+      ],
+    },
+    {
       "model": "llama-3.1-8b-instant",
       "providers": [
         "groq",
@@ -10922,6 +11090,10 @@ exports[`Registry Snapshots verify registry state 1`] = `
       "provider": "perplexity",
     },
     {
+      "modelCount": 4,
+      "provider": "protoface",
+    },
+    {
       "modelCount": 23,
       "provider": "vertex",
     },
@@ -11049,9 +11221,9 @@ exports[`Registry Snapshots verify registry state 1`] = `
     "claude-3.5-haiku:anthropic:*",
   ],
   "totalArchivedConfigs": 0,
-  "totalEndpoints": 329,
-  "totalModelProviderConfigs": 329,
+  "totalEndpoints": 333,
+  "totalModelProviderConfigs": 333,
   "totalModelsWithPtb": 108,
-  "totalProviders": 21,
+  "totalProviders": 22,
 }
 `;

@@ -17,6 +17,7 @@ import { openAIProvider } from "./openai";
 import { costs as fineTunedOpenAICosts } from "./openai/fine-tuned-models";
 import { costs as openRouterCosts } from "./openrouter";
 import { costs as perplexityCosts } from "./perplexity";
+import { costs as protofaceCosts } from "./protoface";
 import { costs as qstashCosts } from "./qstash";
 import { costs as togetherAIChatCosts } from "./togetherai/chat";
 import { costs as togetherAIChatLlamaCosts } from "./togetherai/chat/llama";
@@ -97,6 +98,7 @@ const cerebras = /^https:\/\/api\.cerebras\.ai(\/|$)/;
 
 // https://inference.canopywave.io
 const canopywave = /^https:\/\/inference\.canopywave\.io(\/|$)/;
+const protoface = /^https:\/\/llm\.protoface\.com(\/|$)/;
 
 export const providersNames = [
   "OPENAI",
@@ -136,6 +138,7 @@ export const providersNames = [
   "CEREBRAS",
   "BASETEN",
   "CANOPYWAVE",
+  "PROTOFACE",
 ] as const;
 
 export type ProviderName = (typeof providersNames)[number];
@@ -329,6 +332,11 @@ export const providers: {
     pattern: canopywave,
     provider: "CANOPYWAVE",
     costs: [],
+  },
+  {
+    pattern: protoface,
+    provider: "PROTOFACE",
+    costs: protofaceCosts,
   },
 ];
 

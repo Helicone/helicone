@@ -275,6 +275,16 @@ export const providers: Provider[] = [
     relevanceScore: 3,
   },
   {
+    id: "protoface",
+    name: "Protoface",
+    logoUrl: "/assets/home/providers/protoface.png",
+    description: "Configure your Protoface API key",
+    docsUrl: "https://docs.protoface.com/guides/llm-inference",
+    apiKeyLabel: "Protoface API Key",
+    apiKeyPlaceholder: "...",
+    relevanceScore: 1,
+  },
+  {
     id: "helicone",
     name: "Helicone Inference",
     logoUrl: "/assets/providers/openai.webp",

@@ -60,6 +60,9 @@ export function heliconeProviderToModelProviderName(
       return "baseten";
     case "FIREWORKS":
       return "fireworks";
+    case "PROTOFACE":
+    case "protoface":
+      return "protoface";
     case "CANOPYWAVE":
       return "canopywave";
     // new registry does not have
@@ -137,6 +140,9 @@ export const dbProviderToProvider = (
   }
   if (provider === "canopywave" || provider === "Canopy Wave") {
     return "canopywave";
+  }
+  if (provider === "protoface" || provider === "Protoface") {
+    return "protoface";
   }
   if (provider === "novita" || provider === "Novita") {
     return "novita";

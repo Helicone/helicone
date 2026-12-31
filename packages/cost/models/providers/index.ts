@@ -17,6 +17,7 @@ import { NovitaProvider } from "./novita";
 import { OpenAIProvider } from "./openai";
 import { OpenRouterProvider } from "./openrouter";
 import { PerplexityProvider } from "./perplexity";
+import { ProtofaceProvider } from "./protoface";
 import { VertexProvider } from "./vertex";
 import { XAIProvider } from "./xai";
 
@@ -41,6 +42,7 @@ export const providers = {
   openai: new OpenAIProvider(),
   openrouter: new OpenRouterProvider(),
   perplexity: new PerplexityProvider(),
+  protoface: new ProtofaceProvider(),
   vertex: new VertexProvider(),
   xai: new XAIProvider()
 } as const;
@@ -84,6 +86,7 @@ export const ResponsesAPIEnabledProviders: ModelProviderName[] = [
   "novita",
   "openrouter",
   "perplexity",
+  "protoface",
   "xai",
   "baseten",
   "fireworks",
